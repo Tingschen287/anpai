@@ -170,6 +170,11 @@ class HumanProofBridge:
                         'type', 'request_id', 'bot_id', 'recovery_id', 'service_generation'}:
                     response = self.authority.issue_inbox_resume(peer, request['request_id'], request['bot_id'],
                                                                  request['recovery_id'], request['service_generation'])
+                elif kind == 'issue_owner_review' and set(request) == {
+                        'type', 'request_id', 'task_id', 'revision', 'verdict', 'reason', 'run_watermark'}:
+                    response = self.authority.issue_owner_review(
+                        peer, request['request_id'], request['task_id'], request['revision'],
+                        request['verdict'], request['reason'], request['run_watermark'])
                 elif kind == 'issue_run_resolution' and set(request) == {
                         'type', 'request_id', 'run_id', 'view_id', 'choice', 'note'}:
                     response = self.authority.issue_run_resolution(

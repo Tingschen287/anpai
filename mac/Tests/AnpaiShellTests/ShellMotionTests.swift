@@ -47,15 +47,20 @@ private actor AccessCountingService: APITransport {
 }
 
 @MainActor struct ShellMotionTests {
-    /// C1: the right column springs only from a button press. Nothing in the shell wraps a change in
-    /// an animation, and no animation hangs on the width or on whether the column shows, so dragging
-    /// the window across the auto-open width lands at once (N5).
+    /// C1: the right column springs on an explicit toggle or dismissal. Dragging the window
+    /// across the auto-open width still lands at once (N5).
     @Test func theRightColumnAnimatesOnlyFromAButtonPress() throws {
-        let main = try source("MainColumn.swift")
-        let context = try source("ContextColumn.swift")
+        let main = try rawSource("MainColumn.swift")
+        let context = try rawSource("ContextColumn.swift")
         let shell = try source("ShellView.swift")
-        #expect(main.contains("withAnimation(Motion.animation(.structure)) { toggleContext() }"))
-        #expect(context.contains("withAnimation(Motion.animation(.structure)) { close() }"))
+        #expect(main.contains("ChatIconButton(\"sidebar.right\", help: \"关联项目\", selected: showsContext) {\n                toggleContext()"))
+        #expect(context.contains("ChatIconButton(\"xmark\", help: \"收起关联项目\", action: close)"))
+        #expect(shell.contains(".transition(Motion.panel(.trailing))"))
+        #expect(shell.contains(".onTapGesture { setContext(false) }"))
+        #expect(shell.contains("setContext(!showsContext)"))
+        #expect(shell.components(separatedBy: "withAnimation(Motion.panelChange(opening: open))").count == 2)
+        #expect(shell.contains("if state.showsWork { workContextOverride = open }"))
+        #expect(shell.contains("else { preferences.contextVisible = open }"))
         #expect(!shell.contains("withAnimation(Motion.animation(.structure)) { preferences.contextVisible"))
         #expect(!shell.contains("value: showsContext"))
         #expect(!shell.contains("value: preferences.contextVisible"))
@@ -85,8 +90,10 @@ private actor AccessCountingService: APITransport {
         #expect(rail.contains(".animation(Motion.animation(.micro), value: dark)"))
         #expect(shell.contains(".contentTransition(Motion.content(.number(Double(count))))"))
         #expect(shell.contains(".animation(Motion.animation(.micro), value: count)"))
-        #expect(shell.contains(".transition(Motion.banner)"))
-        #expect(shell.contains(".animation(Motion.animation(.standard), value: count)"))
+        #expect(shell.contains(".transition(Motion.banner(.bottom))"))
+        #expect(shell.contains(".motionPresence(count != nil)"))
+        #expect(shell.contains(".motionPresence(state.showsBoard, tier: .fade)"))
+        #expect(shell.contains(".animation(Motion.quotaCardChange(open: open != nil), value: open)"))
     }
 
     /// H1 (right column) and A3 (launch): both wait 300ms themselves through the shared slot, and
@@ -96,7 +103,8 @@ private actor AccessCountingService: APITransport {
         let launch = try String(contentsOf: appMain(), encoding: .utf8)
         #expect(launch.contains("LoadingSlot(owner: LoadingSlotOwner.startup, reading: service.state == .starting)"))
         #expect(launch.contains(".transition(Motion.fade)"))
-        #expect(launch.contains(".animation(Motion.animation(.fade), value: service.state == .ready)"))
+        #expect(launch.contains(".animation(Motion.animation(.fade), value: service.state)"))
+        #expect(launch.contains("ServiceFailureView(service: service).transition(Motion.fade)"))
         #expect(!launch.contains("case .starting: LoadingSlot"), "启动槽不能随 starting 分支一起被拆掉")
         #expect(launch.contains(".allowsHitTesting(false)"))
         #expect(launch.contains("if !screenshot && AppRuntime.packaged && !startFailed {"), "再试一次要从空槽开始")
@@ -246,9 +254,13 @@ private actor AccessCountingService: APITransport {
     }
 
     private func source(_ name: String) throws -> String {
+        ViewSourceGuard.code(try rawSource(name))
+    }
+
+    private func rawSource(_ name: String) throws -> String {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("Sources/AnpaiShell/\(name)")
-        return ViewSourceGuard.code(try String(contentsOf: file, encoding: .utf8))
+        return try String(contentsOf: file, encoding: .utf8)
     }
 
     private func appMain() -> URL {

@@ -7,6 +7,36 @@
   },
   "security": [{"LocalBearer":[]}],
   "paths": {
+    "/v1/tasks/{id}/owner-review": {
+      "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string","minLength":1}}],
+      "post": {
+        "operationId": "post_task_owner_review",
+        "summary": "Record the verified local owner's own acceptance verdict on a task.",
+        "description": "Only the code-signed window with a one-time proof for this exact task, revision, verdict and reason. Only a task whose executor has handed back and that is not concluded; one verdict per hand-back. A rework verdict needs a non-blank reason. The record is reviewer=owner and never mixes with reviewer-bot reviews.",
+        "parameters": [
+          {"name":"Idempotency-Key","in":"header","required":true,"schema":{"type":"string","minLength":1},"description":"Retry the identical request with the same key."}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OwnerReviewInput"}}}},
+        "responses": {
+          "201": {"description": "Recorded.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OwnerReview"}}}}
+        }
+      }
+    },
+    "/v1/tasks/{id}/owner-reviews": {
+      "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string","minLength":1}}],
+      "get": {
+        "operationId": "get_task_owner_reviews",
+        "summary": "Read the owner's own acceptance verdicts for one task.",
+        "description": "Window-only read, ordered by insertion.",
+        "parameters": [
+          {"name":"after","in":"query","schema":{"type":"integer","minimum":0}},
+          {"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":100}}
+        ],
+        "responses": {
+          "200": {"description": "OK.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OwnerReviewPage"}}}}
+        }
+      }
+    },
     "/v1/inbox/{bot_id}/items": {
       "parameters": [{"name":"bot_id","in":"path","required":true,"schema":{"type":"string","minLength":1}}],
       "get": {
@@ -477,6 +507,48 @@
       }
     },
     "schemas": {
+    "OwnerReviewInput": {
+      "type": "object",
+      "properties": {
+        "revision": {"type": "integer", "minimum": 1},
+        "verdict": {"type": "string", "enum": ["accept", "rework"]},
+        "reason": {"type": "string", "maxLength": 4096, "pattern": "\\S", "description": "Required and non-blank for rework; the service also enforces a 4096-byte UTF-8 limit."},
+        "proof": {"type": "string", "pattern": "^[a-f0-9]{64}$", "description": "One-time issue_owner_review proof for this exact task, revision, hand-back, verdict and reason."},
+        "run_watermark": {"type": "integer", "minimum": 0, "description": "The hand-back the window confirmed, as read from the page. The service refuses a verdict for any other hand-back."}
+      },
+      "required": ["revision", "verdict", "proof", "run_watermark"],
+      "additionalProperties": false,
+      "allOf": [
+        {"if": {"properties": {"verdict": {"const": "rework"}}, "required": ["verdict"]}, "then": {"required": ["reason"]}}
+      ]
+    },
+    "OwnerReview": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "task_id": {"type": "string", "minLength": 1},
+        "revision": {"type": "integer", "minimum": 1},
+        "verdict": {"type": "string", "enum": ["accept", "rework"]},
+        "reason": {"type": "string", "maxLength": 4096},
+        "reviewer": {"const": "owner", "description": "The person in the signed window; reviewer-bot verdicts live in Review."},
+        "decided_by": {"type": "string", "minLength": 1},
+        "decided_at": {"type": "string", "format": "date-time"},
+        "run_watermark": {"type": "integer", "minimum": 0}
+      },
+      "required": ["id", "task_id", "revision", "verdict", "reason", "reviewer", "decided_by", "decided_at", "run_watermark"],
+      "additionalProperties": false
+    },
+    "OwnerReviewPage": {
+      "type": "object",
+      "properties": {
+        "items": {"type": "array", "items": {"$ref": "#/components/schemas/OwnerReview"}},
+        "next_after": {"type": ["integer", "null"]},
+        "awaiting": {"type": "boolean", "description": "True while this exact hand-back still waits for the owner's verdict: the task is not concluded, its newest run has really handed back, nothing is still running and no owner verdict covers it."},
+        "run_watermark": {"type": "integer", "minimum": 0, "description": "The current hand-back the window must bind its confirmation and proof to."}
+      },
+      "required": ["items", "next_after", "awaiting", "run_watermark"],
+      "additionalProperties": false
+    },
       "MSHttpError": {
         "oneOf": [
           {"$ref":"openapi.json#/components/schemas/Error"},

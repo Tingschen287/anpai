@@ -76,6 +76,7 @@ extension GraphNode {
     var displayName: String { graphDisplayLabel(short_name, id) }
     var displayID: String { PanelDisplayText.display(id) }
     var displayStatus: String { GraphNodeStatusText.label(status) }
+    var allowsRoundSelection: Bool { (latest_attempt ?? 0) > 1 }
 }
 
 extension GraphEvidence {
@@ -121,12 +122,12 @@ enum GraphPanelError: String, Equatable {
         case .evidenceOutsideProject: text = "证据引用超出项目范围"
         case .bindingMismatch: text = "证据与项目、节点或尝试不匹配"
         case .snapshotChanged: text = "读不到最新数据"
-        case .sourceUnavailable: text = "Graph 数据源不可用"
+        case .sourceUnavailable: text = "项目暂不可用"
         // Never shown: `shownMessage` folds it into the moved-snapshot line. The text
         // stays distinct because the M4 suite pins seven different messages.
-        case .cursorExpired: text = "目录已变化，请刷新"
+        case .cursorExpired: text = "目录已变化，请重新读取"
         case .forbidden: text = "项目访问已关闭"
-        case .unavailable: text = "Graph 读取失败"
+        case .unavailable: text = "项目读取失败"
         }
         return PanelDisplayText.display(text)
     }

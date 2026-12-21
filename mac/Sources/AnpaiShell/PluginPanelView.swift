@@ -58,7 +58,7 @@ struct PluginPanelView: View {
             VStack(alignment: .leading, spacing: Space.xxs) {
                 ForEach(PanelTreeRow.flatten(nodes), id: \.index) { row in
                     Text(verbatim: nodes[row.index].label)
-                        .padding(.leading, CGFloat(min(row.depth, 20)) * 12)
+                        .padding(.leading, CGFloat(min(row.depth, 8)) * 10)
                 }
             }
         case .table(let columns, let rows):
@@ -100,28 +100,9 @@ struct PluginPanelView: View {
                     VStack(alignment: .leading, spacing: Space.xxs) {
                         Button { actions.press(request) } label: { Text(verbatim: button.title) }
                             .disabled(actions.isRunning(request.key))
-                        actionStatus(actions.phase(for: request)) { actions.retry(request) }
+                        PluginActionStatusLine(phase: actions.phase(for: request)) { actions.retry(request) }
                     }
                 }
-            }
-        }
-    }
-
-    /// Result and refusal text is mapped display text, never a service-chosen
-    /// control sequence or credential shape.
-    @ViewBuilder private func actionStatus(_ phase: PanelActionPhase,
-                                           retry: @escaping () -> Void) -> some View {
-        switch phase {
-        case .idle:
-            EmptyView()
-        case .running:
-            Text("提交中…").font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark))
-        case .succeeded(let result):
-            Text(verbatim: result.message).font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark))
-        case .failed(let failure):
-            HStack(spacing: Space.xxs) {
-                Text(verbatim: failure.message).font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark))
-                Button("重试", action: retry).buttonStyle(.plain).font(.system(size: 11))
             }
         }
     }

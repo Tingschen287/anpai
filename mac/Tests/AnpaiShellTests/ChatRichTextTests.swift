@@ -213,7 +213,8 @@ import Testing
         #expect(body.contains("copy(source)") && body.contains("copy(value)"))
         #expect(body.contains(".frame(width: width") && body.contains(".fixedSize()"))
         #expect(body.contains("ChatRichText.destination(url.absoluteString)"))
-        #expect(views.contains("Text(verbatim: DisplayText.literal(row.text))"))
+        #expect(views.contains("Text(verbatim: Self.cursorText(DisplayText.literal(row.text)))"))
+        #expect(views.contains("PlainExternalText(value: row.text)"))
         #expect(views.contains("Text(verbatim: DisplayText.literal(value)).textSelection(.enabled)"))
         #expect(!views.contains("DisplayText.attributed(row.text)"))
     }

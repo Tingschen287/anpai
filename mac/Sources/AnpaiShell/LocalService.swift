@@ -44,11 +44,19 @@ public struct LocalServiceConfiguration {
 public struct LocalServiceFailure: Equatable {
     public let reason: String
     public let detail: String
+    public let portInUse: Int?
 
-    public init(reason: String, detail: String) {
+    public init(reason: String, detail: String, portInUse: Int? = nil) {
         self.reason = reason
         self.detail = detail
+        self.portInUse = portInUse
     }
+
+    public var recovery: String {
+        portInUse == nil ? Self.retryInstructions : "关掉占用这个端口的程序，再点「再试一次」。"
+    }
+
+    public static let retryInstructions = "点「再试一次」。如果仍然无法启动，可以展开「详细」，把错误信息发给维护者。"
 }
 
 /// Owns only the process it starts. A pre-existing service is never terminated here.
@@ -89,10 +97,9 @@ public final class LocalServiceLauncher {
     private func reportFailure(_ message: String, detail: String? = nil) {
         let busy = detail == nil && Self.portIsInUse(configuration.port)
         failure = LocalServiceFailure(
-            reason: busy
-                ? "端口 \(configuration.port) 被占用。关掉占用它的程序，再点「再试一次」。"
-                : "本机服务没起来。",
-            detail: detail ?? message)
+            reason: busy ? "端口 \(configuration.port) 被占用。" : "本机服务没起来。",
+            detail: detail ?? message,
+            portInUse: busy ? configuration.port : nil)
         state = .failed(message)
         FileHandle.standardError.write(Data("Anpai service error: \(message)\n".utf8))
     }

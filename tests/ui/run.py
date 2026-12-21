@@ -136,7 +136,7 @@ def scenarios(ui, bot):
         ui.restart_running_turn(turn)
         wait_for(lambda: any(s['state'] == 'unknown' and s['id'] == turn.session_id
                              for s in ui.bot_sessions(bot)), '重启后状态未知')
-        ui.wait_text('状态不明', 40)
+        ui.wait_text('上次对话中断，最后一轮可能没完成', 40)
         ui.open_session(bot, 'conversation-resume', resume_from=turn.session_id)
         resumed = ui.send('UI续接：最初的标记？')
         ui.wait_text(RESUMED_MARKER, label='续接后的标记')
@@ -150,7 +150,7 @@ def scenarios(ui, bot):
         ui.restart_running_turn(turn)
         wait_for(lambda: any(s['id'] == turn.session_id and s['state'] == 'unknown' for s in ui.bot_sessions(bot)),
                  '新建前旧会话在服务重启后状态未知')
-        ui.wait_text('状态不明', 40)
+        ui.wait_text('上次对话中断，最后一轮可能没完成', 40)
         ui.open_session(bot, 'conversation-start')
         return '从状态未知的新建会话按钮建立新会话。'
 
@@ -222,7 +222,7 @@ def dismiss_workspace_wizard(ui, *, shell_timeout=30, settle=2.0, close_timeout=
 
     state = wait_for(shell_or_wizard, '主界面或首次向导就绪', timeout=shell_timeout)
     if state == 'shell' and settle > 0:
-        # ShellView calls presentIfNeeded() in .task right after mounting; wait briefly for the sheet.
+        # Allow a late sheet to settle when this driver is used with an older bundle.
         deadline = time.monotonic() + settle
         while True:
             remaining = deadline - time.monotonic()

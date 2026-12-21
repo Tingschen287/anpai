@@ -991,7 +991,7 @@ private enum BackoffIssueScope {
         await transport.loseMessageResponse()
         model.draft = "不确定送到没有"
         await model.send()
-        #expect(model.currentEchoes.first?.line == "还没确认消息送到" && model.footerMessage == nil && model.retrySendAvailable)
+        #expect(model.currentEchoes.first?.line == "送达未确认" && model.footerMessage == nil && model.retrySendAvailable)
         await model.retrySend()
         #expect(model.currentEchoes.first?.phase == .sent && !model.retrySendAvailable)
     }
@@ -1000,7 +1000,7 @@ private enum BackoffIssueScope {
         await transport.answerWithAnotherMessage()
         model.draft = "回执对不上"
         await model.send()
-        #expect(model.currentEchoes.first?.line == "还没确认消息送到" && model.retrySendAvailable)
+        #expect(model.currentEchoes.first?.line == "送达未确认" && model.retrySendAvailable)
         #expect(await transport.requests.filter { $0.url?.path == "/v1/sessions/s1/messages" && $0.httpMethod == "GET" }.count == 1)
         await model.retrySend()
         let writes = await transport.requests.filter { $0.url?.path == "/v1/sessions/s1/messages" && $0.httpMethod == "POST" }
@@ -1047,6 +1047,26 @@ private enum BackoffIssueScope {
         #expect(model.timeline.map(\.id) == ["message-m1", "turn-t1", "message-r1"])
         #expect(model.repliesDrawnByTurns["t1"]?.map(\.id) == ["r1"])
     }
+    @Test func startupWizardNeedsACompleteIdleSnapshot() throws {
+        let (model, _, _, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        #expect(!model.canPresentStartupWizard)
+        model.apply(.snapshot(try decoded(AnpaiAPI.Snapshot.self, ["epoch": "e", "high_watermark": 1,
+            "objects": ["bots": [bot()], "sessions": [], "tasks": [], "decisions": []]])))
+        #expect(model.canPresentStartupWizard)
+        model.unreadableSnapshotRows = 1
+        #expect(!model.canPresentStartupWizard)
+        model.unreadableSnapshotRows = 0
+        model.draft = "草稿"
+        #expect(!model.canPresentStartupWizard)
+        model.draft = ""
+        #expect(model.canPresentStartupWizard)
+        for state in ["idle", "busy"] {
+            model.sessions = [try decoded(AnpaiAPI.Session.self, session(state: state))]
+            #expect(!model.canPresentStartupWizard)
+        }
+    }
+
     @Test func draftsBelongToTheirBotAndSession() async throws {
         let (model, _, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
         var second = session("s2"); second["started_at"] = "2026-11-10T00:00:00Z"
@@ -1102,7 +1122,7 @@ private enum BackoffIssueScope {
         model.draft = "不能重复发送"
         await transport.loseMessageResponse()
         await model.send()
-        #expect(model.message == "还没确认消息送到" && model.retrySendAvailable)
+        #expect(model.message == "送达未确认" && model.retrySendAvailable)
         var writes = await transport.requests.filter { $0.url?.path == "/v1/sessions/s1/messages" && $0.httpMethod == "POST" }
         #expect(writes.count == 1)
         #expect(await transport.requests.contains { $0.url?.path == "/v1/sessions/s1/messages" && $0.httpMethod == "GET" })
@@ -1188,7 +1208,7 @@ private enum BackoffIssueScope {
         await transport.loseResume()
         await model.resume()
         #expect(model.selectedSessionID == "s1" && model.retryResumeAvailable)
-        #expect(model.conversationMessage == "没确认续接上")
+        #expect(model.conversationMessage == "还没确认接上")
         #expect(await transport.requests.filter { $0.url?.path == "/v1/sessions/s1/resume" }.count == 1)
     }
 
@@ -1693,7 +1713,7 @@ private enum BackoffIssueScope {
 
     @Test func optionsShowTheirDisplayNamesAndTheButtonNamesThePick() throws {
         let plain = try card("要不要继续")
-        #expect(DecisionRow.submitTitle(plain, choice: nil) == "按这个办")
+        #expect(DecisionRow.submitTitle(plain, choice: nil) == "先选一项")
         #expect(DecisionRow.submitTitle(plain, choice: "否") == "按「否」办")
         let twelve = String(repeating: "长", count: 12), thirteen = twelve + "长"
         let long = try card("选一个", options: [twelve, thirteen])
@@ -2025,13 +2045,17 @@ private enum BackoffIssueScope {
         let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
         model.selectedSessionID = nil
         await transport.loseStart()
-        await model.startSession()
+        var requestedFocus: String?
+        let focus = Binding(get: { requestedFocus }, set: { requestedFocus = $0 })
+        await model.startChat(focus: focus)
         #expect(model.retryStartAvailable && model.selectedSessionID == nil)
-        await model.startSession()
+        #expect(requestedFocus == nil)
+        await model.startChat(focus: focus)
         let writes = await transport.requests.filter { $0.url!.path == "/v1/sessions" && $0.httpMethod == "POST" }
         try #require(writes.count == 2)
         #expect(writes[0].value(forHTTPHeaderField: "Idempotency-Key") == writes[1].value(forHTTPHeaderField: "Idempotency-Key"))
         #expect(model.selectedSessionID == "s2")
+        #expect(requestedFocus == "s2")
     }
     @Test func returningToAWindowLeaseReusesItsFence() async throws {
         let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
@@ -2068,7 +2092,7 @@ private enum BackoffIssueScope {
         try await BoundedWait.until("the first interrupt retry to finish") { await model.retryInterrupt() }
         #expect(model.currentTurns.first?.state == "cancel_pending")
         #expect(model.retryInterruptAvailable && !model.canSend)
-        #expect(model.message == "还没确认已打断")
+        #expect(model.message == "还没确认已停止")
         let before = await transport.turnQueryCount()
         try await transport.waitForTurnQuery(after: before)
         let after = await transport.turnQueryCount()
@@ -2091,7 +2115,7 @@ private enum BackoffIssueScope {
         let writes = await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }
         #expect(writes.count == 2)
         #expect(model.currentTurns.first?.state == "cancel_pending")
-        #expect(model.retryInterruptAvailable && model.message == "还没确认已打断")
+        #expect(model.retryInterruptAvailable && model.message == "还没确认已停止")
     }
     @Test func lateRefusalFromLostAttemptCannotClearAnAmbiguousRetry() async throws {
         let (model, transport, _, token) = try setup()
@@ -2111,7 +2135,7 @@ private enum BackoffIssueScope {
         await transport.releaseInterruptResponse(); await retry.value
         model.apply(try interruptRejectedEvent(2))
         #expect(model.currentTurns.first?.state == "cancel_pending")
-        #expect(model.retryInterruptAvailable && model.message == "还没确认已打断")
+        #expect(model.retryInterruptAvailable && model.message == "还没确认已停止")
         #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 2)
     }
     @Test func silentBackgroundRunUsesSignedStopAndRetriesSameRequest() async throws {
@@ -2170,7 +2194,7 @@ private enum BackoffIssueScope {
         let writes = await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }
         #expect(writes.count == 1 && writes.first?.value(forHTTPHeaderField: "X-Anpai-Fence") == "1")
         #expect(model.currentTurns.first?.state == "running")
-        #expect(model.message == "打断没成功：另一个窗口在用这个会话，这里只读" && model.isReadOnly)
+        #expect(model.message == "停止没成功：另一个窗口在用这个会话，这里只读" && model.isReadOnly)
     }
     @Test func repeatedHTTPConflictStopsAutomaticRetryAndAllowsAnotherClick() async throws {
         let clock = LeaseClock()
@@ -2181,7 +2205,7 @@ private enum BackoffIssueScope {
         await transport.rejectInterrupts(2)
         await model.interrupt()
         #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 2)
-        #expect(model.currentTurns.first?.state == "running" && model.message == "打断没成功：这一轮的状态变了")
+        #expect(model.currentTurns.first?.state == "running" && model.message == "停止没成功：这一轮的状态变了")
         await model.interrupt()
         #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 3)
     }
@@ -2209,7 +2233,7 @@ private enum BackoffIssueScope {
         try await BoundedWait.until("interrupt retries to finish") { await model.waitForInterruptRetries() }
         #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 2)
         #expect(model.currentTurns.first?.state == "running")
-        #expect(model.message == "打断没成功：这一轮的状态变了")
+        #expect(model.message == "停止没成功：这一轮的状态变了")
         await model.interrupt()
         #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 3)
     }
@@ -2324,7 +2348,7 @@ private enum BackoffIssueScope {
         #expect(model.turns.first { $0.sessionID == "s2" }?.state == "cancel_pending" && model.message == nil)
         model.selectSession("s1", load: false)
         #expect(model.turns.first { $0.sessionID == "s1" }?.state == "running")
-        #expect(model.message == "打断没成功：这一轮的状态变了")
+        #expect(model.message == "停止没成功：这一轮的状态变了")
         await model.interrupt()
         #expect(await transport.requests.filter { $0.url!.path == "/v1/sessions/s1/interrupt" }.count == 3)
         #expect(await transport.requests.filter { $0.url!.path == "/v1/sessions/s2/interrupt" }.count == 1)
@@ -2430,7 +2454,7 @@ private enum BackoffIssueScope {
         #expect(model.leaseStatus == nil && !model.isReadOnly)
         model.turns = [.init(id: "t1", sessionID: "s1")]
         await model.interrupt()
-        #expect(model.message == "打断没成功：这个会话暂时发不了消息")
+        #expect(model.message == "停止没成功：这段对话暂时发不了消息")
         #expect(await transport.requests.allSatisfy { !$0.url!.path.hasSuffix("/interrupt") && !$0.url!.path.hasSuffix("/release") })
     }
     @Test func resumeTransfersFenceAndRenewsOnlyTheNewSession() async throws {
@@ -2768,6 +2792,26 @@ finally:
         #expect(follow.isAtBottom && !follow.hasNewBelow)
     }
 
+    @Test func timelineOffersTheRightLatestActionWhileReadingEarlierMessages() {
+        var follow = TimelineFollow()
+        #expect(follow.latestAction == nil)
+
+        follow.moved(distance: 400)
+        #expect(!follow.hasNewBelow && follow.latestAction == .scrollToBottom)
+
+        follow.contentArrived(ownMessage: false)
+        #expect(follow.latestAction == .newMessages)
+
+        follow.moved(distance: TimelineFollow.slack)
+        #expect(follow.latestAction == nil)
+
+        follow.moved(distance: TimelineFollow.slack + 1)
+        #expect(follow.latestAction == .scrollToBottom)
+
+        follow.moved(distance: 0)
+        #expect(follow.isAtBottom && follow.latestAction == nil)
+    }
+
     // C6、动效 D2：换对象先留空槽，300ms 内不写字，超过才写「正在读取…」；读完就收起。
     @Test func aNewConversationKeepsAnEmptySlotUntilItSaysItIsReading() async throws {
         let token = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -3064,6 +3108,25 @@ extension ConversationTests {
         #expect(!body.contains(".keyboardShortcut") && !body.contains(".onExitCommand"))
     }
 
+    @Test func oldNodeDetailReturnsToTheRememberedConversation() throws {
+        let (model, _, _, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        let preferences = ShellPreferences(defaults: nil)
+        let store = ProjectStore(snapshot: .fixture)
+        let node = try #require(store.snapshot?.nodes.first)
+        let state = ShellState(preferences: preferences) { store.selectedNode = nil }
+        state.select(leadID: "bot")
+        state.select(nodeID: node.id)
+        store.selectedNode = node
+        let host = chatHost(MainColumn(store: store, state: state, showsContext: false,
+                                       accent: .clear, ink: .clear, conversation: model, decisionsShown: false,
+                                       toggleContext: {}))
+        let back = try #require(chatElements(host)["node-return-to-chat"])
+        #expect(back.accessibilityPerformPress?() == true)
+        #expect(store.selectedNode == nil && state.route.nodeID == nil)
+        #expect(state.route.section == .conversation && preferences.route.leadID == "bot")
+    }
+
     @Test func eventWorkAndSettingsRoundTripKeepsTheChatRouteAndProject() throws {
         let (model, _, _, token) = try setup()
         defer { try? FileManager.default.removeItem(at: token) }
@@ -3132,10 +3195,10 @@ extension ConversationTests {
         #expect(await transport.requests.isEmpty)
         for state in ["unknown", "ended"] {
             model.sessions[0].state = state
-            #expect(model.startTitle == "新开会话")
+            #expect(model.startTitle == "新开对话")
         }
         model.selectSession(nil, load: false)
-        #expect(model.startTitle == "启动会话")
+        #expect(model.startTitle == "开始对话")
         await transport.loseStart()
         await model.startSession()
         #expect(model.retryStartAvailable && model.startTitle == nil)
@@ -3316,8 +3379,12 @@ extension ConversationTests {
         var localFrames: [String: CGRect] = [:]
         list.measureRow = { localFrames[$0] = $1 }
         #endif
-        let main = MainColumn(store: store, state: state, showsContext: true, accent: .clear, ink: .clear,
+        var main = MainColumn(store: store, state: state, showsContext: true, accent: .clear, ink: .clear,
                               conversation: model, decisionsShown: false, toggleContext: {})
+        #if DEBUG
+        var menuSize: CGSize?
+        main.measureSessionMenu = { menuSize = $0 }
+        #endif
         NSApplication.shared.setValue(true, forKey: "accessibilityEnhancedUserInterface")
         let host = NSHostingView(rootView: HStack(spacing: 0) { list.frame(width: 250); main.frame(width: 446) })
         host.frame = NSRect(x: 0, y: 0, width: 696, height: 700)
@@ -3354,10 +3421,17 @@ extension ConversationTests {
         #endif
         staff.id = "worker-6"
         model.bots.append(staff)
+        let leadIndex = try #require(model.bots.firstIndex { $0.id == lead.id })
+        model.bots[leadIndex].name = String(repeating: "会话", count: 40)
         model.sessions.append(try decoded(AnpaiAPI.Session.self, session("s2")))
         let seven = frames()
         #expect(seven["bot-search-open"] != nil && seven["bot-add"] != nil)
         #expect(seven["conversation-history"] != nil && seven["conversation-start"] == nil)
+        #if DEBUG
+        // Detached native menus report a zero accessibility frame. Check SwiftUI's layout result.
+        let switcher = try #require(menuSize)
+        #expect(switcher.width > 0 && switcher.width < 260)
+        #endif
     }
 }
 
@@ -3502,7 +3576,7 @@ extension ConversationTests {
         let (_, base, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
         let reads = RecoveryReads(base)
         let model = try recoveryModel(reads, token: token)
-        #expect(model.chatPage == .unopened && !model.canType && model.startTitle == "启动会话")
+        #expect(model.chatPage == .unopened && !model.canType && model.startTitle == "开始对话")
         model.selectSession("s1", load: false)
         #expect(model.chatPage == .waiting)
         await model.loadHistory("s1")
@@ -3545,6 +3619,123 @@ extension ConversationTests {
             #expect(!ChatInput.canStop(state: state, elapsed: .seconds(1)))
             #expect((ChatMessage.phase(state) == "已停止") == (state == "interrupted"))
         }
+    }
+
+    @Test func chatNoticesUseTheToneOfTheirState() {
+        #expect([ChatBanner.offline, .missing].map(\.tone) == [.failure, .failure])
+        #expect([ChatBanner.interrupted, .lease, .inbox].map(\.tone) == [.warning, .warning, .warning])
+    }
+
+    @Test func chatStateChoosesOneCurrentStatusAndKeepsTheDraft() throws {
+        let (model, _, _, token) = try setup("unknown")
+        defer { try? FileManager.default.removeItem(at: token) }
+        model.turns = [.init(id: "t1", sessionID: "s1", state: "unknown")]
+        model.draft = "保留的草稿"
+        var face = ChatSessionPresentation(model)
+        #expect(face.banner == .interrupted && face.input == .editable)
+        #expect(face.phase(for: model.turns[0], elapsed: nil) == nil)
+        #expect(face.announcement == nil && face.sendReason == nil)
+        #expect(face.placeholder.hasPrefix("发消息给"))
+
+        model.connection = .unavailable
+        face = ChatSessionPresentation(model)
+        #expect(face.banner == .offline && face.sendReason == nil)
+        #expect(face.phase(for: model.turns[0], elapsed: nil) == nil)
+        #expect(model.draft == "保留的草稿")
+
+        model.connection = .connected
+        model.sessions[0].state = "busy"
+        model.turns[0].state = "running"
+        face = ChatSessionPresentation(model)
+        #expect(face.banner == nil && face.fallbackPhase == nil)
+        #expect(face.announcement == "正在回答" && face.sendReason == nil)
+        #expect(face.showsCursor(for: model.turns[0]))
+        model.turns[0].state = "cancel_pending"
+        face = ChatSessionPresentation(model)
+        #expect(face.announcement == "正在停止…" && !face.showsCursor(for: model.turns[0]))
+        model.turns[0].state = "interrupted"
+        model.sessions[0].state = "idle"
+        face = ChatSessionPresentation(model)
+        #expect(face.phase(for: model.turns[0], elapsed: "用时 2 秒")?.text == "已停止 · 用时 2 秒")
+
+        model.isReadOnly = true
+        model.leaseStatus = "这段对话只能查看"
+        face = ChatSessionPresentation(model)
+        #expect(face.banner == .lease && face.input == .readOnly)
+        model.sessions[0].state = "ended"
+        #expect(ChatSessionPresentation(model).input == .ended)
+        model.sessions = []
+        #expect(ChatSessionPresentation(model).input == .hidden)
+    }
+
+    @Test func composerMeasuresWrappedTextAndKeepsItsNormalHeight() throws {
+        let measure = PictureEditorMeasure()
+        let empty = measure.height(for: "", width: 700)
+        #expect(empty == Metrics.chatEditorMin)
+        #expect(measure.height(for: "一条消息", width: 700) == empty)
+        #expect((96...104).contains(Metrics.chatComposerTop + empty + Space.xs + Metrics.chatAction + Metrics.chatComposerBottom))
+        #expect(measure.height(for: "尾行\n", width: 700) > empty)
+        let text = String(repeating: "一条需要换行的消息", count: 12)
+        #expect(measure.height(for: text, width: 350) > measure.height(for: text, width: 700))
+        #expect(measure.height(for: String(repeating: "一行\n", count: 30), width: 350) == Metrics.chatEditorMax)
+        #expect(ConversationView.cursorText("第一行\n第二行\n  ") == "第一行\n第二行")
+        #expect(ConversationView.cursorText("\n ") == "")
+    }
+
+    @Test func editorScrollerOnlyAppearsAtTheHeightCapWithOverflow() {
+        let editor = PictureScrollView(frame: NSRect(x: 0, y: 0, width: 360, height: Metrics.chatEditorMin))
+        editor.borderType = .noBorder
+        editor.scrollerStyle = .overlay
+        editor.autohidesScrollers = true
+        let document = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: Metrics.chatEditorMin))
+        editor.documentView = document
+        editor.reflectScrolledClipView(editor.contentView)
+        #expect(!editor.hasVerticalScroller && !editor.hasHorizontalScroller)
+
+        editor.setFrameSize(NSSize(width: 360, height: Metrics.chatEditorMax))
+        editor.tile()
+        document.setFrameSize(NSSize(width: 360, height: 200))
+        editor.reflectScrolledClipView(editor.contentView)
+        #expect(editor.hasVerticalScroller && editor.contentSize.width == 360)
+        document.setFrameSize(NSSize(width: 360, height: Metrics.chatEditorMin))
+        editor.reflectScrolledClipView(editor.contentView)
+        #expect(!editor.hasVerticalScroller && editor.window == nil)
+    }
+
+    @Test func emptyAndReadOnlyConversationsUseDifferentControls() throws {
+        let (model, _, _, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        model.sessions = []
+        var view = ConversationView(model: model)
+        #if DEBUG
+        var composerSize: CGSize?
+        view.measureComposer = { composerSize = $0 }
+        #endif
+        let host = chatHost(view)
+        var elements = chatElements(host)
+        #expect(host.window == nil)
+        #expect(elements["conversation-start"] != nil && elements["conversation-input"] == nil)
+
+        model.sessions = [try decoded(AnpaiAPI.Session.self, session(state: "ended"))]
+        elements = chatElements(host)
+        #expect(elements["conversation-ended"] != nil && elements["conversation-start"] != nil)
+        #expect(elements["conversation-input"] == nil)
+
+        model.sessions[0].state = "idle"
+        model.isReadOnly = true
+        model.leaseStatus = "这段对话只能查看"
+        elements = chatElements(host)
+        #expect(elements["conversation-start"] == nil && elements["conversation-input"] == nil)
+        model.isReadOnly = false
+        model.leaseStatus = nil
+        let editable = chatElements(host)
+        #expect(editable["conversation-input"] != nil)
+        #expect(editable["conversation-composer"] != nil)
+        #if DEBUG
+        let composer = try #require(composerSize)
+        #expect((96...104).contains(composer.height))
+        #expect(abs(composer.width - ChatLayout.readingWidth(1_100)) < 1)
+        #endif
     }
 
     @Test func switchingSessionsClearsTheReaderAnchor() throws {
@@ -3632,6 +3823,12 @@ extension ConversationTests {
             }
         }
         #expect(await transport.requests.filter { $0.url?.lastPathComponent == "interrupt" }.count == 1)
+
+        model.turns[0].state = "cancel_pending"
+        let stopping = try #require(chatElements(host)[id])
+        #expect(stopping.isAccessibilityEnabled?() == false)
+        #expect(ChatSessionPresentation(model).announcement == "正在停止…")
+        #expect(chatElements(host)["conversation-send"] != nil)
     }
 
     @Test func resumeBannerWaitsForConfirmationAndKeepsRetry() async throws {
@@ -3904,6 +4101,9 @@ private actor DecisionCardService: APITransport {
         try model.apply(streamEvent(2, "decision.created", decision()))
         #expect(model.timeline.isEmpty && model.expandedDecision == nil)
         #expect(model.openDecisionFromChat() && model.expandedDecision?.id == "d1")
+        // Pressing again closes the drawer (U-13).
+        #expect(!model.openDecisionFromChat() && model.expandedDecision == nil)
+        #expect(model.openDecisionFromChat() && model.expandedDecision?.id == "d1")
         model.choose("否", for: "d1")
         model.closeExpandedDecision()
         #expect(model.expandedDecision == nil && model.choice(for: "d1") == "否")
@@ -3923,6 +4123,8 @@ private actor DecisionCardService: APITransport {
         let open = try #require(model.decisions.first)
         #expect(model.choice(for: open.id) == nil && DecisionRow.outlinesRecommend(open.recommend, in: open))
         #expect(DecisionRow.submission(open, choice: nil, phase: .ready, inChat: true) ==
+                .init(title: "先选一项", action: nil))
+        #expect(DecisionRow.submission(open, choice: nil, phase: .ready, inChat: false) ==
                 .init(title: "先选一项", action: nil))
         let down = try #require(DecisionRow.nextOption(for: .downArrow, from: 0, count: open.options.count))
         model.choose(open.options[down], for: open.id)
@@ -4087,6 +4289,88 @@ private actor DecisionCardService: APITransport {
         #expect(DecisionRow.answerSource(try card(context, state: "answered", answer: "是", via: "new_source")) == nil)
         #expect(DecisionRow.answerSource(try card(context, state: "answered", answer: "是")) == nil)
         #expect(DecisionRow.status(try card(context, state: "executed", answer: "是", via: "mac_signed")) == "已执行")
+    }
+
+    @Test func sidebarPreviewShowsLatestLineForMultilineReplies() throws {
+        // R2-01: Multi-line progress replies show the latest meaningful line, not line 1.
+        #expect(DecisionRow.lastLine("第 1 行：开始\n第 2 行：继续\n第 200 行：最新进展\n\n---\n```")?.text == "第 200 行：最新进展")
+        #expect(DecisionRow.lastLine("### 宽表需横排。第二句。")?.text == "宽表需横排。第二句。")
+    }
+
+    @Test func decisionMetadataReportsAskerProjectAndTime() throws {
+        let (model, _, _, file) = try setup()
+        defer { try? FileManager.default.removeItem(at: file) }
+        let lead = try #require(model.selectedBot)
+        let plain = try card("先做哪一个？", options: ["A", "B"], recommend: "A")
+        let fallbackMeta = DecisionRow.meta(for: plain, bots: [lead], events: [], createdAt: [:], projectName: "安排")
+        #expect(fallbackMeta.asker == DisplayText.clean(lead.name))
+        #expect(fallbackMeta.project == "安排")
+        #expect(fallbackMeta.time == "此前提出")
+
+        let liveMeta = DecisionRow.meta(for: plain, bots: [lead], events: [],
+                                        createdAt: [plain.id: "2026-12-17T07:30:00Z"], projectName: nil)
+        #expect(liveMeta.project == "全部对话")
+        #expect(liveMeta.time != "此前提出")
+
+        let eventJSON = try JSONSerialization.data(withJSONObject: [
+            "id": "e1", "source": "dingtalk", "sender_id": "u1",
+            "raw_ref": ["path": "a", "sha256": String(repeating: "a", count: 64)],
+            "dedupe_key": "k1", "trust": "external", "triage": NSNull(), "route": NSNull(),
+            "received_at": "2026-12-17T06:00:00Z",
+            "links": [["bot_id": lead.id, "decision_id": plain.id]]
+        ])
+        let event = try JSONDecoder().decode(AnpaiAPI.Event.self, from: eventJSON)
+        let linkedMeta = DecisionRow.meta(for: plain, bots: [lead], events: [event], createdAt: [:], projectName: "周报")
+        #expect(linkedMeta.asker == DisplayText.clean(lead.name))
+        #expect(linkedMeta.project == "周报")
+        #expect(linkedMeta.time != "此前提出")
+    }
+
+    @Test func turnDurationIsRecordedFromTurnStatusAndEvents() throws {
+        // U-16: duration_ms flows from SessionTurn and TurnEvent into Turn.durationMS.
+        let (model, _, _, file) = try setup()
+        defer { try? FileManager.default.removeItem(at: file) }
+        model.applyTurnState(session: "s1", turn: "t1", state: "succeeded", durationMS: 72_400)
+        #expect(model.turns.first(where: { $0.id == "t1" })?.durationMS == 72_400)
+        #expect(formatTurnDuration(model.turns.first(where: { $0.id == "t1" })?.durationMS) == "1 分 12 秒")
+
+        let doneEvent = try JSONDecoder().decode(AnpaiAPI.StreamEvent.self, from: JSONSerialization.data(withJSONObject: [
+            "version": 1, "epoch": "e1", "seq": 10, "type": "session.turn_event",
+            "data": ["session_id": "s1", "turn_id": "t2", "kind": "done", "late": false, "payload": [:],
+                     "duration_ms": 4_250, "duration_source": "service"]
+        ]))
+        model.apply(.event(doneEvent))
+        #expect(model.turns.first(where: { $0.id == "t2" })?.durationMS == 4_250)
+    }
+
+    @Test func coldStartEmptyBotsDoesNotFabricateFakeLeadRow() throws {
+        // U-15: Before first snapshot arrives, roster does not show a fake lead-main button.
+        let service = DecisionCardService(reply: Data(), readback: Data())
+        let (model, _, fixture) = try makeDecisionModel(service)
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        model.bots = []
+        let preferences = ShellPreferences(defaults: nil)
+        let state = ShellState(preferences: preferences)
+        let store = ProjectStore(snapshot: .fixture)
+        let list = ConversationList(store: store, preferences: preferences, state: state, model: model,
+                                    decisionsShown: .constant(false), eventsShown: .constant(false),
+                                    railWidth: Metrics.rail)
+        NSApplication.shared.setValue(true, forKey: "accessibilityEnhancedUserInterface")
+        let host = NSHostingView(rootView: list)
+        host.frame = NSRect(x: 0, y: 0, width: 260, height: 600)
+        host.layoutSubtreeIfNeeded()
+        func ids(_ root: Any) -> [String] {
+            var found: [String] = []
+            func walk(_ el: Any, _ depth: Int) {
+                guard depth < 60 else { return }
+                let obj = el as AnyObject
+                if let id = obj.accessibilityIdentifier?(), !id.isEmpty { found.append(id) }
+                for child in (obj.accessibilityChildren?() ?? nil) ?? [] { walk(child, depth + 1) }
+            }
+            walk(root, 0)
+            return found
+        }
+        #expect(!ids(host).contains("lead-main"))
     }
 
     private func page(_ items: [[String: Any]]) throws -> Data {

@@ -10,8 +10,10 @@ import Testing
     @Test func everyPressableInTheWorkViewsUsesASharedStyle() throws {
         let code = try workViews()
         #expect(!code.contains(".buttonStyle(.plain)"))
-        #expect(code.components(separatedBy: ".buttonStyle(RowButtonStyle())").count == 3, "活列表行和看板卡")
-        #expect(code.components(separatedBy: ".buttonStyle(TextButtonStyle())").count == 2, "引用按钮")
+        #expect(code.components(separatedBy: ".buttonStyle(RowButtonStyle(selected: task.id == model.selectedID))").count == 2, "活列表行")
+        #expect(code.components(separatedBy: ".buttonStyle(ChatButtonStyle(radius: 12))").count == 2, "看板卡")
+        #expect(try workViewsSource().components(separatedBy: #"SmallIconButton("list.bullet", help: "查看详情")"#).count == 2, "看板详情")
+        #expect(code.components(separatedBy: ".buttonStyle(TextButtonStyle())").count == 7, "6 个使用统一样式的文字按钮")
     }
 
     /// The board and the detail swap without a transition (`WorkCardNoteTests` reads the detail 0.04s after
@@ -20,7 +22,11 @@ import Testing
         let code = try workViews()
         #expect(!code.contains("withAnimation"))
         #expect(code.contains(".motionMatched(id: task.id, in: cards)"), "B5")
-        #expect(code.contains(".contentTransition(Motion.content(.symbol))"), "E1")
+        let source = try workViewsSource()
+        #expect(source.components(separatedBy: #"accessibilityIdentifier("work-view-toggle")"#).count == 3, "E1")
+        #expect(source.contains(#"Label("看板", systemImage: "chevron.left")"#), "E1 返回看板")
+        #expect(source.contains(#"SmallIconButton("list.bullet", help: "查看详情")"#), "E1 查看详情")
+        #expect(code.contains(".transition(Motion.banner)"))
         #expect(code.contains(".contentTransition(Motion.content(.number(Double(model.unreadableTasks))))"), "F3")
     }
 
@@ -34,8 +40,8 @@ import Testing
         let all = NSRange(code.startIndex..., in: code)
         let values = known.matches(in: code, range: all).compactMap { Range($0.range(at: 1), in: code).map { String(code[$0]) } }
         #expect(values.count == calls.numberOfMatches(in: code, range: all), "有一处动画没按这个写法，认不出它挂在哪")
-        // The toggle's icon, the failure count, the board's columns, a sheet body's own opacity.
-        #expect(values.sorted() == ["board", "model.unreadableTasks", "placement", "shown"])
+        // Only the warning, its count, the board's columns and the sheet body's opacity animate.
+        #expect(values.sorted() == ["model.unreadableTasks", "placement", "shown", "showsListWarning"])
     }
 
     /// A card keeps one test id while it changes column: whatever held it leaves at once (§3.2). A
@@ -51,6 +57,8 @@ import Testing
         model.tasks = [try task(state: "new")]
         let host = host(WorkView(model: model))
         #expect(count(host, id: "work-card-t1") == 1)
+        let countLabel = try #require(nodes(host).first { $0.accessibilityIdentifier?() == "work-column-count-new" })
+        #expect((countLabel.accessibilityLabel?() ?? textValue(countLabel)) == "1 件")
         #expect(!texts(host).contains("已取消"))
         model.tasks = [try task(state: "dropped")]
         settle(host)
@@ -109,14 +117,36 @@ import Testing
         let (model, token) = try model()
         defer { try? FileManager.default.removeItem(at: token) }
         model.tasks = [try task(state: "new", graph: true)]
-        model.projections["t1"] = try projection("submitted")
+        model.projections["t1"] = try projection("blocked")
         let view = WorkView(model: model)
         let first = view.placement
         model.tasks = [try task(state: "new", graph: true)]
         model.projections["t1"] = try projection("rework")
         #expect(view.placement == first, "both are 等待中")
+        model.projections["t1"] = try projection("submitted")
+        #expect(view.placement == ["t1|pending"], "提交后进入待验收列")
         model.projections["t1"] = try projection("accepted")
-        #expect(view.placement != first)
+        #expect(view.placement == ["t1|done"])
+    }
+
+    @Test func aCardOpensDetailAndCanReturnToTheBoard() throws {
+        let (model, token) = try model()
+        defer { try? FileManager.default.removeItem(at: token) }
+        model.tasks = [try task(state: "new")]
+        let host = host(WorkView(model: model))
+        let card = try #require(nodes(host).first { $0.accessibilityIdentifier?() == "work-card-t1" })
+        #expect(card.accessibilityPerformPress?() == true)
+        settle(host)
+        #expect(model.selectedID == "t1")
+        #expect(count(host, id: "work-card-t1") == 0)
+        let back = try #require(nodes(host).first { $0.accessibilityIdentifier?() == "work-view-toggle" })
+        #expect(back.accessibilityPerformPress?() == true)
+        settle(host)
+        #expect(count(host, id: "work-card-t1") == 1)
+        // Choosing the same task in the sidebar is a fresh navigation request.
+        model.beginSelecting("t1")
+        settle(host)
+        #expect(count(host, id: "work-card-t1") == 0)
     }
 
     /// D5: no empty state before the read is done; what it brings is there right after.
@@ -140,9 +170,13 @@ import Testing
     // MARK: Helpers
 
     private func workViews() throws -> String {
+        ViewSourceGuard.code(try workViewsSource())
+    }
+
+    private func workViewsSource() throws -> String {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("Sources/AnpaiShell/WorkViews.swift")
-        return ViewSourceGuard.code(try String(contentsOf: file, encoding: .utf8))
+        return try String(contentsOf: file, encoding: .utf8)
     }
 
     /// Its reads never return, so the view's own polling cannot change what the test set.
@@ -201,10 +235,13 @@ import Testing
     }
 
     private func texts(_ host: NSView) -> [String] {
-        nodes(host).compactMap { node in
-            guard let item = node as? NSObject, item.responds(to: NSSelectorFromString("accessibilityValue")) else { return nil }
-            return item.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String
-        }
+        nodes(host).compactMap(textValue)
+    }
+
+    private func textValue(_ node: AnyObject) -> String? {
+        let selector = NSSelectorFromString("accessibilityValue")
+        guard let item = node as? NSObject, item.responds(to: selector) else { return nil }
+        return item.perform(selector)?.takeUnretainedValue() as? String
     }
 }
 

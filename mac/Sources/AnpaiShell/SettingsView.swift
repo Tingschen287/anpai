@@ -5,6 +5,14 @@ public enum SettingsSection: String, Sendable, Equatable, Hashable {
     case appearance
     case plugins
     case workspace
+
+    var title: String {
+        switch self {
+        case .appearance: "外观"
+        case .plugins: "插件与定时"
+        case .workspace: "工作空间"
+        }
+    }
 }
 
 @MainActor @Observable
@@ -58,7 +66,10 @@ public struct SettingsView: View {
     var onRequestClose: (() -> Void)?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
+    @State private var section = SettingsSection.appearance
+    @Namespace private var appearanceSelection
     @State private var imageFailed = false
+    @State private var copiedPath: UUID?
     @State private var workspaceSettings: WorkspaceSettingsModel?
     @State private var workspaceWizard: WorkspaceWizardModel?
 
@@ -68,25 +79,29 @@ public struct SettingsView: View {
         self.chooseFile = chooseFile
         self.pluginSettings = nil
         self.initialSection = initialSection
+        _section = State(initialValue: initialSection ?? .appearance)
         onRequestClose = nil
     }
 
     init(preferences: ShellPreferences, pluginSettings: PluginSettingsModel,
          initialSection: SettingsSection? = nil,
          onRequestClose: (() -> Void)? = nil,
+         workspaceSettings: WorkspaceSettingsModel? = nil,
+         workspaceWizard: WorkspaceWizardModel? = nil,
          chooseFile: @escaping () -> URL? = { SettingsView.chooseWithPanel() }) {
         self.preferences = preferences
         self.chooseFile = chooseFile
         self.pluginSettings = pluginSettings
         self.initialSection = initialSection
+        _section = State(initialValue: initialSection ?? .appearance)
         self.onRequestClose = onRequestClose
-        _workspaceSettings = State(initialValue: WorkspaceSettingsModel.local())
-        _workspaceWizard = State(initialValue: WorkspaceWizardModel.local())
+        _workspaceSettings = State(initialValue: workspaceSettings ?? WorkspaceSettingsModel.local())
+        _workspaceWizard = State(initialValue: workspaceWizard ?? WorkspaceWizardModel.local())
     }
 
     public var body: some View {
         let dark = scheme == .dark
-        VStack(alignment: .leading, spacing: Space.l) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("设置").font(.system(size: 15, weight: .semibold))
                 Spacer()
@@ -94,147 +109,301 @@ public struct SettingsView: View {
                     if let onRequestClose { onRequestClose() } else { dismiss() }
                 }
             }
+            .padding(Space.l)
 
-            if let workspaceSettings, let workspaceWizard {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: Space.l) {
-                            appearanceSections(dark: dark)
-                                .id(SettingsSection.appearance)
-                            if let pluginSettings {
-                                Divider()
-                                PluginSettingsView(model: pluginSettings)
-                                    .id(SettingsSection.plugins)
-                                    .accessibilityElement(children: .contain)
-                                    .accessibilityIdentifier("settings-section-plugins")
-                                    .task { await pluginSettings.observeWhileOpen() }
-                            }
-                            Divider()
-                            workspaceSection(workspaceSettings, wizard: workspaceWizard)
-                                .id(SettingsSection.workspace)
-                        }
-                    }
-                    .frame(maxHeight: 620)
-                    .onAppear {
-                        if let section = initialSection { proxy.scrollTo(section, anchor: .top) }
-                    }
-                    .onChange(of: initialSection) { _, section in
-                        if let section { proxy.scrollTo(section, anchor: .top) }
+            if let pluginSettings, let workspaceSettings, let workspaceWizard {
+                Divider()
+                HStack(alignment: .top, spacing: 0) {
+                    sidebar
+                        .padding(Space.s)
+                        .frame(maxHeight: .infinity, alignment: .topLeading)
+                        .background(ShellPalette.sidebar(dark))
+                    Divider()
+                    VStack(spacing: 0) {
+                        settingsScroll(pluginSettings, workspace: workspaceSettings, wizard: workspaceWizard, dark: dark)
+                        PluginSettingsSaveBar(model: pluginSettings)
                     }
                 }
+                .frame(height: 480)
+                .task { await pluginSettings.observeWhileOpen() }
             } else {
-                appearanceSections(dark: dark)
+                VStack(alignment: .leading, spacing: Space.l) { appearanceSections(dark: dark) }
+                    .padding([.horizontal, .bottom], Space.l)
             }
         }
-        .padding(Space.l)
-        .frame(width: 520)
+        .frame(width: pluginSettings == nil ? 520 : 600)
         .background(ShellPalette.background(dark))
         .foregroundStyle(ShellPalette.text(dark))
+        .motionSheetLanding()
+        .onChange(of: initialSection) { _, target in
+            if let target { section = target }
+        }
+    }
+
+    private func settingsScroll(_ plugins: PluginSettingsModel, workspace: WorkspaceSettingsModel,
+                                wizard: WorkspaceWizardModel, dark: Bool) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: Space.l) {
+                    switch section {
+                    case .appearance:
+                        VStack(alignment: .leading, spacing: Space.l) { appearanceSections(dark: dark) }
+                            .id(SettingsSection.appearance)
+                    case .plugins:
+                        PluginSettingsView(model: plugins) {
+                            withAnimation(Motion.scroll) {
+                                proxy.scrollTo(PluginSettingsView.planAnchor, anchor: .top)
+                            }
+                        }
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("settings-section-plugins")
+                        .id(SettingsSection.plugins)
+                    case .workspace:
+                        workspaceSection(workspace, wizard: wizard)
+                            .id(SettingsSection.workspace)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(Space.l)
+                .background { OverlayScrollers().accessibilityHidden(true) }
+            }
+            .scrollIndicators(.never, axes: .vertical)
+            .onChange(of: section) { _, section in
+                withAnimation(Motion.scroll) { proxy.scrollTo(section, anchor: .top) }
+            }
+        }
+    }
+
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: Space.xxs) {
+            ForEach([SettingsSection.appearance, .plugins, .workspace], id: \.self) { target in
+                Button {
+                    section = target
+                } label: {
+                    Text(target.title)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, Space.s)
+                        .padding(.vertical, Space.xs)
+                }
+                .buttonStyle(RowButtonStyle(selected: section == target))
+                .accessibilityAddTraits(section == target ? [.isSelected] : [])
+                .accessibilityIdentifier("settings-nav-\(target.rawValue)")
+            }
+        }
+        .frame(width: 106)
+    }
+
+    private func appearanceOption(_ option: AppearancePreference, title: String, dark: Bool) -> some View {
+        let selected = preferences.appearance == option
+        return Button { preferences.appearance = option } label: {
+            Text(title).font(.system(size: Metrics.chatNote))
+                .frame(maxWidth: .infinity, minHeight: Metrics.chatAction)
+                .background {
+                    if selected {
+                        RoundedRectangle(cornerRadius: Metrics.radius - Space.xxs)
+                            .fill(ChatPalette.surface(.paper, dark: dark))
+                            .motionMatched(id: "appearance", in: appearanceSelection)
+                    }
+                }
+        }
+        .buttonStyle(ChatButtonStyle())
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
     @ViewBuilder
     private func appearanceSections(dark: Bool) -> some View {
+        let colors = preferences.accent.colors(dark: dark)
         VStack(alignment: .leading, spacing: Space.s) {
-            Text("主题色").font(.system(size: 13, weight: .semibold))
-            HStack(spacing: Space.m) {
-                ForEach(AccentTheme.allCases, id: \.self) { accent in
-                    Button {
-                        preferences.accent = accent
-                    } label: {
-                        VStack(spacing: Space.xs) {
-                            Circle()
-                                .fill(accent.colors(dark: dark).accent)
-                                .frame(width: Metrics.control, height: Metrics.control)
-                                .overlay(Circle().stroke(ShellPalette.line(dark)))
-                                .overlay {
-                                    if preferences.accent == accent {
-                                        Image(systemName: "checkmark")
-                                            .font(.system(size: 13, weight: .bold))
-                                            .foregroundStyle(accent.colors(dark: dark).ink)
-                                    }
-                                }
-                            Text(accent.title).font(.system(size: 12))
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(accent.title)
-                }
+            Text("外观").font(.system(size: 13, weight: .semibold))
+            HStack(spacing: 0) {
+                appearanceOption(.system, title: "跟随系统", dark: dark)
+                appearanceOption(.light, title: "浅色", dark: dark)
+                appearanceOption(.dark, title: "深色", dark: dark)
             }
+            .frame(width: 240)
+            .padding(Space.xxs)
+            .background(ChatPalette.surface(.selected, dark: dark), in: RoundedRectangle(cornerRadius: Metrics.radius))
+            .animation(Motion.animation(.quick), value: preferences.appearance)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("外观")
         }
 
+        Toggle("在侧栏显示额度数字", isOn: Binding(
+            get: { preferences.quotaNumbers },
+            set: { preferences.quotaNumbers = $0 }
+        ))
+        .toggleStyle(.switch)
+        .accessibilityIdentifier("settings-quota-numbers")
+
         VStack(alignment: .leading, spacing: Space.s) {
-            Text("图标").font(.system(size: 13, weight: .semibold))
-            HStack(spacing: Space.m) {
+            Text("标志").font(.system(size: 13, weight: .semibold))
+            HStack(spacing: Space.s) {
                 ForEach([LogoPreference.a4, .an, .dot], id: \.self) { logo in
-                    Button { preferences.logo = logo } label: {
-                        BrandLogo(preference: logo, customPath: preferences.customLogoPath,
-                                  accent: preferences.accent.colors(dark: dark).accent,
-                                  ink: preferences.accent.colors(dark: dark).ink, size: Metrics.control)
-                            .overlay {
-                                BrandLogo.shape(Metrics.control + Space.xs)
-                                    .stroke(preferences.logo == logo ? ShellPalette.text(dark) : .clear, lineWidth: 2)
-                                    .padding(-Space.xxs)
-                            }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(logo == .a4 ? "A4" : logo == .an ? "安" : "圆点")
+                    logoOption(logo, dark: dark)
                 }
-                if preferences.logo == .custom, preferences.customLogoPath != nil {
-                    BrandLogo(preference: .custom, customPath: preferences.customLogoPath,
-                              accent: preferences.accent.colors(dark: dark).accent,
-                              ink: preferences.accent.colors(dark: dark).ink, size: Metrics.control)
+                if preferences.customLogoPath != nil {
+                    logoOption(.custom, dark: dark)
                 }
-                SmallIconButton("square.and.arrow.up", help: "上传图片") { chooseImage() }
+                Button("上传图片…") { chooseImage() }
+                    .buttonStyle(ChatSecondaryButtonStyle(compact: true))
                     .accessibilityIdentifier("upload-logo")
             }
             if imageFailed {
-                Text("图片读取失败").font(.system(size: 12)).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
+                Text("图片读取失败，请选另一张图片。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(ShellPalette.blockedText(dark))
+                    .transition(Motion.insert(.micro))
             }
         }
+        .animation(Motion.animation(.micro), value: imageFailed)
 
-        VStack(alignment: .leading, spacing: Space.s) {
-            Text("外观").font(.system(size: 13, weight: .semibold))
-            Picker("外观", selection: Binding(
-                get: { preferences.appearance },
-                set: { preferences.appearance = $0 }
-            )) {
-                Text("浅色").tag(AppearancePreference.light)
-                Text("深色").tag(AppearancePreference.dark)
+        if preferences.logo != .custom {
+            VStack(alignment: .leading, spacing: Space.s) {
+                Text("标志色").font(.system(size: 13, weight: .semibold))
+                HStack(alignment: .top, spacing: Space.s) {
+                    ForEach(AccentTheme.allCases, id: \.self) { accent in
+                        accentOption(accent, dark: dark)
+                    }
+                    Spacer()
+                    BrandLogo(preference: preferences.logo, customPath: preferences.customLogoPath,
+                              accent: colors.accent, ink: colors.ink, size: 44)
+                        .animation(Motion.animation(.quick), value: preferences.accent)
+                        .accessibilityLabel("标志预览")
+                }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 240)
         }
     }
 
-    private func workspaceSection(_ model: WorkspaceSettingsModel, wizard: WorkspaceWizardModel) -> some View {
-        VStack(alignment: .leading, spacing: Space.s) {
-            HStack {
-                Text("工作空间").font(.system(size: 13, weight: .semibold))
-                Spacer()
-                if wizard.selection == nil {
-                    Button("设置工作空间") { Task { await wizard.presentIfNeeded() } }
+    private func accentOption(_ accent: AccentTheme, dark: Bool) -> some View {
+        let selected = preferences.accent == accent
+        let colors = accent.colors(dark: dark)
+        return Button {
+            preferences.accent = accent
+        } label: {
+            VStack(spacing: Space.xs) {
+                Circle()
+                    .fill(colors.accent)
+                    .frame(width: Metrics.control, height: Metrics.control)
+                    .overlay {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(colors.ink)
+                            .opacity(selected ? 1 : 0)
+                    }
+                Text(accent.title).font(.system(size: 12))
+            }
+            .padding(Space.xs)
+        }
+        .buttonStyle(RowButtonStyle(selected: selected))
+        .animation(Motion.animation(.quick), value: selected)
+        .accessibilityLabel(accent.title)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+
+    private func logoOption(_ logo: LogoPreference, dark: Bool) -> some View {
+        let selected = preferences.logo == logo
+        let colors = preferences.accent.colors(dark: dark)
+        let title: String = switch logo {
+        case .a4: "A4"
+        case .an: "安"
+        case .dot: "圆点"
+        case .custom: "自定义标志"
+        }
+        return Button {
+            preferences.logo = logo
+        } label: {
+            BrandLogo(preference: logo, customPath: preferences.customLogoPath,
+                      accent: colors.accent, ink: colors.ink, size: Metrics.control)
+                .overlay {
+                    BrandLogo.shape(Metrics.control + Space.xs)
+                        .stroke(ShellPalette.text(dark), lineWidth: 1.5)
+                        .padding(-Space.xxs)
+                        .opacity(selected ? 1 : 0)
                 }
-                if model.loading {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Button("重新检查") { Task { try? await model.reload() } }
+                .padding(Space.xs)
+        }
+        .buttonStyle(RowButtonStyle(selected: selected))
+        .animation(Motion.animation(.quick), value: selected)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+
+    private func workspaceSection(_ model: WorkspaceSettingsModel, wizard: WorkspaceWizardModel) -> some View {
+        let dark = scheme == .dark
+        return VStack(alignment: .leading, spacing: Space.m) {
+            if let selection = wizard.selection {
+                VStack(alignment: .leading, spacing: Space.xs) {
+                    Text("当前目录（\(selection.mode.selectionTitle)）").fontWeight(.semibold)
+                    Text(verbatim: (selection.path as NSString).abbreviatingWithTildeInPath)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        if NSPasteboard.general.setString(selection.path, forType: .string) {
+                            copiedPath = UUID()
+                        }
+                    } label: {
+                        Text(copiedPath == nil ? "复制路径" : "已复制")
+                            .contentTransition(Motion.content(.text))
+                    }
+                    .buttonStyle(ChatSecondaryButtonStyle(compact: true))
+                    .animation(Motion.animation(.micro), value: copiedPath != nil)
+                    .task(id: copiedPath) {
+                        guard copiedPath != nil else { return }
+                        do { try await Task.sleep(for: .seconds(1.5)) } catch { return }
+                        copiedPath = nil
+                    }
+                }
+            } else {
+                HStack {
+                    Text("还没设置工作空间").fontWeight(.semibold)
+                    Spacer()
+                    Button("设置工作空间") { Task { await wizard.presentIfNeeded(fromSettings: true) } }
+                        .buttonStyle(ChatPrimaryButtonStyle())
+                        .accessibilityIdentifier("workspace-setup")
                 }
             }
+
+            Button {
+                Task { try? await model.reload() }
+            } label: {
+                HStack(spacing: Space.xs) {
+                    Text("重新检查")
+                    LoadingSlot(owner: "workspace-check", reading: model.loading) {
+                        ProgressView().controlSize(.small).accessibilityLabel("正在检查")
+                    }
+                    .frame(width: 16, height: 16)
+                }
+            }
+            .buttonStyle(ChatSecondaryButtonStyle(compact: true))
+            .disabled(model.loading)
+            .accessibilityIdentifier("workspace-check")
+
             if let health = model.diagnostics.health {
                 VStack(alignment: .leading, spacing: Space.xs) {
                     reportTitle("工作空间检查", passed: health.passed)
                     ForEach(health.issues.indices, id: \.self) { index in
                         let issue = health.issues[index]
-                        Text("\(issue.path) · \(issue.code)").textSelection(.enabled)
+                        Text(WorkspaceSettingsModel.issueExplanation(issue.code))
+                        Text(verbatim: issue.path)
+                            .foregroundStyle(ShellPalette.soft(dark))
+                            .textSelection(.enabled)
+                    }
+                    if !health.issues.isEmpty {
+                        DisclosureGroup("详细") {
+                            ForEach(health.issues.indices, id: \.self) { index in
+                                let issue = health.issues[index]
+                                Text("\(issue.path) · \(issue.code)").textSelection(.enabled)
+                            }
+                        }
                     }
                 }
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("workspace-health")
             } else if model.healthFailed {
-                Text("读不到检查结果").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
+                Text("工作空间检查结果读不到").foregroundStyle(ShellPalette.blockedText(dark))
             } else if wizard.selection?.mode == .disabled {
-                Text("只建了工作室，不做工作空间检查").foregroundStyle(ShellPalette.soft(scheme == .dark))
+                Text("仅使用工作目录，跳过工作空间检查。").foregroundStyle(ShellPalette.soft(dark))
             }
             if let distribution = model.diagnostics.distribution {
                 VStack(alignment: .leading, spacing: Space.xs) {
@@ -246,7 +415,7 @@ public struct SettingsView: View {
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("workspace-distribution")
             } else if model.distributionFailed {
-                Text("读不到检查结果").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
+                Text("工具配置检查结果读不到").foregroundStyle(ShellPalette.blockedText(dark))
             }
         }
         .font(.system(size: 12))
@@ -254,6 +423,7 @@ public struct SettingsView: View {
         .task(id: wizard.selection) { try? await model.reload() }
         .sheet(isPresented: Binding(get: { wizard.presented }, set: { if !$0 { wizard.cancel() } })) {
             WorkspaceWizardView(model: wizard)
+                .motionSheetLanding()
         }
     }
 

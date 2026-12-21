@@ -105,24 +105,36 @@ struct SourceBoundaryTests {
         #expect(try ViewSourceGuard.identifiers(in: text) == Self.pluginPanelViewNames)
     }
 
+    @Test func appOwnedPluginStatusOnlyAnimatesItsVisiblePhase() throws {
+        let path = sources.appendingPathComponent("AnpaiShell/ContextColumn.swift")
+        let text = try String(contentsOf: path, encoding: .utf8)
+        let declaration = try #require(text.range(of: "struct PluginActionStatusLine: View"))
+        let view = String(text[declaration.lowerBound...])
+        let message = ".animation(Motion.animation(.micro), value: message)"
+        let presence = ".animation(Motion.animation(.micro), value: phase.statusMessage != nil)"
+        #expect(view.components(separatedBy: message).count == 2)
+        #expect(view.components(separatedBy: presence).count == 2)
+        #expect(view.components(separatedBy: ".animation(Motion.animation(").count == 3)
+        #expect(try ViewSourceGuard.violations(in: view) == [".animation( — animates a change"])
+    }
+
     /// The names `PluginPanelView.swift` uses, in the order the guard lists them.
     private static let pluginPanelViewNames: [String] = [
-        "Array", "Button", "CGFloat", "EmptyView", "Environment", "Equatable", "ForEach", "Grid", "GridRow", "HStack",
-        "Int", "PanelActionPhase", "PanelActionRequest", "PanelActionStore", "PanelTreeRow", "PluginPanel",
+        "Array", "Button", "CGFloat", "Environment", "Equatable", "ForEach", "Grid", "GridRow", "Int",
+        "PanelActionRequest", "PanelActionStore", "PanelTreeRow", "PluginActionStatusLine", "PluginPanel",
         "PluginPanelView", "ScrollView", "Set", "ShellPalette", "Space", "String", "SwiftUI", "Text", "TreeNode",
-        "VStack", "View", "ViewBuilder", "Void", "_",
-        "action", "actionStatus", "actions", "alignment", "append", "body", "button", "buttonStyle", "buttons", "case",
-        "child", "children", "colorScheme", "columns", "contains", "content", "continue", "dark", "default", "depth",
-        "disabled", "else", "enabled", "entries", "entry", "enumerated", "escaping", "expanded", "failed", "failure",
-        "filter", "flatten", "font", "fontWeight", "for", "foregroundStyle", "frame", "func", "guard", "horizontal",
-        "horizontalSpacing", "id", "idle", "ids", "if", "import", "in", "index", "indices", "infinity", "insert",
-        "inserted", "isRunning", "isTruncated", "item", "items", "key", "kv", "label", "leading", "let", "list", "m",
-        "map", "markdown", "maxWidth", "medium", "message", "min", "node", "nodes", "offset", "padding", "panel",
-        "panelID", "parent", "parentID", "phase", "plain", "pluginID", "popLast", "press", "private", "request",
-        "result", "retry", "return", "reversed", "root", "roots", "row", "rows", "running", "scheme", "semibold",
-        "size", "soft", "some", "spacing", "stack", "static", "struct", "succeeded", "switch", "system", "table",
-        "text", "textSelection", "title", "tree", "true", "value", "var", "verbatim", "verticalSpacing", "visited",
-        "weight", "where", "while", "xs", "xxs",
+        "VStack", "View", "ViewBuilder", "_", "actions", "alignment", "append", "body", "button", "buttons",
+        "case", "child", "children", "colorScheme", "columns", "contains", "content", "continue", "dark",
+        "default", "depth", "disabled", "else", "enabled", "entries", "entry", "enumerated", "expanded", "filter",
+        "flatten", "font", "fontWeight", "for", "foregroundStyle", "frame", "func", "guard", "horizontal",
+        "horizontalSpacing", "id", "ids", "if", "import", "in", "index", "indices", "infinity", "insert",
+        "inserted", "isRunning", "isTruncated", "item", "items", "key", "kv", "label", "leading", "let", "list",
+        "m", "map", "markdown", "maxWidth", "medium", "min", "node", "nodes", "offset", "padding", "panel",
+        "panelID", "parent", "parentID", "phase", "pluginID", "popLast", "press", "private", "request", "result",
+        "retry", "return", "reversed", "root", "roots", "row", "rows", "scheme", "semibold", "size", "soft",
+        "some", "spacing", "stack", "static", "struct", "switch", "system", "table", "text", "textSelection",
+        "title", "tree", "true", "value", "var", "verbatim", "verticalSpacing", "visited", "weight", "where",
+        "while", "xs", "xxs",
     ]
 }
 

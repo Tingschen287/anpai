@@ -187,7 +187,11 @@ struct InteractionTests {
         defer { unsetenv("ANPAI_UITEST") }
         let harness = try ShellHarness()
         defer { harness.close() }
-        harness.host.click(identifier: "ring-claude", fallback: NSPoint(x: Metrics.rail / 2, y: 900 - 600))
+        let quota = SyntheticQuotaModel()
+        let visibleRows = min(RailRings.visibleLimit, quota.shownPersonal.count + (quota.showsCompany ? 1 : 0))
+        let railFooter = Space.s + 2 * Metrics.control + 3 * Space.xxs + 2 * (Space.xs - Space.xxs) + 1
+        let firstRingY = railFooter + RailRings.height(rows: visibleRows) - RailRings.rowHeight / 2
+        harness.host.click(identifier: "ring-claude", fallback: NSPoint(x: Metrics.rail / 2, y: firstRingY))
         await harness.settle()
         if harness.ringState.open != "claude" { Issue.record("ring click hit \(harness.host.lastHit) ids \(harness.host.axIdentifiers())") }
         #expect(harness.ringState.open == "claude")
@@ -271,7 +275,7 @@ struct LeftColumnTests {
         #expect(state.route.nodeID == nil)
         #expect(store.selectedNode == nil)
         let restarted = ShellPreferences(defaults: defaults)
-        #expect(restarted.route.section == .staff)
+        #expect(restarted.route.section == .conversation)
         #expect(restarted.route.nodeID == nil)
     }
 }

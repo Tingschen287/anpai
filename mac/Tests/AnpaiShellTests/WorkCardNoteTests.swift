@@ -87,7 +87,7 @@ import Testing
         #expect(model.blockSentence(block(reason: "QUOTA_UNAVAILABLE")) == "额度用完了，恢复后再派")
         #expect(model.blockSentence(block(reason: "GRAPH_START_UNCONFIRMED")) == "没确认项目里是不是已经开工")
         #expect(model.blockSentence(block(reason: "SESSION_UNAVAILABLE")) == "没能为这位员工开好对话")
-        #expect(model.blockSentence(block(reason: "SOMETHING_NEW")) == "原因没认出来")
+        #expect(model.blockSentence(block(reason: "SOMETHING_NEW")) == "出了点问题，暂时没法判断原因")
         // Old records have no code: only "派不出去", never the server's own sentence.
         #expect(model.blockSentence(block(reason: nil)) == nil)
         let work = try task()
@@ -293,6 +293,59 @@ import Testing
         #expect(nodes.contains { $0.id == "work-board-retry" && $0.label == "重新读取" })
     }
 
+    @Test func aFailedPollKeepsCardsAndShowsOneRetryUntilItRecovers() async throws {
+        let transport = FlakyTransport()
+        let (model, token) = try model(transport: transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        await model.refresh()
+        let saved = model.tasks
+        #expect(!saved.isEmpty)
+        await transport.breakTasks(true)
+        await model.refresh()
+        #expect(model.listPhase == .loaded)
+        #expect(model.tasks == saved)
+        #expect(model.listReadFailed)
+        let nodes = workNodes(model)
+        #expect(nodes.filter { $0.value == "暂时连不上最新进展，当前显示上次结果" }.count == 1)
+        #expect(nodes.filter { $0.id == "work-board-retry" }.count == 1)
+        await transport.breakTasks(false)
+        await model.refresh()
+        #expect(!model.listReadFailed)
+        #expect(!workNodes(model).contains { $0.id == "work-board-retry" })
+    }
+
+    @Test func retryingContentVerifiesItsReferenceAndIgnoresAnEarlierFailure() async throws {
+        let transport = WorkContentTransport()
+        let (model, token) = try model(transport: transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let first = AnpaiAPI.Ref(path: "fixture/first.txt", sha256: String(repeating: "a", count: 64))
+        let second = AnpaiAPI.Ref(path: "fixture/second.txt", sha256: String(repeating: "b", count: 64))
+        let readFirst = Task { await model.open(first) }
+        defer { transport.releaseFirst.open(); readFirst.cancel() }
+        try await transport.firstArrived.wait(limit: .seconds(5))
+
+        await model.open(second)
+        #expect(model.contentReference == second)
+        #expect(model.content?.body_ref == second)
+        #expect(model.contentError == nil)
+
+        transport.releaseFirst.open()
+        await readFirst.value
+        #expect(model.content?.body_ref == second)
+        #expect(model.contentError == nil)
+
+        let mismatched = AnpaiAPI.Ref(path: "fixture/mismatched.txt", sha256: second.sha256)
+        await model.open(mismatched)
+        #expect(model.contentReference == mismatched)
+        #expect(model.content == nil)
+        #expect(model.contentError == "读不到这份内容")
+
+        await model.open(second)
+        #expect(model.contentReference == second)
+        #expect(model.content?.text == "已读到交回")
+        #expect(model.contentError == nil)
+    }
+
     @Test func theDetailActuallyShowsOnlyAChangedVersionWithoutAWindow() throws {
         let (model, token) = try model(transport: FlakyTransport()); defer { try? FileManager.default.removeItem(at: token) }
         model.tasks = [try task(graph: false)]
@@ -403,6 +456,31 @@ import Testing
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: token.path)
         let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token, transport: transport)
         return (WorkModel(client: client, listSleep: listSleep), token)
+    }
+}
+
+private struct WorkContentTransport: APITransport {
+    let firstArrived = TestLatch()
+    let releaseFirst = TestLatch()
+
+    func socket(for request: URLRequest) async throws -> any APIEventSocket {
+        throw URLError(.notConnectedToInternet)
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let url = try #require(request.url)
+        let hash = url.lastPathComponent
+        if hash == String(repeating: "a", count: 64) {
+            firstArrived.open()
+            try await releaseFirst.wait()
+            throw URLError(.networkConnectionLost)
+        }
+        #expect(url.path == "/v1/content/\(String(repeating: "b", count: 64))")
+        let body = try JSONSerialization.data(withJSONObject: [
+            "body_ref": ["path": "fixture/second.txt", "sha256": hash],
+            "text": "已读到交回", "media_type": "text/plain",
+        ])
+        return (body, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
     }
 }
 

@@ -62,10 +62,15 @@ public enum AccentTheme: String, CaseIterable, Codable, Sendable {
 }
 
 public enum AppearancePreference: String, CaseIterable, Codable, Sendable {
-    case light, dark
+    case light, dark, system
 
-    public var colorScheme: ColorScheme { self == .dark ? .dark : .light }
-    public var isDark: Bool { self == .dark }
+    public var colorScheme: ColorScheme? {
+        switch self {
+        case .light: .light
+        case .dark: .dark
+        case .system: nil
+        }
+    }
 }
 
 public enum LogoPreference: String, CaseIterable, Codable, Sendable {
@@ -140,6 +145,14 @@ public enum ChatPalette {
     /// Rules and card strokes: `line` is light, `edge` one step heavier.
     public static func line(_ dark: Bool) -> Color { Color(hex: dark ? 0x323235 : 0xE8E8EB) }
     public static func edge(_ dark: Bool) -> Color { Color(hex: dark ? 0x424248 : 0xDCDCE0) }
+    static func composer(_ dark: Bool) -> Color { Color(hex: dark ? 0x1B1B1D : 0xFFFFFF) }
+    static func composerEdge(focused: Bool, dark: Bool) -> Color {
+        focused ? ink(.mute, dark: dark) : edge(dark)
+    }
+    static func rowHover(_ dark: Bool) -> Color { Color(hex: dark ? 0x27272A : 0xEFEFF1) }
+    static func rowPress(_ dark: Bool) -> Color { Color(hex: dark ? 0x3A3A3E : 0xDDDDE1) }
+    static func controlHover(_ dark: Bool) -> Color { Color(hex: dark ? 0xFFFFFF : 0x303034) }
+
     /// A primary control's fill and the words on it.
     public static func control(_ dark: Bool) -> Color { Color(hex: dark ? 0xE4E4E7 : 0x18181B) }
     public static func inverse(_ dark: Bool) -> Color { Color(hex: dark ? 0x151517 : 0xFFFFFF) }

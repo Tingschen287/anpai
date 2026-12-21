@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 
 from core.store import StoreError
 from core.store.inbox import owner_recovery
+from core.store.owner_reviews import hand_back, valid_input as valid_owner_review
 from core.store.run_resolution import is_signed_owner, valid_input
 
 
@@ -136,6 +137,35 @@ class ProofAuthority:
 
         return self._issue(peer, request_id, ['run-resolution', run_id, view_id, choice, binding['note_hash']],
                            binding, check)
+
+    def issue_owner_review(self, peer, request_id, task_id, revision, verdict, reason, run_watermark):
+        """Owner acceptance proof: bound to the task, its revision, the hand-back the window confirmed,
+        the verdict and the exact reason. A newer hand-back never inherits an older proof."""
+        if not valid_owner_review(task_id, revision, verdict, reason, run_watermark):
+            raise ProofError('INVALID_REQUEST')
+        binding = self._owner_review_binding(task_id, revision, verdict, reason, run_watermark)
+
+        def check():
+            if not is_signed_owner(self.store, self.principal):
+                raise ProofError('FORBIDDEN')
+            try:
+                current = hand_back(self.store, task_id)
+            except StoreError:
+                raise ProofError('FORBIDDEN') from None
+            if current != (revision, run_watermark):
+                raise ProofError('CONFLICT')
+
+        return self._issue(peer, request_id,
+                           ['owner-review', task_id, revision, verdict, run_watermark, binding['reason_hash']],
+                           binding, check)
+
+    def _owner_review_binding(self, task_id, revision, verdict, reason, run_watermark):
+        return {'principal': self.principal, 'review_task_id': task_id, 'review_revision': revision,
+                'verdict': verdict, 'reason_hash': _digest(reason), 'review_run_watermark': run_watermark}
+
+    def consume_owner_review(self, proof, task_id, revision, verdict, reason, run_watermark, operation):
+        binding = self._owner_review_binding(task_id, revision, verdict, reason, run_watermark)
+        return self._consume(proof, self.principal, binding, operation)
 
     def _resolution_binding(self, run_id, view_id, choice, note):
         return {'principal': self.principal, 'resolution_run_id': run_id, 'view_id': view_id,

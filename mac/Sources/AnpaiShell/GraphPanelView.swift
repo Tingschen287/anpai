@@ -1,4 +1,3 @@
-import AppKit
 import SwiftUI
 
 /// The one question before a rerun, which opens a new attempt that cannot be
@@ -21,7 +20,7 @@ struct GraphRerunQuestion: Identifiable, Equatable {
 
     var id: PanelActionKey { request.key }
     var title: String { "重新运行「\(name)」？" }
-    var message: String { "会开第 \(attempt + 1) 轮。" }
+    var message: String { "会开第 \(attempt + 1) 轮，之前的记录和证据都会保留。" }
 
     /// Same project, and the node still waits for rework at the attempt that was asked about.
     func stillAsked(projectID current: String?, nodes: [GraphNode]) -> Bool {
@@ -49,7 +48,6 @@ struct GraphPanelView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.xs) {
-            Text(verbatim: panel.title).font(.system(size: 13, weight: .semibold))
             // Back in the window: nothing read earlier shows until access is checked again.
             if !graph.suspended {
                 failureLine
@@ -82,8 +80,9 @@ struct GraphPanelView: View {
                 GraphAccessLine(graph: graph, openSettings: openSettings)
             case .read(let layer) where layer != .detail:
                 HStack(spacing: Space.xs) {
-                    Text(verbatim: failure.error.shownMessage).foregroundStyle(soft)
-                    Button("重新读取") { graph.reread() }.buttonStyle(TextButtonStyle())
+                    Text(verbatim: failure.error.shownMessage)
+                        .foregroundStyle(ShellPalette.blockedText(scheme == .dark))
+                    Button("重新读取") { graph.reread() }.buttonStyle(TextButtonStyle()).fixedSize()
                 }
             default:
                 EmptyView()
@@ -140,25 +139,46 @@ struct GraphPanelView: View {
         return VStack(alignment: .leading, spacing: Space.xxs) {
             HStack(spacing: Space.xs) {
                 Button { graph.selectNode(node.id) } label: {
-                    HStack {
-                        Text(verbatim: node.displayName).graphRefreshFade(node.displayName)
-                        if node.short_name?.isEmpty == false {
-                            Text(verbatim: node.displayID).foregroundStyle(soft)
+                    HStack(alignment: .top, spacing: Space.xs) {
+                        Circle().fill(nodeColor(node.status))
+                            .frame(width: 8, height: 8).padding(.top, 3)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: Space.xxs) {
+                            Text(verbatim: node.displayName)
+                                .fontWeight(.medium).graphRefreshFade(node.displayName)
+                            HStack(spacing: Space.xxs) {
+                                Text(verbatim: node.displayStatus).graphRefreshFade(node.displayStatus)
+                                if let latest = node.latest_attempt, latest > 0 {
+                                    Text("·").accessibilityHidden(true)
+                                    Text("第 \(latest) 轮").graphRefreshFade(latest)
+                                }
+                            }
+                            .font(.system(size: 11.5)).foregroundStyle(soft)
                         }
-                        Text(verbatim: node.displayStatus).foregroundStyle(soft).graphRefreshFade(node.displayStatus)
-                        if let latest = node.latest_attempt {
-                            Text("第 \(latest) 轮").foregroundStyle(soft).graphRefreshFade(latest)
-                        }
-                        if graph.nodeID == node.id { Image(systemName: "checkmark") }
+                        Spacer(minLength: 0)
+                        if graph.nodeID == node.id { Image(systemName: "checkmark").accessibilityLabel("已选中") }
                     }
+                    .padding(.vertical, Space.xxs)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }.buttonStyle(RowButtonStyle())
-                rerunButton(node, projectID)
+                rerunButton(node, projectID).fixedSize()
             }
             if let request {
                 GraphActionStatus(phase: actions.phase(for: request)) {
                     actions.retry(request) { graph.refreshNodes(for: projectID) }
                 }
             }
+        }
+    }
+
+    private func nodeColor(_ state: String) -> Color {
+        let dark = scheme == .dark
+        switch state {
+        case "accepted": return ChatTone.success.text(dark: dark)
+        case "running", "ready": return ChatTone.pending.text(dark: dark)
+        case "submitted", "rework", "blocked": return ChatTone.warning.text(dark: dark)
+        case "failed": return ChatTone.failure.text(dark: dark)
+        default: return soft
         }
     }
 
@@ -202,14 +222,17 @@ struct GraphPanelView: View {
 
     @ViewBuilder private var evidenceSection: some View {
         if let nodeID = graph.nodeID,
-           let latest = graph.nodes.first(where: { $0.id == nodeID })?.latest_attempt,
-           let selected = graph.attempt, latest > 0 {
-            Stepper(value: Binding(get: { selected }, set: { graph.selectAttempt($0) }), in: 1...latest) {
-                // The digits roll as the round steps; another node's number just takes the place.
-                Text("第 \(selected) 轮")
-                    .contentTransition(Motion.content(.number(Double(selected))))
-                    .animation(Motion.animation(.micro), value: selected)
-                    .id(nodeID)
+           let node = graph.nodes.first(where: { $0.id == nodeID }),
+           let latest = node.latest_attempt, latest > 0, let selected = graph.attempt {
+            if node.allowsRoundSelection {
+                Stepper(value: Binding(get: { selected }, set: { graph.selectAttempt($0) }), in: 1...latest) {
+                    Text("第 \(selected) 轮")
+                        .contentTransition(Motion.content(.number(Double(selected))))
+                        .animation(Motion.animation(.micro), value: selected)
+                        .id(nodeID)
+                }
+            } else {
+                Text("第 1 轮").foregroundStyle(soft)
             }
             LoadingSlot(owner: GraphEvidenceSlotOwner(project: graph.projectID, node: nodeID,
                                                       attempt: selected, evidence: nil),
@@ -236,8 +259,15 @@ struct GraphPanelView: View {
                     if graph.evidenceID == item.id { Image(systemName: "checkmark") }
                 }
             }.buttonStyle(RowButtonStyle())
-            if graph.evidenceID == item.id { verification(item) }
+            verificationSlot(item, open: graph.evidenceID == item.id)
         }
+    }
+
+    private func verificationSlot(_ item: GraphEvidence, open: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if open { verification(item).transition(Motion.fade) }
+        }
+        .animation(Motion.animation(.fade), value: open)
     }
 
     /// Only the opened evidence says anything about its check (G4).
@@ -249,14 +279,16 @@ struct GraphPanelView: View {
         } content: {
             if let detail = graph.detail, detail.id == item.id {
                 Text("和提交时一致").foregroundStyle(soft)
+                Text(verbatim: item.displayPath).textSelection(.enabled)
                 HStack(spacing: Space.xs) {
-                    Text(verbatim: item.displayPath).textSelection(.enabled)
-                    if item.isDirectory { Text("（目录）").foregroundStyle(soft) }
-                    Button("拷贝路径") { copy(item.displayPath) }.buttonStyle(TextButtonStyle())
+                    CopyFeedbackButton(title: "复制路径", text: item.displayPath)
+                    if item.isDirectory { Text("目录").foregroundStyle(soft) }
                 }
                 hashDetail(item)
             } else if let failure = graph.failure, failure.place == .read(.detail) {
-                Text(verbatim: failure.error.shownMessage).foregroundStyle(soft)
+                Text(verbatim: failure.error.shownMessage)
+                    .foregroundStyle(ShellPalette.blockedText(scheme == .dark))
+                Button("重新读取") { graph.reread() }.buttonStyle(TextButtonStyle())
                 if failure.error == .evidenceChanged { hashDetail(item) }
             }
         }
@@ -267,11 +299,6 @@ struct GraphPanelView: View {
             Text(verbatim: "SHA-256: \(item.displayHash)").textSelection(.enabled)
         }
         .foregroundStyle(soft)
-    }
-
-    private func copy(_ text: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
     }
 
     /// Every way out of the question clears it: an answer, a dismissal, or the
@@ -298,15 +325,6 @@ struct GraphActionStatus: View {
     let retry: () -> Void
     @Environment(\.colorScheme) private var scheme
 
-    private var message: String? {
-        switch phase {
-        case .idle: nil
-        case .running: "提交中…"
-        case .succeeded(let result): result.message
-        case .failed(let failure): failure.message
-        }
-    }
-
     private var retryTitle: String? {
         switch phase {
         case .idle, .running: nil
@@ -317,20 +335,24 @@ struct GraphActionStatus: View {
     }
 
     var body: some View {
-        if let message {
-            HStack(spacing: Space.xxs) {
-                Text(verbatim: message)
-                    .foregroundStyle(ShellPalette.soft(scheme == .dark))
-                    .lineLimit(1)
-                    .help(message)
-                    .contentTransition(Motion.content(.text))
-                    .animation(Motion.animation(.micro), value: message)
-                if let retryTitle {
-                    Button(retryTitle, action: retry).buttonStyle(TextButtonStyle()).fixedSize()
+        VStack(alignment: .leading, spacing: 0) {
+            if let message = phase.statusMessage {
+                HStack(spacing: Space.xxs) {
+                    Text(verbatim: message)
+                        .foregroundStyle(ShellPalette.soft(scheme == .dark))
+                        .lineLimit(1)
+                        .help(message)
+                        .contentTransition(Motion.content(.text))
+                        .animation(Motion.animation(.micro), value: message)
+                    if let retryTitle {
+                        Button(retryTitle, action: retry).buttonStyle(TextButtonStyle()).fixedSize()
+                    }
                 }
+                .font(.system(size: 11))
+                .transition(Motion.insert(.micro))
             }
-            .font(.system(size: 11))
         }
+        .animation(Motion.animation(.micro), value: phase.statusMessage != nil)
     }
 }
 

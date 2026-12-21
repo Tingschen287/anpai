@@ -10,29 +10,41 @@ import Testing
 /// meter, the source guard, and what a windowless host does with motion.
 @MainActor struct MotionTests {
     private typealias Curve = Motion.Curve
+    private static let instant = Curve(shape: .easeOut, duration: 0.05)
+    private static let quick = Curve(shape: .snappy, duration: 0.18)
     private static let micro = Curve(shape: .easeOut, duration: 0.12)
-    private static let fade = Curve(shape: .easeOut, duration: 0.2)
+    private static let fade = Curve(shape: .easeOut, duration: 0.18)
     private static let standard = Curve(shape: .smooth, duration: 0.24)
-    private static let structure = Curve(shape: .smooth, duration: 0.32)
+    private static let structure = Curve(shape: .smooth, duration: 0.30)
 
     /// plan-part2 §2.2's table, one row per use: (use, normal, reduced motion).
     private static let table: [(Motion.Use, Motion.Description, Motion.Description)] = [
+        (.animation(.instant), .curve(instant), .curve(nil)),
+        (.animation(.quick), .curve(quick), .curve(nil)),
         (.animation(.micro), .curve(micro), .curve(micro)),
         (.animation(.fade), .curve(fade), .curve(fade)),
         (.animation(.standard), .curve(standard), .curve(nil)),
         (.animation(.structure), .curve(structure), .curve(nil)),
+        (.exit(.instant), .curve(Curve(shape: .easeOut, duration: 0.05 * 0.7)), .curve(nil)),
+        (.exit(.quick), .curve(Curve(shape: .snappy, duration: 0.18 * 0.7)), .curve(nil)),
         (.exit(.micro), .curve(Curve(shape: .easeOut, duration: 0.12 * 0.7)), .curve(Curve(shape: .easeOut, duration: 0.12 * 0.7))),
-        (.exit(.fade), .curve(Curve(shape: .easeOut, duration: 0.2 * 0.7)), .curve(Curve(shape: .easeOut, duration: 0.2 * 0.7))),
+        (.exit(.fade), .curve(Curve(shape: .easeOut, duration: 0.18 * 0.7)), .curve(Curve(shape: .easeOut, duration: 0.18 * 0.7))),
         (.exit(.standard), .curve(Curve(shape: .smooth, duration: 0.24 * 0.7)), .curve(nil)),
-        (.exit(.structure), .curve(Curve(shape: .smooth, duration: 0.32 * 0.7)), .curve(nil)),
-        (.after(.micro, first: .structure), .curve(Curve(shape: .easeOut, duration: 0.12, delay: 0.32)), .curve(micro)),
-        (.after(.structure, first: .micro), .curve(Curve(shape: .smooth, duration: 0.32, delay: 0.12)), .curve(nil)),
+        (.exit(.structure), .curve(Curve(shape: .smooth, duration: 0.30 * 0.7)), .curve(nil)),
+        (.after(.micro, first: .structure), .curve(Curve(shape: .easeOut, duration: 0.12, delay: 0.30)), .curve(micro)),
+        (.after(.structure, first: .micro), .curve(Curve(shape: .smooth, duration: 0.30, delay: 0.12)), .curve(nil)),
         (.scroll, .curve(standard), .curve(nil)),
-        (.insert(.standard), .passage(.rise(8)), .passage(.fadeIn(micro))),
-        (.insert(.structure), .passage(.rise(8)), .passage(.fadeIn(micro))),
+        (.insert(.quick), .passage(.rise(6)), .passage(.fadeIn(micro))),
+        (.insert(.standard), .passage(.rise(6)), .passage(.fadeIn(micro))),
+        (.insert(.structure), .passage(.rise(6)), .passage(.fadeIn(micro))),
         (.insert(.micro), .passage(.fade), .passage(.fade)),
         (.appear, .passage(.appear), .passage(.appear)),
         (.banner, .passage(.drop), .passage(.fadeIn(micro))),
+        (.directionalBanner(.top), .passage(.edge(.top)), .passage(.fadeIn(micro))),
+        (.directionalBanner(.bottom), .passage(.edge(.bottom)), .passage(.fadeIn(micro))),
+        (.drawer, .passage(.drawer), .passage(.fadeIn(micro))),
+        (.panel(.trailing), .passage(.edge(.trailing)), .passage(.identity)),
+        (.popover, .passage(.popover), .passage(.fade)),
         (.fade, .passage(.fade), .passage(.fade)),
         (.still, .passage(.identity), .passage(.identity)),
         (.content(.text), .swap(.opacity), .swap(.opacity)),
@@ -57,17 +69,18 @@ import Testing
         for use in uses {
             for reduced in [false, true] {
                 guard case .curve(let curve) = Motion.describe(use, reduced: reduced), let curve else { continue }
-                #expect(curve.duration > 0 && curve.duration <= 0.32, "\(use)")
-                #expect(curve.delay >= 0 && curve.delay <= 0.32, "\(use)")
+                #expect(curve.duration > 0 && curve.duration <= Self.structure.duration, "\(use)")
+                #expect(curve.delay >= 0 && curve.delay <= Self.structure.duration, "\(use)")
                 if reduced { #expect(curve.delay == 0, "减少动态时不等：\(use)") }
             }
         }
     }
 
     @Test func curvesTranslateToTheirAnimations() {
+        #expect(Self.quick.animation == .snappy(duration: 0.18))
         #expect(Self.micro.animation == .easeOut(duration: 0.12))
         #expect(Self.standard.animation == .smooth(duration: 0.24))
-        #expect(Curve(shape: .easeOut, duration: 0.12, delay: 0.32).animation == .easeOut(duration: 0.12).delay(0.32))
+        #expect(Curve(shape: .easeOut, duration: 0.12, delay: 0.30).animation == .easeOut(duration: 0.12).delay(0.30))
     }
 
     /// Views read the switch; flipping it changes what they get. Set and restored without suspending.
@@ -80,6 +93,9 @@ import Testing
         #expect(Motion.animation(.standard) == .smooth(duration: 0.24))
         #expect(Motion.scroll == .smooth(duration: 0.24))
         #expect(Motion.travels)
+        #expect(Motion.panelChange(opening: true) == Motion.animation(.structure))
+        #expect(Motion.panelChange(opening: false) == Motion.exit(.structure))
+        #expect(Motion.quotaCardChange(open: false) == Motion.exit(.quick))
         shared.override = true
         #expect(Motion.reduced)
         #expect(Motion.animation(.standard) == nil)
@@ -88,6 +104,9 @@ import Testing
         #expect(Motion.animation(.micro) == .easeOut(duration: 0.12))
         #expect(Motion.animation(.micro, after: .structure) == .easeOut(duration: 0.12))
         #expect(!Motion.travels)
+        #expect(Motion.panelChange(opening: true) == nil)
+        #expect(Motion.panelChange(opening: false) == nil)
+        #expect(Motion.quotaCardChange(open: false) == Motion.exit(.fade))
     }
 
     /// A body that read the switch is drawn again when it changes (plan §2.2: no restart).
@@ -155,10 +174,82 @@ import Testing
         #expect((lines[3]["frames"] as? Int ?? 0) >= 59)
         #expect(lines[0]["start_s"] as? Double == 0.5)
         for line in lines {
-            #expect(Set(line.keys).isSuperset(of: ["kind", "start_s", "end_s", "frames", "refresh_ms", "max_ms",
-                                                   "p95_ms", "over_2x", "ok"]))
+            #expect(Set(line.keys).isSuperset(of: ["kind", "start_s", "end_s", "frames", "refresh_ms",
+                                                   "max_ms", "p95_ms", "over_2x", "hitch_ms_per_s",
+                                                   "reduced_motion", "ok"]))
             #expect(line["refresh_ms"] as? Double == 16.7)
+            #expect(line["reduced_motion"] as? Bool == false)
         }
+        #expect(lines[0]["hitch_ms_per_s"] as? Double == 0)
+        #expect((lines[1]["hitch_ms_per_s"] as? Double ?? 0) >= FrameMeter.maxHitchMsPerSecond)
+    }
+
+    @Test func theFrameMeterTracksScrollHitchRatioAndReducedMotion() {
+        let shared = MotionSwitch.shared
+        let before = shared.override
+        defer { shared.override = before }
+        shared.override = false
+
+        var lines: [[String: Any]] = []
+        let meter = FrameMeter(origin: 10) { data in
+            if let line = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { lines.append(line) }
+        }
+        let refresh = 1.0 / 120.0
+        meter.scroll(true, at: 10.0)
+        for step in 0...60 {
+            meter.frame(at: 10.0 + Double(step) * refresh, refresh: refresh)
+        }
+        meter.scroll(false, at: 10.5)
+        meter.frame(at: 10.5 + refresh, refresh: refresh)
+
+        // Second scroll segment with a 3x hitch and reduced motion enabled.
+        shared.override = true
+        meter.frame(at: 11.0, refresh: refresh)
+        meter.scroll(true, at: 11.0)
+        var t = 11.0
+        for step in 0..<40 {
+            t += step == 20 ? 3 * refresh : refresh
+            meter.frame(at: t, refresh: refresh)
+        }
+        meter.scroll(false, at: t)
+        meter.frame(at: t + refresh, refresh: refresh)
+
+        #expect(lines.count == 2)
+        #expect(lines[0]["kind"] as? String == "scroll")
+        #expect(lines[0]["ok"] as? Bool == true)
+        #expect(lines[0]["over_2x"] as? Int == 0)
+        #expect(lines[0]["hitch_ms_per_s"] as? Double == 0)
+        #expect(lines[0]["reduced_motion"] as? Bool == false)
+        #expect(lines[0]["refresh_ms"] as? Double == 8.3)
+
+        #expect(lines[1]["kind"] as? String == "scroll")
+        #expect(lines[1]["ok"] as? Bool == false)
+        #expect(lines[1]["over_2x"] as? Int == 1)
+        #expect((lines[1]["hitch_ms_per_s"] as? Double ?? 0) >= FrameMeter.maxHitchMsPerSecond)
+        #expect(lines[1]["reduced_motion"] as? Bool == true)
+    }
+
+    /// R2-04: Sheets always suppress AppKit's display-link zoom/blur reveal and land directly at
+    /// their final state, regardless of foreground/background or Reduce Motion.
+    @Test func sheetLandingPolicyAndWindowConfigurationLandImmediately() {
+        for active in [false, true] {
+            for visible in [false, true] {
+                for reduced in [false, true] {
+                    let policy = Motion.SheetLanding.resolve(appActive: active, windowVisible: visible, reduced: reduced)
+                    #expect(policy.disablesSystemAnimation)
+                    #expect(policy.landsImmediately)
+                }
+            }
+        }
+        // Offscreen NSWindow (never ordered front or shown on screen).
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 580, height: 480),
+                              styleMask: [.titled], backing: .buffered, defer: true)
+        window.animationBehavior = .alertPanel
+        window.alphaValue = 0.25
+        Motion.landSheet(window)
+        #expect(window.animationBehavior == .none)
+        #expect(window.animations.isEmpty)
+        #expect(window.alphaValue == 1)
     }
 
     @Test func aStoppedMeterWritesNothingAndAnUnwritableLogLeavesItOff() {
@@ -488,6 +579,8 @@ import Testing
         let transitions: [(String, AnyTransition)] = [
             ("opacity", .opacity), ("identity", .identity), ("Motion.appear", Motion.appear),
             ("Motion.insert", Motion.insert(.standard)), ("Motion.banner", Motion.banner), ("Motion.fade", Motion.fade),
+            ("top banner", Motion.banner(.top)), ("bottom banner", Motion.banner(.bottom)),
+            ("drawer", Motion.drawer), ("panel", Motion.panel(.trailing)), ("popover", Motion.popover),
             ("opacity on its own curve", AnyTransition.opacity.animation(.linear(duration: 2))),
         ]
         for (name, transition) in transitions {

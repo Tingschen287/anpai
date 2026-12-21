@@ -1,17 +1,23 @@
+import AppKit
 import SwiftUI
 
 public struct MainColumn: View {
     let store: ProjectStore
     let state: ShellState
     let showsContext: Bool
+    private var openWorkspace: (() -> Void)?
     let accent: Color
     let ink: Color
     let toggleContext: () -> Void
     let conversation: ConversationModel
     let decisionsShown: Bool
     @State private var editing = false
+    @State private var focusSession: String?
     @State private var showsProjectErrorDetail = false
     @Environment(\.colorScheme) private var scheme
+    #if DEBUG
+    var measureSessionMenu: ((CGSize) -> Void)?
+    #endif
 
     static func nodeStatusWord(_ status: String) -> String {
         switch status {
@@ -48,14 +54,20 @@ public struct MainColumn: View {
     }
 
     init(store: ProjectStore, state: ShellState, showsContext: Bool, accent: Color, ink: Color,
-         conversation: ConversationModel, decisionsShown: Bool, toggleContext: @escaping () -> Void) {
+         conversation: ConversationModel, decisionsShown: Bool, openWorkspace: (() -> Void)? = nil,
+         toggleContext: @escaping () -> Void) {
         self.store = store; self.state = state; self.showsContext = showsContext
         self.accent = accent; self.ink = ink; self.conversation = conversation
         self.decisionsShown = decisionsShown; self.toggleContext = toggleContext
+        self.openWorkspace = openWorkspace
+    }
+
+    private var titleText: String {
+        DisplayText.clean(conversation.selectedBot?.name ?? store.snapshot?.project.displayName ?? "安排")
     }
 
     private var title: some View {
-        Text(DisplayText.clean(conversation.selectedBot?.name ?? store.snapshot?.project.displayName ?? "安排"))
+        Text(titleText)
             .font(.system(size: Metrics.chatTitle, weight: .semibold))
             .lineLimit(1).truncationMode(.tail)
             .accessibilityIdentifier("main-title")
@@ -64,6 +76,10 @@ public struct MainColumn: View {
     @ViewBuilder private var sessionTitle: some View {
         let choices = conversation.sessionChoices
         if choices.count > 1 {
+            let date = conversation.selectedSession.flatMap { session in
+                session.id == choices.first?.id ? nil : SessionDate.label(session.started_at)
+            }
+            let menuWidth = sessionMenuWidth(date: date)
             // Native menu owns arrow keys, Return and Escape, and keeps selection on cancel.
             Menu {
                 ForEach(choices, id: \.id) { session in
@@ -80,46 +96,82 @@ public struct MainColumn: View {
             } label: {
                 HStack(spacing: Space.xs) {
                     title
-                    if let selected = conversation.selectedSession, selected.id != choices.first?.id {
+                    if let date {
                         ViewThatFits(in: .horizontal) {
-                            Text(SessionDate.label(selected.started_at)).font(.caption).fixedSize()
+                            Text(date).font(.system(size: Metrics.chatCaption)).fixedSize()
+                                .contentTransition(Motion.content(.text))
+                                .animation(Motion.animation(.micro), value: date)
                             EmptyView()
                         }
                     }
                     Image(systemName: "chevron.down").font(.caption2)
-                }.frame(height: Metrics.chatAction)
+                }
+                .padding(.horizontal, Space.xs)
+                .frame(width: menuWidth, height: Metrics.chatAction)
+                .background(ChatPalette.surface(.hover, dark: scheme == .dark), in: RoundedRectangle(cornerRadius: Metrics.radius))
             }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize(horizontal: false, vertical: true)
-            .help("切换会话").accessibilityLabel("切换会话")
+            .menuStyle(.borderlessButton).menuIndicator(.hidden)
+            .frame(width: menuWidth)
+            .clipped()
+            .contentShape(Rectangle())
+            .help("切换对话").accessibilityLabel("切换对话")
             .accessibilityIdentifier("conversation-history")
+            #if DEBUG
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { measureSessionMenu?($0) }
+            #endif
         } else { title }
     }
 
+    private func sessionMenuWidth(date: String?) -> CGFloat {
+        let titleWidth = (titleText as NSString).size(withAttributes: [
+            .font: NSFont.systemFont(ofSize: Metrics.chatTitle, weight: .semibold)
+        ]).width
+        let dateWidth = date.map {
+            ($0 as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: Metrics.chatCaption)]).width + Space.xs
+        } ?? 0
+        // Account for the chevron, its gap and the two horizontal insets.
+        return min(Metrics.chatSessionMenuMax, ceil(titleWidth + dateWidth + Metrics.headerSymbol + 3 * Space.xs))
+    }
+
     private func chatHeader(dark: Bool) -> some View {
-        HStack(spacing: Space.xs) {
+        let showsStart = !decisionsShown && store.selectedNode == nil && conversation.selectedBot != nil
+            && conversation.selectedSession?.state == "unknown" && conversation.startTitle != nil
+        return HStack(spacing: Space.xs) {
             if decisionsShown {
-                Image(systemName: "tray").frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
+                Image(systemName: "tray")
+                    .font(.system(size: 16, weight: .medium))
+                    .frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
+                    .background(ChatPalette.surface(.hover, dark: dark), in: RoundedRectangle(cornerRadius: Metrics.radius, style: .continuous))
                 Text("要你定").font(.system(size: Metrics.chatTitle, weight: .semibold))
                     .accessibilityIdentifier("main-title")
+            } else if let node = store.selectedNode {
+                Button {
+                    state.select(section: .conversation)
+                    store.selectedNode = nil
+                } label: {
+                    Label("返回对话", systemImage: "chevron.left")
+                }
+                .buttonStyle(ChatSecondaryButtonStyle(compact: true))
+                .accessibilityIdentifier("node-return-to-chat")
+                Text(node.displayName).font(.system(size: Metrics.chatNote))
+                    .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                    .lineLimit(1).truncationMode(.middle)
             } else {
                 let bot = conversation.selectedBot
                 BotAvatar(style: BotAvatarStyle.resolve(id: bot?.id ?? "main", type: bot?.type ?? "supervisor",
                                                         avatar: bot?.avatar ?? "circle", dark: dark),
                           size: Metrics.rowIcon)
                 sessionTitle
-                if let node = store.selectedNode {
-                    Text(node.displayName).font(.system(size: Metrics.chatNote))
-                        .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
-                        .lineLimit(1).truncationMode(.middle)
-                }
             }
             Spacer(minLength: 0)
             if !decisionsShown, store.selectedNode == nil, conversation.selectedBot != nil {
-                if let start = conversation.startTitle {
-                    Button(start) { Task { await conversation.startSession() } }
-                        .fixedSize()
-                        .disabled(conversation.busy || conversation.connection != .connected)
-                        .accessibilityIdentifier("conversation-start")
+                if showsStart {
+                    ChatIconButton("square.and.pencil", help: "新开对话") {
+                        Task { await conversation.startChat(focus: $focusSession) }
+                    }
+                    .disabled(conversation.busy || conversation.connection != .connected)
+                    .accessibilityIdentifier("conversation-start")
+                    .transition(Motion.appear)
                 }
                 Button { editing = true } label: {
                     ZStack {
@@ -135,9 +187,10 @@ public struct MainColumn: View {
                 Divider().frame(height: Space.m)
             }
             ChatIconButton("sidebar.right", help: "关联项目", selected: showsContext) {
-                withAnimation(Motion.animation(.structure)) { toggleContext() }
+                toggleContext()
             }.accessibilityIdentifier("toggle-context")
         }
+        .motionPresence(showsStart, tier: .quick)
         .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
         .padding(.leading, Space.l).padding(.trailing, Space.m)
         .chatTitleBar()
@@ -161,7 +214,7 @@ public struct MainColumn: View {
                     Spacer()
                 }
                 .padding(.leading, Space.m).padding(.trailing, Space.xs)
-                .frame(height: Metrics.header)
+                .chatTitleBar()
                 .overlay(alignment: .bottom) { Hairline() }
             } else {
                 chatHeader(dark: dark)
@@ -171,9 +224,17 @@ public struct MainColumn: View {
             // page never shows a node even if one is still selected (R4).
             let node = state.route.section == .staff ? nil : store.selectedNode
             if state.route.section == .conversation && decisionsShown {
-                DecisionsView(model: conversation)
+                DecisionsView(model: conversation, projectName: store.snapshot?.project.displayName)
             } else if state.route.section == .conversation && node == nil {
-                ConversationView(model: conversation)
+                if conversation.offersWorkspaceSetup, let openWorkspace {
+                    Button("设置工作空间", action: openWorkspace)
+                        .buttonStyle(ChatPrimaryButtonStyle())
+                        .accessibilityIdentifier("empty-workspace-settings")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ConversationView(model: conversation, focusSession: $focusSession,
+                                     projectName: store.snapshot?.project.displayName)
+                }
             } else if let error = store.errorCode {
                 VStack(spacing: Space.s) {
                     Image(systemName: "exclamationmark.circle").font(.system(size: 24, weight: .light))

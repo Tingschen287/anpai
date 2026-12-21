@@ -71,7 +71,7 @@ final class ConversationModel {
     private func recordPreview(_ stamp: ReplyStamp, text: String?) {
         let key = DraftKey(botID: stamp.botID, sessionID: stamp.sessionID)
         if let old = previews[key], old.stamp.seq > stamp.seq { return }
-        let line = text.flatMap { DecisionRow.firstLine($0)?.text }
+        let line = text.flatMap { DecisionRow.lastLine($0)?.text }
         let sentence = line.map { line in
             let first = line.range(of: #"[。！？!?]|\.(?=\s|$)"#, options: .regularExpression)
             return String(line[..<(first?.upperBound ?? line.endIndex)].prefix(120))
@@ -106,19 +106,100 @@ final class ConversationModel {
         let sessionID: String, turnID: String?, anchor: String?
         var id: String { cursor.epoch + ":" + String(cursor.seq) }
     }
+    /// Isolated observable buffer for a single turn's streamed output (R1/R2).
+    /// Appending in-order chunks is O(1) amortized and updates only this object's `cachedText`
+    /// and `textVersion`, avoiding invalidation of `ConversationModel.turns` and historical rows.
+    @Observable final class TurnStreamState {
+        private(set) var chunks: [Int: String] = [:]
+        private(set) var cachedText = ""
+        private(set) var textVersion = 0
+        @ObservationIgnored private var maxOffset = Int.min
+
+        init(chunks: [Int: String] = [:]) {
+            if !chunks.isEmpty { replaceChunks(chunks) }
+        }
+
+        func append(_ chunk: String, offset: Int) {
+            if chunks[offset] == chunk { return }
+            let inOrder = offset > maxOffset && chunks[offset] == nil
+            chunks[offset] = chunk
+            if inOrder {
+                cachedText.append(chunk)
+                maxOffset = offset
+            } else {
+                rebuildCachedText()
+            }
+            textVersion &+= 1
+        }
+
+        func replaceChunks(_ newChunks: [Int: String]) {
+            chunks = newChunks
+            rebuildCachedText()
+            textVersion &+= 1
+        }
+
+        func copy() -> TurnStreamState {
+            let clone = TurnStreamState()
+            clone.chunks = chunks
+            clone.cachedText = cachedText
+            clone.textVersion = textVersion
+            clone.maxOffset = maxOffset
+            return clone
+        }
+
+        private func rebuildCachedText() {
+            let ordered = chunks.keys.sorted()
+            cachedText = ordered.compactMap { chunks[$0] }.joined()
+            maxOffset = ordered.last ?? Int.min
+        }
+    }
+
     struct Turn: Identifiable, Equatable {
         enum Kind { case unknown, conversation, background }
 
         let id: String, sessionID: String
-        var chunks: [Int: String] = [:]
+        var stream = TurnStreamState()
+        var chunks: [Int: String] {
+            get { stream.chunks }
+            set {
+                if !isKnownUniquelyReferenced(&stream) { stream = stream.copy() }
+                stream.replaceChunks(newValue)
+            }
+        }
         var tools: [ToolActivity] = []
         var toolEvents: [Int: AnpaiAPI.TurnEvent] = [:]
         var state = "running"
         var failureReason: String?
         var inputMID: String?
         var kind: Kind = .unknown
+        var durationMS: Int? = nil
         var key: TurnKey { TurnKey(sessionID: sessionID, turnID: id) }
-        var text: String { chunks.keys.sorted().compactMap { chunks[$0] }.joined() }
+        var text: String { stream.cachedText }
+        var textVersion: Int { stream.textVersion }
+
+        init(id: String, sessionID: String, chunks: [Int: String] = [:], tools: [ToolActivity] = [],
+             toolEvents: [Int: AnpaiAPI.TurnEvent] = [:], state: String = "running",
+             failureReason: String? = nil, inputMID: String? = nil, kind: Kind = .unknown,
+             durationMS: Int? = nil) {
+            self.id = id
+            self.sessionID = sessionID
+            self.stream = TurnStreamState(chunks: chunks)
+            self.tools = tools
+            self.toolEvents = toolEvents
+            self.state = state
+            self.failureReason = failureReason
+            self.inputMID = inputMID
+            self.kind = kind
+            self.durationMS = durationMS
+        }
+
+        static func == (lhs: Turn, rhs: Turn) -> Bool {
+            lhs.id == rhs.id && lhs.sessionID == rhs.sessionID && lhs.state == rhs.state
+                && lhs.failureReason == rhs.failureReason && lhs.inputMID == rhs.inputMID
+                && lhs.kind == rhs.kind && lhs.durationMS == rhs.durationMS
+                && lhs.tools == rhs.tools && lhs.toolEvents == rhs.toolEvents
+                && (lhs.stream === rhs.stream || lhs.stream.chunks == rhs.stream.chunks)
+        }
     }
     /// One message from the moment Send is pressed: its mid is its identity until the history
     /// read carries the same mid. The phase is the single record of where that message is.
@@ -134,7 +215,7 @@ final class ConversationModel {
             case .sending: "发送中"
             case .sent: nil
             case .failed: failure ?? "没送到"
-            case .sendUnconfirmed: "还没确认消息送到"
+            case .sendUnconfirmed: "送达未确认"
             }
         }
     }
@@ -310,6 +391,18 @@ final class ConversationModel {
     private var unreadableRereadUsed = false
     /// Only the first snapshot read of a launch re-reads itself; later ones leave the entry to the reader.
     private var sawFirstSnapshot = false
+    var hasLoadedSnapshot: Bool { sawFirstSnapshot }
+    var canPresentStartupWizard: Bool {
+        hasLoadedSnapshot && unreadableSnapshotRows == 0 && sessions.isEmpty && selectedSessionID == nil
+            && history.isEmpty && turns.isEmpty && work.tasks.isEmpty && openDecisions.isEmpty
+            && busyConversations.isEmpty && pendingStarts.isEmpty && imports.isEmpty
+            && drafts.values.allSatisfy { $0.text.isEmpty && $0.pictures.isEmpty }
+    }
+
+    var offersWorkspaceSetup: Bool { sawFirstSnapshot && bots.isEmpty && sessions.isEmpty }
+    /// Client-side arrival timestamps for decisions created live on the stream (the frozen A2
+    /// contract carries no `created_at` column on `decisions`).
+    private(set) var decisionCreatedAt: [String: String] = [:]
     /// 换对象后的读取槽：300ms 内不写字，超过才写「正在读取…」；读完就收起。
     enum TimelineReading: Equatable { case none, slot, reading }
     private(set) var timelineReading: TimelineReading = .none
@@ -354,7 +447,7 @@ final class ConversationModel {
     var draftPictures: [ChatPicture] { selectedDraftKey.flatMap { drafts[$0]?.pictures } ?? [] }
     var draftVersion: Int { selectedDraftKey.flatMap { drafts[$0]?.version } ?? 0 }
     var pictureAccessIssue: String? {
-        guard let session = selectedSession, session.bot_id == selectedBotID else { return "先启动会话" }
+        guard let session = selectedSession, session.bot_id == selectedBotID else { return "先开始对话" }
         return !canType || session.state == "ended" ? "这个会话只读" : nil
     }
     private var currentImports: Int { selectedDraftKey.flatMap { imports[$0] } ?? 0 }
@@ -525,7 +618,7 @@ final class ConversationModel {
                 originals.removeValue(forKey: row.id)
             }
         } catch {
-            if editorID == editor { pictureIssue = "图片读取失败，请重读后再试" }
+            if editorID == editor { pictureIssue = "图片读取失败，请重新读取" }
         }
     }
 
@@ -674,8 +767,13 @@ final class ConversationModel {
     var settledDecisions: [AnpaiAPI.Decision] { decisions.filter { $0.state != "open" } }
     var expandedDecision: AnpaiAPI.Decision? { decisions.first { $0.id == expandedDecisionID } }
 
-    /// Called by the pinned row. Stream updates and snapshots never open a card.
+    /// Toggles the in-chat decision drawer when there is a single pending decision.
+    /// Stream updates and snapshots never open a card.
     func openDecisionFromChat() -> Bool {
+        if expandedDecisionID != nil {
+            closeExpandedDecision()
+            return false
+        }
         guard pendingDecisionCount == 1, let only = openDecisions.first else {
             closeExpandedDecision()
             return false
@@ -702,10 +800,13 @@ final class ConversationModel {
         return unreadableSnapshotRows
     }
     func choice(for decisionID: String) -> String? {
-        guard let option = decisionChoices[decisionID],
-              decisions.contains(where: { $0.id == decisionID && $0.state == "open" && $0.options.contains(option) })
-        else { return nil }
-        return option
+        guard let decision = decisions.first(where: { $0.id == decisionID && $0.state == "open" }) else {
+            return nil
+        }
+        if let option = decisionChoices[decisionID], decision.options.contains(option) {
+            return option
+        }
+        return nil
     }
     /// Picking sends nothing. While an answer is being signed or its result is unconfirmed the pick stays.
     /// Picking another option drops a lapsed confirmation of the old one.
@@ -795,7 +896,7 @@ final class ConversationModel {
     var startTitle: String? {
         guard canStartNewSession, !retryStartAvailable, !retryResumeAvailable, !retrySendAvailable,
               !retryInterruptAvailable, !retryInboxResumeAvailable else { return nil }
-        return selectedSession == nil ? "启动会话" : "新开会话"
+        return selectedSession == nil ? "开始对话" : "新开对话"
     }
     var canStartNewSession: Bool {
         selectedBot != nil && (selectedSession == nil || ["unknown", "ended"].contains(selectedSession!.state))
@@ -850,7 +951,7 @@ final class ConversationModel {
          pause: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
          slotDelay: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
         self.client = client; self.proof = proof; self.now = now; self.pause = pause; self.slotDelay = slotDelay
-        self.work = WorkModel(client: client)
+        self.work = WorkModel(client: client, proof: proof)
         self.events = EventModel(client: client)
     }
     private func rejected(_ status: Int) -> Bool { (400..<500).contains(status) || status == 501 }
@@ -1029,6 +1130,7 @@ final class ConversationModel {
                 poll(output.session_id, output.turn_id)
             case .turn(let event):
                 let i = turnIndex(event.turn_id, sessionID: event.session_id)
+                if let duration = event.duration_ms { turns[i].durationMS = duration }
                 if event.kind == "tool_call" || event.kind == "tool_result" {
                     recordTool(event, seq: stream.seq, index: i)
                 } else if event.kind == "error" {
@@ -1047,7 +1149,16 @@ final class ConversationModel {
                 }
             case .run(let run): work.update(run)
             case .event(let event): events.update(event)
-            case .decisionCreated(let decision), .decisionAnswered(let decision), .decisionExpired(let decision):
+            case .decisionCreated(let decision):
+                if decisionCreatedAt[decision.id] == nil {
+                    decisionCreatedAt[decision.id] = ISO8601DateFormatter().string(from: Date())
+                }
+                let cursor = AnpaiAPI.Cursor(epoch: stream.epoch, seq: stream.seq)
+                if !Self.covers(decisionSnapshotCursor, cursor), !Self.covers(streamDecisionCursors[decision.id], cursor) {
+                    streamDecisionCursors[decision.id] = cursor
+                    upsert(decision); events.decisionChanged(decision)
+                }
+            case .decisionAnswered(let decision), .decisionExpired(let decision):
                 let cursor = AnpaiAPI.Cursor(epoch: stream.epoch, seq: stream.seq)
                 if !Self.covers(decisionSnapshotCursor, cursor), !Self.covers(streamDecisionCursors[decision.id], cursor) {
                     streamDecisionCursors[decision.id] = cursor
@@ -1107,7 +1218,7 @@ final class ConversationModel {
                             throw APIClientError.invalidResponse
                         }
                         if turns.first(where: { $0.id == turn.id && $0.sessionID == turn.sessionID })?.state == "running" {
-                            applyTurnState(session: turn.sessionID, turn: turn.id, state: status.state)
+                            applyTurnState(session: turn.sessionID, turn: turn.id, state: status.state, durationMS: status.duration_ms)
                         }
                     }
                     if let selected = selectedSessionID,
@@ -1167,11 +1278,14 @@ final class ConversationModel {
         turns.append(Turn(id: id, sessionID: sessionID)); return turns.count - 1
     }
     private func recordOutput(_ output: AnpaiAPI.Output, index: Int) {
-        if let existing = turns[index].chunks[output.offset] {
+        let state = turns[index].stream
+        if let existing = state.chunks[output.offset] {
             if existing != output.chunk {
                 setNotice("输出片段冲突", category: .outputConflict, for: draftKey(for: output.session_id))
             }
-        } else { turns[index].chunks[output.offset] = output.chunk }
+        } else {
+            state.append(output.chunk, offset: output.offset)
+        }
     }
     private func recordFailureReason(_ event: AnpaiAPI.TurnEvent, index: Int? = nil) {
         guard !event.late, event.payload["code"] != .string("INTERRUPT_NOT_DISPATCHED"),
@@ -1213,9 +1327,17 @@ final class ConversationModel {
                     case .turn(let event) where sessionIDs.contains(event.session_id)
                         && ["tool_call", "tool_result"].contains(event.kind):
                         let index = historyTurnIndex(event.turn_id, sessionID: event.session_id)
+                        if let duration = event.duration_ms { turns[index].durationMS = duration }
                         recordTool(event, seq: seq, index: index)
                     case .turn(let event) where event.kind == "error" && sessionIDs.contains(event.session_id):
+                        if let duration = event.duration_ms {
+                            turns[historyTurnIndex(event.turn_id, sessionID: event.session_id)].durationMS = duration
+                        }
                         recordFailureReason(event)
+                    case .turn(let event) where sessionIDs.contains(event.session_id) && event.duration_ms != nil:
+                        if let duration = event.duration_ms {
+                            turns[historyTurnIndex(event.turn_id, sessionID: event.session_id)].durationMS = duration
+                        }
                     default: break
                     }
                 }
@@ -1236,6 +1358,10 @@ final class ConversationModel {
     }
     private func upsert(_ session: AnpaiAPI.Session) {
         if let i = sessions.firstIndex(where: { $0.id == session.id }) { sessions[i] = session } else { sessions.append(session) }
+        if let interrupted = session.interrupted_turn, let duration = interrupted.duration_ms,
+           let i = turns.firstIndex(where: { $0.id == interrupted.id && $0.sessionID == interrupted.session_id }) {
+            turns[i].durationMS = duration
+        }
     }
     private func upsert(_ decision: AnpaiAPI.Decision) {
         if let i = decisions.firstIndex(where: { $0.id == decision.id }) { decisions[i] = decision } else { decisions.append(decision) }
@@ -1443,7 +1569,7 @@ final class ConversationModel {
                 else if journal[id] != nil, pendingSends[id] == nil { restartIssue[id] = Self.restartIssueText }
                 for (turn, kind) in restored {
                     recordDelivery(turn)
-                    applyTurnState(session: turn.session_id, turn: turn.id, state: turn.state)
+                    applyTurnState(session: turn.session_id, turn: turn.id, state: turn.state, durationMS: turn.duration_ms)
                     let index = turnIndex(turn.id, sessionID: turn.session_id)
                     if kind == .background || turns[index].kind == .unknown {
                         turns[index].kind = kind
@@ -1611,7 +1737,7 @@ final class ConversationModel {
             leaseReadFailures[id, default: 0] += 1
             if displaysLease(id) {
                 isReadOnly = false
-                leaseStatus = leaseReadFailures[id]! > 1 ? "这个会话暂时发不了消息" : nil
+                leaseStatus = leaseReadFailures[id]! > 1 ? "这段对话暂时发不了消息" : nil
             }
             if leaseReadFailures[id] == 1 { Task { await checkLease(id) } }
         }
@@ -1629,7 +1755,7 @@ final class ConversationModel {
         } catch {
             await checkLease(id)
             if displaysLease(id), !isReadOnly {
-                leaseStatus = "这个会话暂时发不了消息"
+                leaseStatus = "这段对话暂时发不了消息"
             }
             throw error
         }
@@ -1710,7 +1836,7 @@ final class ConversationModel {
             _ = try await acquire(sessionID)
         } catch {
             if originals[mid] != nil {
-                let reason = leaseStatus ?? (connection != .connected ? "连不上本机服务，请稍后再试" : "这个会话暂时发不了消息")
+                let reason = leaseStatus ?? (connection != .connected ? "连不上本机服务，请稍后再试" : "这段对话暂时发不了消息")
                 await restoreRefusedPictures(mid, key: conversationKey, clearedVersion: clearedVersion, reason: reason)
             } else { failEcho(mid) }
             endBusy(conversationKey)
@@ -1920,7 +2046,7 @@ final class ConversationModel {
     }
     private func markSendUnconfirmed(_ pending: PendingSend) {
         setEchoPhase(pending.input.mid, .sendUnconfirmed)
-        setNotice("还没确认消息送到", category: .send, for: pending.draftKey)
+        setNotice("送达未确认", category: .send, for: pending.draftKey)
     }
     func interrupt() async {
         guard let id = selectedSessionID, let key = selectedDraftKey, let turn = activeTurn,
@@ -1946,7 +2072,7 @@ final class ConversationModel {
                run.id == turn.id, run.session_id == id, run.status == "running" {
                 await requestRunInterrupt(turn)
             } else {
-                setNotice("打断没成功：" + (leaseStatus ?? "连不上本机服务"), category: .interrupt, for: key)
+                setNotice("停止没成功：" + (leaseStatus ?? "连不上本机服务"), category: .interrupt, for: key)
             }
         }
     }
@@ -1992,12 +2118,12 @@ final class ConversationModel {
         } catch let error as APIClientError where rejected(error) {
             forgetInterrupt(pending)
             if case .remote(_, "TURN_STOP_UNCONFIRMED") = error {
-                setInterruptMessage(pending, "打断没成功：确认不了这一轮归谁管")
+                setInterruptMessage(pending, "停止没成功：确认不了这一轮归谁管")
             } else {
-                setInterruptMessage(pending, "打断没成功：服务拒绝了这次请求")
+                setInterruptMessage(pending, "停止没成功：服务拒绝了这次请求")
             }
         } catch {
-            setInterruptMessage(pending, "还没确认已打断")
+            setInterruptMessage(pending, "还没确认已停止")
         }
     }
     private func performInterrupt(_ requested: PendingInterrupt) async {
@@ -2010,11 +2136,11 @@ final class ConversationModel {
         do { handle = try await acquire(pending.sessionID) }
         catch {
             if pending.mayHaveBeenDispatched {
-                setInterruptMessage(pending, "还没确认已打断")
+                setInterruptMessage(pending, "还没确认已停止")
                 poll(pending.sessionID, pending.turnID)
             } else {
                 forgetInterrupt(pending); restoreRunning(pending)
-                setInterruptMessage(pending, "打断没成功：" + ((displaysLease(pending.sessionID) ? leaseStatus : nil) ?? "这个会话暂时发不了消息"))
+                setInterruptMessage(pending, "停止没成功：" + ((displaysLease(pending.sessionID) ? leaseStatus : nil) ?? "这段对话暂时发不了消息"))
             }
             return
         }
@@ -2032,11 +2158,11 @@ final class ConversationModel {
             } catch {
                 if pendingInterrupts[pending.turnKey]?.key == pending.key {
                     if pending.mayHaveBeenDispatched {
-                        setInterruptMessage(pending, "还没确认已打断")
+                        setInterruptMessage(pending, "还没确认已停止")
                         poll(pending.sessionID, pending.turnID)
                     } else {
                         forgetInterrupt(pending); restoreRunning(pending)
-                        setInterruptMessage(pending, "打断没成功：查不到这一轮的状态")
+                        setInterruptMessage(pending, "停止没成功：查不到这一轮的状态")
                     }
                 }
                 return
@@ -2073,17 +2199,17 @@ final class ConversationModel {
                 if let retry = interruptFailed(pending, reason: failure.reason) { await recheckAndRetryInterrupt(retry) }
             } else if previouslyUncertain && rejected(error) {
                 acceptedInterrupts[pending.turnKey] = pending
-                setInterruptMessage(pending, "还没确认已打断")
+                setInterruptMessage(pending, "还没确认已停止")
             } else if case .remote(status: 409, code: "CONFLICT") = error {
                 if let retry = interruptFailed(pending, reason: "CONFLICT") { await recheckAndRetryInterrupt(retry) }
             } else if rejected(error) { _ = interruptFailed(pending, reason: nil) }
-            else { acceptedInterrupts[pending.turnKey] = pending; setInterruptMessage(pending, "还没确认已打断") }
+            else { acceptedInterrupts[pending.turnKey] = pending; setInterruptMessage(pending, "还没确认已停止") }
             poll(pending.sessionID, pending.turnID)
         } catch {
             interruptInFlight.remove(pending.key)
             if let failure = takeDeferredFailure(pending) {
                 if let retry = interruptFailed(pending, reason: failure.reason) { await recheckAndRetryInterrupt(retry) }
-            } else { acceptedInterrupts[pending.turnKey] = pending; setInterruptMessage(pending, "还没确认已打断") }
+            } else { acceptedInterrupts[pending.turnKey] = pending; setInterruptMessage(pending, "还没确认已停止") }
             poll(pending.sessionID, pending.turnID)
         }
     }
@@ -2112,7 +2238,7 @@ final class ConversationModel {
             return retry
         }
         let status = displaysLease(pending.sessionID) ? leaseStatus : nil
-        setInterruptMessage(pending, "打断没成功：" + (status ?? (reason == "CONFLICT" ? "这一轮的状态变了" : "CLI 没收到")))
+        setInterruptMessage(pending, "停止没成功：" + (status ?? (reason == "CONFLICT" ? "这一轮的状态变了" : "CLI 没收到")))
         return nil
     }
     private func interruptNotDispatched(_ event: AnpaiAPI.TurnEvent, epoch: String, seq: Int) {
@@ -2123,7 +2249,7 @@ final class ConversationModel {
         // A rejection from an earlier lost response may arrive after a retry was
         // dispatched. It is not evidence that the later attempt was undelivered.
         if pending.ambiguousRetry {
-            setInterruptMessage(pending, "还没确认已打断")
+            setInterruptMessage(pending, "还没确认已停止")
             poll(pending.sessionID, pending.turnID)
             return
         }
@@ -2164,7 +2290,7 @@ final class ConversationModel {
         do {
             let turn = try await client.get(["v1", "sessions", pending.sessionID, "turns", pending.turnID], as: AnpaiAPI.SessionTurn.self)
             guard pendingInterrupts[pending.turnKey]?.key == pending.key else { return }
-            applyTurnState(session: pending.sessionID, turn: pending.turnID, state: turn.state)
+            applyTurnState(session: pending.sessionID, turn: pending.turnID, state: turn.state, durationMS: turn.duration_ms)
             guard turn.state == "running" else {
                 forgetInterrupt(pending); setInterruptMessage(pending, nil); return
             }
@@ -2174,13 +2300,14 @@ final class ConversationModel {
             await performInterrupt(pending)
         } catch {
             if pendingInterrupts[pending.turnKey]?.key == pending.key {
-                forgetInterrupt(pending); setInterruptMessage(pending, "打断没成功：查不到这一轮的状态")
+                forgetInterrupt(pending); setInterruptMessage(pending, "停止没成功：查不到这一轮的状态")
             }
         }
     }
     private struct EmptyBody: Encodable, Sendable {}
-    func applyTurnState(session: String, turn: String, state: String) {
+    func applyTurnState(session: String, turn: String, state: String, durationMS: Int? = nil) {
         let i = turnIndex(turn, sessionID: session)
+        if let durationMS { turns[i].durationMS = durationMS }
         let previous = turns[i].state
         if ["succeeded", "interrupted", "failed", "unknown"].contains(previous) { return }
         if previous == "cancel_pending" && state == "running" { return }
@@ -2198,7 +2325,7 @@ final class ConversationModel {
                     let value = try await client.get(["v1", "sessions", session, "turns", turn], as: AnpaiAPI.SessionTurn.self)
                     guard value.id == turn, value.session_id == session else { throw APIClientError.invalidResponse }
                     recordDelivery(value)
-                    applyTurnState(session: session, turn: turn, state: value.state)
+                    applyTurnState(session: session, turn: turn, state: value.state, durationMS: value.duration_ms)
                     let turnKey = TurnKey(sessionID: session, turnID: turn)
                     if value.state == "running", let pending = acceptedInterrupts[turnKey] {
                         await recoverInterruptFailure(pending)
@@ -2246,7 +2373,7 @@ final class ConversationModel {
         } catch let error as APIClientError {
             if rejected(error) {
                 pendingResumes.removeValue(forKey: pending.sessionID)
-                setNotice("续接没成功：服务拒绝了这次请求", category: .resume, for: pending.conversationKey)
+                setNotice("没能接着聊：服务拒绝了这次请求", category: .resume, for: pending.conversationKey)
             } else { await reconcileUnknownResume(pending) }
         } catch { await reconcileUnknownResume(pending) }
     }
@@ -2263,7 +2390,7 @@ final class ConversationModel {
     private func reconcileUnknownResume(_ pending: PendingResume) async {
         guard let original = sessions.first(where: { $0.id == pending.sessionID }),
               let nativeID = original.cli_session_id else {
-            setNotice("没确认续接上", category: .resume, for: pending.conversationKey); return
+            setNotice("还没确认接上", category: .resume, for: pending.conversationKey); return
         }
         let matches = (try? await readAllPages(["v1", "sessions"], as: AnpaiAPI.Session.self))?.filter {
             !pending.knownSessionIDs.contains($0.id) && $0.bot_id == original.bot_id
@@ -2276,7 +2403,7 @@ final class ConversationModel {
             if selectedSessionID == resumed.id { await loadHistory(resumed.id); await checkLease(resumed.id); await refreshInboxRecovery() }
             return
         }
-        setNotice("没确认续接上", category: .resume, for: pending.conversationKey)
+        setNotice("还没确认接上", category: .resume, for: pending.conversationKey)
     }
     func refreshInboxRecovery() async {
         guard let bot = selectedBotID, selectedSession?.bot_id == bot, !inboxInFlight.contains(bot) else { return }

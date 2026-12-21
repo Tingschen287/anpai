@@ -52,6 +52,11 @@ RUN_RESOLUTION_PATHS = {
                  'requestBody': {'required': True}},
     },
 }
+OWNER_REVIEW_PATHS = {
+    '/v1/tasks/{id}/owner-review': {'post': {'operationId': 'post_task_owner_review',
+        'parameters': [_IDEMPOTENCY], 'requestBody': {'required': True}}},
+    '/v1/tasks/{id}/owner-reviews': {'get': {'operationId': 'get_task_owner_reviews', 'parameters': _PAGE}},
+}
 SUPERVISOR_PATHS = {
     '/v1/supervisor/tools': {'post': {'operationId': 'post_supervisor_tool',
                                     'requestBody': {'required': True}}},
@@ -79,7 +84,7 @@ DISPATCH_PATHS = {
 def operation_paths(api):
     """The service and backend share contract paths and local extensions."""
     return {**api['paths'], **INBOX_PATHS, **DISPATCH_PATHS, **SUPERVISOR_PATHS,
-            **SCORECARD_PATHS, **RUN_RESOLUTION_PATHS, **BINDING_PATHS}
+            **SCORECARD_PATHS, **RUN_RESOLUTION_PATHS, **BINDING_PATHS, **OWNER_REVIEW_PATHS}
 
 
 def encoded(value):
@@ -404,7 +409,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.respond(200, {'service': 'anpai', 'contract_version': '1.0.0-draft.1',
                                               'connectors': [], 'plugins': [], 'tripped': False})
                 if op in ('post_decisions_id_answer', 'post_session_resume', 'post_inbox_resume',
-                          'post_run_interrupt', 'get_run_resolution', 'post_run_resolution'):
+                          'post_run_interrupt', 'get_run_resolution', 'post_run_resolution',
+                          'post_task_owner_review'):
                     raise APIError(403, 'HUMAN_PROOF_REQUIRED')
                 raise APIError(501, 'NOT_IMPLEMENTED')
             auth = {'session_callback': True} if session_callback else {}

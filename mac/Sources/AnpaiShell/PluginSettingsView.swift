@@ -5,152 +5,171 @@ import SwiftUI
 /// to the local service. The view owns no copy of a setting: the model reloads
 /// from the service whenever the settings sheet opens.
 struct PluginSettingsView: View {
+    static let planAnchor = "schedule-editor"
+
     let model: PluginSettingsModel
+    var onRevealPlan: () -> Void = {}
     @Environment(\.colorScheme) private var scheme
+    @FocusState private var planKindFocused: Bool
 
     var body: some View {
         let dark = scheme == .dark
-        VStack(alignment: .leading, spacing: Space.s) {
+        let entries = model.settingsPlugins
+        VStack(alignment: .leading, spacing: Space.m) {
             HStack {
                 Text("插件").font(.system(size: 13, weight: .semibold))
                 Spacer()
-                if model.loading {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Button("重新读取") { Task { await model.reload() } }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 12))
-                        .foregroundStyle(ShellPalette.soft(dark))
-                }
-            }
-            if let failure = model.loadFailure {
-                Text(failure).font(.system(size: 12))
-                    .foregroundStyle(ShellPalette.blockedText(dark))
-                    .accessibilityIdentifier("plugin-settings-error")
-            }
-            ScrollView {
-                VStack(alignment: .leading, spacing: Space.s) {
-                    ForEach(model.settingsPlugins) { entry in
-                        pluginRow(entry, dark: dark)
-                        if entry.id != model.settingsPlugins.last?.id {
-                            Divider().overlay(ShellPalette.line(dark))
+                Button {
+                    Task { await model.reload() }
+                } label: {
+                    HStack(spacing: Space.xs) {
+                        Text("重新读取")
+                        LoadingSlot(owner: "plugins-read", reading: model.loading) {
+                            ProgressView().controlSize(.small).accessibilityLabel("正在读取")
                         }
-                    }
-                    if model.settingsPlugins.isEmpty && model.loadFailure == nil && !model.loading {
-                        Text("还没有已安装插件").font(.system(size: 12))
-                            .foregroundStyle(ShellPalette.soft(dark))
-                    }
-                    if !model.diagnosticPlugins.isEmpty {
-                        DisclosureGroup("诊断") {
-                            ForEach(model.diagnosticPlugins) { entry in
-                                pluginRow(entry, dark: dark)
-                            }
-                        }
-                        .font(.system(size: 11))
-                        .foregroundStyle(ShellPalette.soft(dark))
+                        .frame(width: 16, height: 16)
                     }
                 }
+                .buttonStyle(ChatSecondaryButtonStyle(compact: true))
+                .disabled(model.loading)
             }
-            .frame(maxHeight: 300)
+            if let issue = model.loadIssue {
+                issueView(issue, dark: dark).accessibilityIdentifier("plugin-settings-error")
+            }
+            ForEach(entries) { entry in
+                pluginRow(entry, dark: dark)
+                if entry.id != entries.last?.id { Divider() }
+            }
+            if entries.isEmpty && model.loadIssue == nil && !model.loading {
+                Text("还没有已安装插件").font(.system(size: 12))
+                    .foregroundStyle(ShellPalette.soft(dark))
+            }
+            if !model.diagnosticPlugins.isEmpty {
+                DisclosureGroup("诊断") {
+                    ForEach(model.diagnosticPlugins) { entry in pluginRow(entry, dark: dark) }
+                }
+                .font(.system(size: 12))
+            }
+            ForEach(model.dirtyPluginIDs.filter { model.entry($0) == nil }, id: \.self) { id in
+                if let issue = model.conflicts[id] { issueView(issue, dark: dark) }
+            }
 
-            Divider().overlay(ShellPalette.line(dark))
+            Divider()
             planSection(dark: dark)
                 .alert("定时计划还没保存",
                        isPresented: Binding(get: { model.showsPlanSwitchAlert },
                                             set: { if !$0 { model.cancelPlanSwitch() } })) {
-                    Button("放弃", role: .destructive) { model.discardAndSwitchPlan() }
-                    Button("留在当前计划", role: .cancel) { model.cancelPlanSwitch() }
+                    Button("不保存，继续", role: .destructive) { model.discardAndSwitchPlan() }
+                    Button("留在这里", role: .cancel) { model.cancelPlanSwitch() }
                         .keyboardShortcut(.defaultAction)
                 } message: {
-                    Text("切换后，当前计划的改动会丢掉。")
+                    Text("切换计划会丢掉当前的改动。")
                 }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("plugin-settings")
     }
 
-    @ViewBuilder
     private func pluginRow(_ entry: PluginSettingsEntry, dark: Bool) -> some View {
         let enabled = model.draft(for: entry.id)?.enabled ?? entry.enabled
-        VStack(alignment: .leading, spacing: Space.xs) {
+        let dirty = model.isDirty(entry.id)
+        return VStack(alignment: .leading, spacing: Space.s) {
             HStack(alignment: .firstTextBaseline, spacing: Space.xs) {
                 Text(entry.displayName).font(.system(size: 13, weight: .medium))
-                if model.isDirty(entry.id) {
-                    Circle().fill(ShellPalette.blockedText(dark)).frame(width: 5, height: 5)
-                    Text("未保存").font(.system(size: 10))
-                        .foregroundStyle(ShellPalette.blockedText(dark))
-                        .accessibilityIdentifier("plugin-dirty-\(entry.id)")
-                }
-                if entry.bundled {
-                    Text("内置").font(.system(size: 10))
+                if !entry.displayVersion.isEmpty {
+                    Text("v" + entry.displayVersion).font(.system(size: 11))
                         .foregroundStyle(ShellPalette.soft(dark))
-                        .padding(.horizontal, 4)
-                        .overlay(RoundedRectangle(cornerRadius: 3).stroke(ShellPalette.line(dark)))
                 }
                 Spacer()
-                Text(model.busy.contains(entry.id) ? "正在保存…" : entry.displayRuntime).font(.system(size: 11))
-                    .foregroundStyle(ShellPalette.soft(dark))
-                Toggle("启用", isOn: Binding(get: { enabled },
-                                            set: { model.setEnabled(entry.id, $0) }))
-                    .labelsHidden()
-                    .controlSize(.small)
-                    .disabled(model.busy.contains(entry.id))
-                    .accessibilityIdentifier("plugin-enabled-\(entry.id)")
+                if dirty {
+                    Text("未保存").font(.system(size: 11))
+                        .foregroundStyle(ShellPalette.blockedText(dark))
+                        .accessibilityIdentifier("plugin-dirty-\(entry.id)")
+                        .transition(Motion.insert(.standard))
+                }
             }
-            Text("v" + entry.displayVersion).font(.system(size: 11))
-                .foregroundStyle(ShellPalette.soft(dark))
+            .animation(Motion.animation(.standard), value: dirty)
+
+            HStack(spacing: Space.m) {
+                Text("运行状态 · \(entry.runtimeLabel)")
+                    .font(.system(size: 12))
+                    .foregroundStyle(ShellPalette.soft(dark))
+                Spacer()
+                Toggle("启用插件", isOn: Binding(get: { enabled },
+                                                set: { model.setEnabled(entry.id, $0) }))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("plugin-enabled-\(entry.id)")
+                    .disabled(model.savingPluginChanges || model.busy.contains(entry.id))
+            }
+
             if !entry.permissions.isEmpty {
-                HStack(spacing: Space.xxs) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 125), spacing: Space.s, alignment: .leading)],
+                          alignment: .leading, spacing: Space.xs) {
                     ForEach(entry.permissions, id: \.self) { permission in
-                        grantChip(permission,
-                                  granted: model.grantIsEnabled(entry.id, permission), dark: dark) {
-                            model.toggleGrant(entry.id, permission)
+                        capability(permission, granted: model.grantIsEnabled(entry.id, permission), dark: dark)
+                    }
+                }
+                DisclosureGroup("调整权限") {
+                    VStack(alignment: .leading, spacing: Space.xs) {
+                        ForEach(entry.permissions, id: \.self) { permission in
+                            let granted = model.grantIsEnabled(entry.id, permission)
+                            Toggle(PluginPermissionDisplay.name(permission), isOn: Binding(
+                                get: { model.grantIsEnabled(entry.id, permission) },
+                                set: { value in
+                                    if value != model.grantIsEnabled(entry.id, permission) {
+                                        model.toggleGrant(entry.id, permission)
+                                    }
+                                }
+                            ))
+                            .help(PluginPermissionDisplay.toggleHelp(permission, granted: granted))
                         }
                     }
+                    .padding(.vertical, Space.xxs)
                 }
-                .disabled(model.busy.contains(entry.id))
+                .font(.system(size: 12))
+                .disabled(model.savingPluginChanges || model.busy.contains(entry.id))
             }
-            if model.isDirty(entry.id) {
-                HStack(spacing: Space.s) {
-                    Button(model.saveTitle(for: entry.id)) { Task { await model.save(entry.id) } }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(model.busy.contains(entry.id))
-                        .accessibilityIdentifier("plugin-save-\(entry.id)")
-                    Button("还原") { model.discard(entry.id) }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(model.busy.contains(entry.id))
-                        .accessibilityIdentifier("plugin-cancel-\(entry.id)")
-                    if let conflict = model.conflict(entry.id) {
-                        Text(conflict).font(.system(size: 11))
-                            .foregroundStyle(ShellPalette.blockedText(dark))
-                    }
+            if let issue = model.conflicts[entry.id] {
+                issueView(issue, dark: dark)
+            } else if entry.runtimeReason?.isEmpty == false {
+                DisclosureGroup("详细") {
+                    Text(entry.displayRuntime).textSelection(.enabled)
                 }
-                .padding(.top, Space.xxs)
-            } else if let conflict = model.conflict(entry.id) {
-                Text(conflict).font(.system(size: 11))
-                    .foregroundStyle(ShellPalette.blockedText(dark))
+                .font(.system(size: 11))
             }
         }
         .padding(.vertical, Space.xxs)
     }
 
-    private func grantChip(_ permission: String, granted: Bool, dark: Bool,
-                           action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(PluginPermissionDisplay.name(permission))
-                .font(.system(size: 10))
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(RoundedRectangle(cornerRadius: 4)
-                    .fill(granted ? ShellPalette.hover(dark) : .clear))
-                .overlay(RoundedRectangle(cornerRadius: 4)
-                    .stroke(granted ? ShellPalette.muted(dark) : ShellPalette.line(dark)))
-                .foregroundStyle(granted ? ShellPalette.text(dark) : ShellPalette.soft(dark))
+    private func capability(_ permission: String, granted: Bool, dark: Bool) -> some View {
+        let name = PluginPermissionDisplay.name(permission)
+        return HStack(alignment: .firstTextBaseline, spacing: Space.xxs) {
+            Image(systemName: "checkmark")
+                .font(.system(size: 11, weight: .semibold))
+                .opacity(granted ? 1 : 0)
+            Text(name).font(.system(size: 12))
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .buttonStyle(.plain)
-        .help(PluginPermissionDisplay.toggleHelp(permission, granted: granted))
+        .foregroundStyle(granted ? ShellPalette.text(dark) : ShellPalette.soft(dark))
+        .animation(Motion.animation(.micro), value: granted)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(name)
+        .accessibilityValue(granted ? "已允许" : "未允许")
+    }
+
+    private func issueView(_ issue: PluginSettingsIssue, dark: Bool) -> some View {
+        VStack(alignment: .leading, spacing: Space.xxs) {
+            Text(issue.message)
+                .foregroundStyle(ShellPalette.blockedText(dark))
+            if let detail = issue.detail {
+                DisclosureGroup("详细") {
+                    Text(verbatim: detail).textSelection(.enabled)
+                }
+                .foregroundStyle(ShellPalette.soft(dark))
+            }
+        }
+        .font(.system(size: 12))
     }
 
     @ViewBuilder
@@ -160,9 +179,7 @@ struct PluginSettingsView: View {
                 Text("定时").font(.system(size: 13, weight: .semibold))
                 Spacer()
                 Button("新建计划") { model.startNewPlan() }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 12))
-                    .foregroundStyle(ShellPalette.soft(dark))
+                    .buttonStyle(ChatSecondaryButtonStyle(compact: true))
                     .disabled(model.scheduleSaving || model.planAwaitingConfirmation)
                     .accessibilityIdentifier("schedule-new")
             }
@@ -170,7 +187,7 @@ struct PluginSettingsView: View {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(plan.displayKind).font(.system(size: 12, weight: .medium))
-                        Text(plan.displayScheduleAndTimezone)
+                        Text(plan.scheduleLabel())
                             .font(.system(size: 11))
                             .foregroundStyle(ShellPalette.soft(dark))
                         Text(plan.displayConfirmedLabel)
@@ -179,9 +196,8 @@ struct PluginSettingsView: View {
                     }
                     Spacer()
                     Button("改期") { model.beginPlanReschedule(plan.id) }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11))
-                        .foregroundStyle(ShellPalette.soft(dark))
+                        .buttonStyle(TextButtonStyle())
+                        .font(.system(size: 12))
                         .disabled(model.scheduleSaving || model.planAwaitingConfirmation)
                         .accessibilityIdentifier("schedule-change-\(plan.id)")
                 }
@@ -192,19 +208,27 @@ struct PluginSettingsView: View {
             }
             if let draft = model.planDraft {
                 planForm(draft, dark: dark)
+                    .id(Self.planAnchor)
+                    .transition(Motion.drawer)
+                    .task(id: draft.id) {
+                        await Task.yield()
+                        guard !Task.isCancelled else { return }
+                        onRevealPlan()
+                        if draft.mode == .create { planKindFocused = true }
+                    }
             }
-            if let message = model.planMessage, model.planValidationIssue == nil {
-                Text(message).font(.system(size: 11))
-                    .foregroundStyle(model.planConflict ? ShellPalette.blockedText(dark) : ShellPalette.soft(dark))
+            if let issue = model.planIssue, model.planValidationIssue == nil {
+                issueView(issue, dark: dark)
                     .accessibilityIdentifier("schedule-message")
             }
         }
+        .animation(Motion.animation(.standard), value: model.planDraft != nil)
     }
 
     @ViewBuilder
     private func planForm(_ draft: SchedulePlanDraft, dark: Bool) -> some View {
         VStack(alignment: .leading, spacing: Space.xs) {
-            Picker("", selection: Binding(get: { model.planDraft?.kind ?? draft.kind },
+            Picker("计划类型", selection: Binding(get: { model.planDraft?.kind ?? draft.kind },
                                           set: { model.updatePlanDraft(kind: $0) })) {
                 ForEach(SchedulePlanDraft.kinds, id: \.self) {
                     Text(SchedulePlanPresentation.kind($0)).tag($0)
@@ -213,12 +237,13 @@ struct PluginSettingsView: View {
             .labelsHidden()
             .frame(width: 160)
             .disabled(draft.mode != .create)
+            .focused($planKindFocused)
             .accessibilityIdentifier("schedule-kind")
             if let detail = SchedulePlanPresentation.detail(draft.kind) {
                 Text(detail).font(.system(size: 11))
                     .foregroundStyle(ShellPalette.soft(dark))
             }
-            if draft.mode == .reschedule {
+            if draft.mode == .reschedule, draft.timezone != TimeZone.current.identifier {
                 Text("按 " + draft.displayTimezone + " 时间").font(.system(size: 11))
                     .foregroundStyle(ShellPalette.soft(dark))
             }
@@ -231,7 +256,7 @@ struct PluginSettingsView: View {
             } else {
                 if draft.form.frequency != .custom {
                     HStack(spacing: Space.xs) {
-                        Picker("", selection: Binding(
+                        Picker("重复频率", selection: Binding(
                             get: { draft.form.frequency == .weekly ? "weekly" : "daily" },
                             set: { model.updatePlanSchedule(frequency: $0 == "weekly" ? .weekly : .daily) })) {
                             Text("每天").tag("daily")
@@ -241,7 +266,7 @@ struct PluginSettingsView: View {
                         .frame(width: 80)
                         .accessibilityIdentifier("schedule-frequency")
                         if draft.form.frequency == .weekly {
-                            Picker("", selection: Binding(get: { draft.form.weekday },
+                            Picker("星期", selection: Binding(get: { draft.form.weekday },
                                                           set: { model.updatePlanSchedule(weekday: $0) })) {
                                 ForEach(0..<7, id: \.self) { weekday in
                                     Text("周\(["日", "一", "二", "三", "四", "五", "六"][weekday])").tag(weekday)
@@ -250,8 +275,9 @@ struct PluginSettingsView: View {
                             .labelsHidden()
                             .frame(width: 80)
                             .accessibilityIdentifier("schedule-weekday")
+                            .transition(Motion.fade)
                         }
-                        DatePicker("", selection: Binding(
+                        DatePicker("时间", selection: Binding(
                             get: {
                                 Calendar.current.date(from: DateComponents(hour: draft.form.hour,
                                                                           minute: draft.form.minute))
@@ -261,8 +287,13 @@ struct PluginSettingsView: View {
                             .labelsHidden()
                             .accessibilityIdentifier("schedule-time")
                     }
+                    .animation(Motion.animation(.quick), value: draft.form.frequency == .weekly)
+                } else {
+                    Button("按天或按周设置") { model.useSimplePlanSchedule() }
+                        .buttonStyle(ChatSecondaryButtonStyle(compact: true))
+                        .accessibilityIdentifier("schedule-use-simple")
                 }
-                DisclosureGroup("更多", isExpanded: Binding(
+                DisclosureGroup("自定义时间", isExpanded: Binding(
                     get: { model.planMoreExpanded },
                     set: { model.setPlanMoreExpanded($0) })) {
                     ScheduleTextField("要写五段，例如 0 8 * * *", identifier: "schedule-expression",
@@ -271,6 +302,7 @@ struct PluginSettingsView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .font(.system(size: 11))
+                .animation(Motion.animation(.standard), value: model.planMoreExpanded)
                 if let warning = model.planWarning(for: draft) {
                     Text(warning).font(.system(size: 11))
                         .foregroundStyle(ShellPalette.blockedText(dark))
@@ -282,19 +314,61 @@ struct PluginSettingsView: View {
                     .accessibilityIdentifier(issue == .timezone ? "schedule-timezone-error" : "schedule-validation-error")
             }
             HStack(spacing: Space.s) {
-                Button(model.planSaveTitle) { Task { await model.savePlan() } }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(draft.mode == .edit || model.scheduleSaving)
-                    .accessibilityIdentifier("schedule-save")
+                Button {
+                    Task { await model.savePlan() }
+                } label: {
+                    HStack(spacing: Space.xs) {
+                        Text(model.planSaveTitle)
+                        LoadingSlot(owner: "schedule-save", reading: model.scheduleSaving) {
+                            ProgressView().controlSize(.small).accessibilityLabel("正在保存")
+                        }
+                        .frame(width: 16, height: 16)
+                    }
+                }
+                .buttonStyle(ChatPrimaryButtonStyle())
+                .controlSize(.small)
+                .disabled(draft.mode == .edit || model.scheduleSaving)
+                .accessibilityIdentifier("schedule-save")
                 Button("取消") { model.cancelPlanDraft() }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(ChatSecondaryButtonStyle(compact: true))
                     .controlSize(.small)
                     .accessibilityIdentifier("schedule-cancel")
             }
         }
         .disabled(model.scheduleSaving)
+        .animation(Motion.animation(.standard), value: draft.form.frequency == .custom)
         .padding(.top, Space.xxs)
+    }
+}
+
+struct PluginSettingsSaveBar: View {
+    let model: PluginSettingsModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if !model.dirtyPluginIDs.isEmpty {
+                VStack(spacing: 0) {
+                    Divider()
+                    HStack(spacing: Space.s) {
+                        Text("\(model.dirtyPluginIDs.count) 个插件有未保存的改动")
+                            .font(.system(size: 12))
+                        Spacer()
+                        Button("还原") { model.discardPluginChanges() }
+                            .buttonStyle(ChatSecondaryButtonStyle(compact: true))
+                            .accessibilityIdentifier("plugin-restore")
+                        Button(model.savingPluginChanges ? "正在保存…" : model.pluginSaveTitle) {
+                            Task { await model.savePluginChanges() }
+                        }
+                        .buttonStyle(ChatPrimaryButtonStyle())
+                        .accessibilityIdentifier("plugin-save")
+                    }
+                    .disabled(model.savingPluginChanges || !model.busy.isEmpty)
+                    .padding(Space.s)
+                }
+                .transition(Motion.insert(.standard))
+            }
+        }
+        .animation(Motion.animation(.standard), value: model.dirtyPluginIDs.isEmpty)
     }
 }
 

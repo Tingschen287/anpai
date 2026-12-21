@@ -217,4 +217,24 @@ CREATE TABLE IF NOT EXISTS run_resolutions (
 
 CREATE INDEX IF NOT EXISTS run_resolutions_run ON run_resolutions(run_id);
 
+-- Owner acceptance
+
+CREATE TABLE IF NOT EXISTS owner_reviews (
+    id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),
+    revision INTEGER NOT NULL CHECK(revision>0),
+    verdict TEXT NOT NULL CHECK(verdict IN ('accept','rework')),
+    reason TEXT NOT NULL,
+    decided_by TEXT NOT NULL REFERENCES owner_principals(principal_id),
+    decided_at TEXT NOT NULL,
+    run_watermark INTEGER NOT NULL CHECK(run_watermark>=0),
+    UNIQUE(task_id, revision, run_watermark));
+
+CREATE INDEX IF NOT EXISTS owner_reviews_task ON owner_reviews(task_id);
+
+CREATE TRIGGER IF NOT EXISTS immutable_owner_review BEFORE UPDATE ON owner_reviews
+    BEGIN SELECT RAISE(ABORT,'FORBIDDEN'); END;
+
+CREATE TRIGGER IF NOT EXISTS no_delete_owner_review BEFORE DELETE ON owner_reviews
+    BEGIN SELECT RAISE(ABORT,'FORBIDDEN'); END;
+
 COMMIT;

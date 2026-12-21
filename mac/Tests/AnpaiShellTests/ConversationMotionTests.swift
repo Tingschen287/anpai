@@ -1,4 +1,8 @@
+import AppKit
 import Foundation
+import Observation
+import os
+import SwiftUI
 import Testing
 @testable import AnpaiShell
 
@@ -136,10 +140,10 @@ import Testing
         ])
         let summary = TurnSteps(tools)
         #expect(summary.title == "完成 1 个步骤")
-        #expect(summary.status == "1 个失败 · 1 个结果待确认 · 1 条未配对结果")
+        #expect(summary.status == "1 个失败 · 1 个结果待确认 · 1 条补充结果")
         #expect(tools.map(\.status) == ["完成", "失败", "结果待确认", "完成"])
         let resultOnly = TurnSteps(tools.filter { !$0.isCall })
-        #expect(resultOnly.title == "工具结果" && resultOnly.status == "1 条未配对结果")
+        #expect(resultOnly.title == "工具结果" && resultOnly.status == "1 条补充结果")
     }
 
     @Test func toolStepsPairInStreamOrderAndMatchIDLessResultsToTheLatestPendingCall() throws {
@@ -276,6 +280,12 @@ import Testing
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources/AnpaiShell/ConversationViews.swift"), encoding: .utf8)
         #expect(views.contains("ForEach(model.timeline, id: \\.viewID)"))
+        #expect(views.contains("LazyVStack(alignment: .leading, spacing: Space.l)"))
+        #expect(views.contains("StreamingTurnView("))
+        #expect(views.contains("StreamFollowObserver("))
+        #expect(views.contains(".onScrollGeometryChange(for: Bool.self)"))
+        #expect(views.contains(".measuresScroll()"))
+        #expect(!views.contains("TimelineBottomKey"))
         #expect(views.contains("LoadingSlot(owner: model.selectedSessionID, waited: model.timelineReading == .reading)"))
         #expect(views.contains(".transition(Motion.still)"))
         #expect(views.contains("withAnimation(Motion.scroll)"))
@@ -364,4 +374,338 @@ import Testing
         #expect(source.contains(".opacity(row.isFaint ? 0.55 : 1)") && source.contains(".animation(Motion.animation(.micro), value: row.isFaint)"))
         #expect(!source.contains("}.frame(maxWidth: .infinity, alignment: .trailing)\n            .animation("))
     }
+
+    // MARK: R1..R5 streaming performance & isolation
+
+    @Test func turnStreamStateAppendsInOrderAndRebuildsOutOfOrderWithMonotonicVersion() {
+        var turn = ConversationModel.Turn(id: "t1", sessionID: "s1")
+        #expect(turn.text == "" && turn.textVersion == 0)
+        for i in 0..<200 {
+            turn.stream.append("第 \(i + 1) 行：测试\n", offset: i)
+        }
+        #expect(turn.textVersion == 200)
+        #expect(turn.text.hasPrefix("第 1 行：测试\n"))
+        #expect(turn.text.hasSuffix("第 200 行：测试\n"))
+
+        // Duplicate offset with same content is a no-op.
+        let vBefore = turn.textVersion
+        turn.stream.append("第 1 行：测试\n", offset: 0)
+        #expect(turn.textVersion == vBefore)
+
+        // Out-of-order insert rebuilds accurately.
+        var ooo = ConversationModel.Turn(id: "t2", sessionID: "s1")
+        ooo.stream.append("第二", offset: 20)
+        ooo.stream.append("第一", offset: 10)
+        #expect(ooo.text == "第一第二" && ooo.textVersion == 2)
+
+        // Copy-on-write via `chunks` preserves Turn value semantics.
+        let snapshot = ooo
+        ooo.chunks[30] = "第三"
+        #expect(snapshot.text == "第一第二" && ooo.text == "第一第二第三")
+    }
+
+    @Test func streamingChunksIsolateObservationFromModelTurnsAndTimeline() throws {
+        let token = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("token\n".utf8).write(to: token)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token)
+        let model = ConversationModel(client: client, proof: HumanProofBridge(socketPath: "unused"))
+        model.selectedSessionID = "s1"
+        model.history = (0..<58).map { i in
+            ConversationModel.History(id: "m\(i)", text: "第 \(i) 条历史消息", outgoing: i % 2 == 0)
+        }
+        // Seed initial running turn.
+        let firstStream = try JSONDecoder().decode(AnpaiAPI.StreamEvent.self, from: JSONSerialization.data(withJSONObject: [
+            "version": 1, "epoch": "e1", "seq": 1, "type": "session.output",
+            "data": ["session_id": "s1", "turn_id": "t-live", "offset": 0, "chunk": "第 1 行\n", "late": false]
+        ]))
+        model.apply(.event(firstStream))
+        let liveTurn = try #require(model.turns.first(where: { $0.id == "t-live" }))
+
+        let turnsInvalidated = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = model.turns.count
+            _ = model.timeline.count
+        } onChange: {
+            turnsInvalidated.withLock { $0 += 1 }
+        }
+        let streamInvalidated = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = liveTurn.stream.textVersion
+        } onChange: {
+            streamInvalidated.withLock { $0 += 1 }
+        }
+
+        // Feed 200 streaming chunks (matching hand.py's 200-line stream).
+        let refresh = 1.0 / 120.0
+        var recorded: [[String: Any]] = []
+        let meter = FrameMeter(origin: 0) { data in
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { recorded.append(obj) }
+        }
+        var clock = 1.0
+        meter.stream(true, at: clock)
+        for i in 1...200 {
+            let start = ContinuousClock.now
+            liveTurn.stream.append("第 \(i + 1) 行：正在整理第二批要点，先别打断……\n", offset: i)
+            let elapsed = start.duration(to: .now)
+            let dt = max(refresh, Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18)
+            clock += dt
+            meter.frame(at: clock, refresh: refresh)
+        }
+        meter.stream(false, at: clock)
+        meter.frame(at: clock + refresh, refresh: refresh)
+
+        #expect(turnsInvalidated.withLock { $0 } == 0, "流式 chunk 不应触发整表 model.turns / timeline 重建")
+        #expect(streamInvalidated.withLock { $0 } == 1)
+        #expect(liveTurn.textVersion == 201)
+        let segment = try #require(recorded.first)
+        #expect(segment["kind"] as? String == "stream")
+        #expect(segment["ok"] as? Bool == true)
+        #expect(segment["over_2x"] as? Int == 0)
+        #expect((segment["hitch_ms_per_s"] as? Double ?? 99) < FrameMeter.maxHitchMsPerSecond)
+    }
+
+    @Test func streamScrollThrottleCoalescesBurstChunksAt30Hz() {
+        var throttle = ConversationMotion.StreamScrollThrottle(interval: .milliseconds(33))
+        let t0 = ContinuousClock.now
+        let r0 = throttle.shouldScroll(at: t0)
+        let r1 = throttle.shouldScroll(at: t0 + .milliseconds(8))
+        let r2 = throttle.shouldScroll(at: t0 + .milliseconds(16))
+        let r3 = throttle.shouldScroll(at: t0 + .milliseconds(32))
+        let r4 = throttle.shouldScroll(at: t0 + .milliseconds(33))
+        #expect(r0 && !r1 && !r2 && !r3 && r4)
+        throttle.reset()
+        let r5 = throttle.shouldScroll(at: t0 + .milliseconds(34))
+        #expect(r5)
+    }
+
+    // MARK: X3 — Chat motion refinements (M11..M34) & Reduce Motion
+
+    private func shellSource(_ name: String) throws -> String {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/AnpaiShell/\(name)")
+        return try String(contentsOf: file, encoding: .utf8)
+    }
+
+    @Test func chatMotionFilesKeepSourceGuardZeroPlainButtonsAndUseLoadingSlot() throws {
+        for name in ["ConversationViews.swift", "ChatImageInput.swift", "MainColumn.swift", "Brand.swift", "WorkViews.swift"] {
+            let source = try shellSource(name)
+            let violations = try MotionSourceGuard.violations(in: source)
+            #expect(violations.isEmpty, "\(name): \(violations.joined(separator: "\n"))")
+        }
+        for name in ["ConversationViews.swift", "ChatImageInput.swift", "MainColumn.swift", "Brand.swift"] {
+            let code = ViewSourceGuard.code(try shellSource(name))
+            #expect(!code.contains(".buttonStyle(.plain)"), "\(name) 不应残留裸 .buttonStyle(.plain)")
+        }
+        let views = ViewSourceGuard.code(try shellSource("ConversationViews.swift"))
+        #expect(!views.contains("Task.sleep(for: .milliseconds(300))"), "首读等待统一走 LoadingSlot（M14/M33）")
+        #expect(!views.contains("DisclosureGroup("), "聊天与要你定折叠行统一走自定义箭头旋转（M20/M31/M34）")
+    }
+
+    @Test func chatMotionM11ThroughM34UseUnifiedMotionDefinitions() throws {
+        let views = try shellSource("ConversationViews.swift")
+        let images = try shellSource("ChatImageInput.swift")
+        let main = try shellSource("MainColumn.swift")
+        let brand = try shellSource("Brand.swift")
+        let components = try shellSource("Components.swift")
+
+        // M11, M12: sidebar search toggle & keyboard highlight scroll
+        #expect(views.contains(".motionPresence(searchOpen, tier: .quick)"))
+        #expect(views.contains("withAnimation(Motion.animation(.quick)) { proxy.scrollTo(id) }"))
+        #expect(components.contains(".opacity(focused ? 1 : 0)"))
+        // M13: the sidebar and decision options share the existing row button states.
+        #expect(ButtonFill(selected: true, hovered: true, pressed: true).tier == .instant)
+        #expect(ButtonFill(selected: false, hovered: true, pressed: false) == .hovered)
+        #expect(ButtonFill(selected: true, hovered: false, pressed: false) == .selected)
+        // M14, M15: pinned decisions LoadingSlot + badge popover/number + avatar status dot
+        #expect(views.contains(#"LoadingSlot(owner: "decisions-pinned""#))
+        #expect(views.contains("Motion.content(.number(Double(count)))"))
+        #expect(views.contains(".transition(Motion.popover)"))
+        #expect(brand.contains(".transition(Motion.popover)") && brand.contains(".motionPresence(status != nil, tier: .quick)"))
+        #expect(brand.contains(".animation(Motion.animation(.micro), value: stroke)"))
+        // M16, M17, M25: directional top/bottom banners & header start button presence
+        #expect(views.contains(".transition(Motion.banner(.top))"))
+        #expect(views.contains(".transition(Motion.banner(.bottom))"))
+        #expect(views.contains(".motionPresence(hasFooter, tier: .standard)"))
+        #expect(views.contains(".motionPresence(hasRecovered, tier: .standard)"))
+        #expect(main.contains(".motionPresence(showsStart, tier: .quick)") && main.contains(".transition(Motion.appear)"))
+        // M18: unconfirmed dashed border opacity & echo/picture status rows
+        #expect(views.contains(".opacity(unconfirmed ? 1 : 0)") && views.contains(".animation(Motion.animation(.micro), value: unconfirmed)"))
+        #expect(views.contains(".animation(Motion.animation(.standard), value: row.echo?.phase)"))
+        #expect(views.contains(".animation(Motion.animation(.standard), value: pictureStatus)"))
+        // M20, M31, M34: 0.7x exit curve on disclosure collapse + controlled chevron rotation
+        #expect(views.components(separatedBy: "withAnimation(Motion.exit(.standard))").count >= 6)
+        #expect(views.contains(".motionDisclosureRotation(expanded)"))
+        #expect(views.contains(".motionDisclosureRotation(settledExpanded)"))
+        #expect(views.contains(".motionDisclosureRotation(candidateDetailShown)"))
+        // M21, M22: just the caret fades, and the copy button swaps its confirmation symbol.
+        #expect(views.contains(".textRenderer(ReplyCaretOnly())"))
+        #expect(views.contains("withAnimation(Motion.exit(.fade))"))
+        #expect(views.contains(".animation(Motion.animation(.micro), value: isCopied)"))
+        // M23: history picture LoadingSlot + fade inside fixed frame
+        #expect(images.contains(#"LoadingSlot(owner: "\(session)-\(ref.id)-\(attempt)""#))
+        #expect(images.contains(".animation(Motion.animation(.fade), value: previewVisible)"))
+        // M24: new messages capsule rise (disabled under Reduce Motion) + instant-remove appear
+        #expect(views.contains(".offset(y: (showsLatest || Motion.reduced) ? 0 : Motion.rise)"))
+        #expect(views.contains(".motionPresence(showsLatest, tier: .quick)"))
+        #expect(views.contains("guard phase == .interacting, latestScroll != nil"))
+        // M26, M27, M28: emphasis micro, draft pictures insert(.quick) + remove button style, stop guard
+        #expect(views.contains(".animation(Motion.animation(.micro), value: emphasized)"))
+        #expect(views.contains("DraftPictureRemoveButtonStyle()"))
+        #expect(views.contains(".transition(Motion.insert(.quick))"))
+        #expect(views.contains(".opacity(armed || stopping ? 1 : 0.55)"))
+        // M29: in-chat decision drawer + animated height
+        #expect(views.contains(".transition(Motion.drawer)") && views.contains(".motionPresence(hasDrawer, tier: .standard)"))
+        #expect(views.contains("previous.width == measured.width"))
+        #expect(views.contains("withAnimation(Motion.animation(.standard)) { decisionCardSize = measured }"))
+        // M30, M32, M33, M34: decisions tab fade, LoadingSlot, in-place departed crossfade, submit spinner, jump highlight
+        #expect(views.contains(#"LoadingSlot(owner: "decisions-page""#))
+        #expect(views.contains("ForEach(rows, id: \\.decision.id)") && views.contains(".animation(Motion.animation(.standard), value: row.isDeparted)"))
+        #expect(views.contains(#"LoadingSlot(owner: decision.id + "-submit""#))
+        #expect(views.contains(".animation(Motion.animation(.micro), value: submission.title)"))
+        #expect(views.contains(".transition(Motion.insert(.micro))"))
+        #expect(views.contains("highlighted: jump?.decisionID == decision.id"))
+    }
+
+    @Test func pendingRowKeepsDecisionIdentityWhenCardBecomesDeparted() throws {
+        func decision(id: String, state: String, answer: String? = nil) throws -> AnpaiAPI.Decision {
+            let payload: [String: Any] = [
+                "id": id, "context": "标题\n正文", "options": ["A", "B"], "recommend": "A", "state": state,
+                "action": NSNull(), "action_approve_option": NSNull(),
+                "answer": answer ?? NSNull(), "answered_by": answer != nil ? "local" : NSNull(),
+                "answered_via": answer != nil ? "mac_signed" : NSNull(),
+            ]
+            return try JSONDecoder().decode(AnpaiAPI.Decision.self, from: JSONSerialization.data(withJSONObject: payload))
+        }
+        let open = try decision(id: "d1", state: "open")
+        let answered = try decision(id: "d1", state: "answered", answer: "A")
+        let expired = try decision(id: "d1", state: "expired")
+
+        let before = DecisionRow.pendingRows([open], kept: ["d1"])
+        let afterAnswer = DecisionRow.pendingRows([answered], kept: ["d1"])
+        let afterExpire = DecisionRow.pendingRows([expired], kept: ["d1"])
+
+        #expect(before.count == 1 && !before[0].isDeparted && before[0].decision.id == "d1")
+        #expect(afterAnswer.count == 1 && afterAnswer[0].isDeparted && afterAnswer[0].decision.id == "d1")
+        #expect(afterExpire.count == 1 && afterExpire[0].isDeparted && afterExpire[0].decision.id == "d1")
+        #expect(before[0].id != afterAnswer[0].id)
+    }
+
+    @Test func reduceMotionDegradesEveryChatMotionUseWithoutDisplacement() {
+        let shared = MotionSwitch.shared
+        let before = shared.override
+        defer { shared.override = before }
+
+        shared.override = false
+        #expect(Motion.animation(.instant) != nil)
+        #expect(Motion.animation(.quick) != nil)
+        #expect(Motion.exit(.quick) != nil)
+        #expect(Motion.animation(.standard) != nil)
+        #expect(Motion.exit(.standard) != nil)
+        #expect(Motion.scroll != nil)
+        #expect(Motion.travels)
+
+        shared.override = true
+        #expect(Motion.animation(.instant) == nil)
+        #expect(Motion.animation(.quick) == nil)
+        #expect(Motion.exit(.quick) == nil)
+        #expect(Motion.animation(.standard) == nil)
+        #expect(Motion.exit(.standard) == nil)
+        #expect(Motion.scroll == nil)
+        #expect(!Motion.travels)
+        // Pure color/opacity fades stay active under Reduce Motion.
+        #expect(Motion.animation(.micro) != nil)
+        #expect(Motion.animation(.fade) != nil)
+        let micro = Motion.Curve(shape: .easeOut, duration: 0.12)
+        #expect(Motion.describe(.directionalBanner(.top), reduced: true) == .passage(.fadeIn(micro)))
+        #expect(Motion.describe(.directionalBanner(.bottom), reduced: true) == .passage(.fadeIn(micro)))
+        #expect(Motion.describe(.drawer, reduced: true) == .passage(.fadeIn(micro)))
+        #expect(Motion.describe(.popover, reduced: true) == .passage(.fade))
+        #expect(Motion.describe(.insert(.quick), reduced: true) == .passage(.fadeIn(micro)))
+        #expect(Motion.describe(.content(.number(3)), reduced: true) == .swap(.identity))
+        #expect(Motion.describe(.content(.symbol), reduced: true) == .swap(.identity))
+        #expect(Motion.describe(.content(.text), reduced: true) == .swap(.opacity))
+    }
+
+    @Test func chatAndDecisionsViewsRenderCleanlyInNormalAndReducedMotion() throws {
+        let shared = MotionSwitch.shared
+        let before = shared.override
+        defer { shared.override = before }
+
+        let token = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("fixture-only\n".utf8).write(to: token)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: token.path)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:9")!, tokenFile: token,
+                                   transport: OfflineChatMotionTransport())
+        let model = ConversationModel(client: client, proof: HumanProofBridge(socketPath: "unused"))
+        let bot = try JSONDecoder().decode(AnpaiAPI.Bot.self, from: JSONSerialization.data(withJSONObject: [
+            "id": "b1", "name": "主管", "avatar": "circle", "type": "supervisor", "mode": "resident", "version": 1,
+            "executors": [], "studio": "ai", "brief": "测试简介",
+            "listen": ["version": 1, "rules": []], "trust": "owner",
+        ]))
+        let session = try JSONDecoder().decode(AnpaiAPI.Session.self, from: JSONSerialization.data(withJSONObject: [
+            "id": "s1", "bot_id": "b1", "bot_version": 1, "cli": "fake", "cli_session_id": "c1",
+            "state": "idle", "origin": "human", "workdir": "ui", "started_at": "2026-12-17T09:00:00Z",
+        ]))
+        let openDecision = try JSONDecoder().decode(AnpaiAPI.Decision.self, from: JSONSerialization.data(withJSONObject: [
+            "id": "d1", "context": "发布前要不要先备份？\n这是依据说明。", "options": ["先备份", "直接发"],
+            "recommend": "先备份", "state": "open",
+            "action": NSNull(), "action_approve_option": NSNull(),
+            "answer": NSNull(), "answered_by": NSNull(), "answered_via": NSNull(),
+        ]))
+        let settledDecision = try JSONDecoder().decode(AnpaiAPI.Decision.self, from: JSONSerialization.data(withJSONObject: [
+            "id": "d2", "context": "旧决定标题\n说明", "options": ["A", "B"],
+            "recommend": "A", "state": "answered", "action": NSNull(), "action_approve_option": NSNull(),
+            "answer": "A", "answered_by": "local", "answered_via": "mac_signed",
+        ]))
+        model.bots = [bot]
+        model.sessions = [session]
+        model.selectedBotID = "b1"
+        model.selectedSessionID = "s1"
+        model.connection = .connected
+        model.unreadableMessages = 1
+        model.decisions = [openDecision, settledDecision]
+        model.history = [.init(id: "m1", text: "你好", outgoing: true)]
+
+        NSApplication.shared.setValue(true, forKey: "accessibilityEnhancedUserInterface")
+        func axIDs(in root: Any) -> Set<String> {
+            var found = Set<String>()
+            func walk(_ element: Any, _ depth: Int) {
+                guard depth < 60 else { return }
+                let node = element as AnyObject
+                if let id = node.accessibilityIdentifier?(), !id.isEmpty { found.insert(id) }
+                for child in (node.accessibilityChildren?() ?? nil) ?? [] { walk(child, depth + 1) }
+            }
+            walk(root, 0)
+            return found
+        }
+
+        for reduced in [false, true] {
+            shared.override = reduced
+            let chatHost = NSHostingView(rootView: ConversationView(model: model, projectName: "安排"))
+            chatHost.frame = NSRect(x: 0, y: 0, width: 900, height: 700)
+            chatHost.layoutSubtreeIfNeeded()
+            let chatIDs = axIDs(in: chatHost)
+            #expect(chatIDs.contains("conversation-banner"), "reduced=\(reduced)")
+            #expect(chatIDs.contains("conversation-composer"), "reduced=\(reduced)")
+            #expect(chatIDs.contains("conversation-send"), "reduced=\(reduced)")
+
+            model.focusedDecisionID = "d2"
+            let decisionsHost = NSHostingView(rootView: DecisionsView(model: model, projectName: "安排"))
+            decisionsHost.frame = NSRect(x: 0, y: 0, width: 900, height: 700)
+            decisionsHost.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.04))
+            decisionsHost.layoutSubtreeIfNeeded()
+            let decisionIDs = axIDs(in: decisionsHost)
+            #expect(decisionIDs.contains("decisions-tab-open"), "reduced=\(reduced)")
+            #expect(decisionIDs.contains("decisions-tab-settled"), "reduced=\(reduced)")
+            #expect(model.focusedDecisionID == nil, "事件跳转应消费 focusedDecisionID (reduced=\(reduced))")
+        }
+    }
+}
+
+private struct OfflineChatMotionTransport: APITransport {
+    func socket(for request: URLRequest) async throws -> any APIEventSocket { throw URLError(.notConnectedToInternet) }
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) { throw URLError(.notConnectedToInternet) }
 }

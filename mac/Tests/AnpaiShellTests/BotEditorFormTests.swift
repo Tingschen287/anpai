@@ -50,6 +50,75 @@ private func decodedBot(_ value: [String: Any]) throws -> AnpaiAPI.Bot {
 }
 
 @MainActor struct BotEditorFormTests {
+    @Test func closingTracksTheDraftAndWaitsForAnUnconfirmedSave() async throws {
+        let (client, token) = try client(BotEditorTransport(writes: [0]))
+        defer { try? FileManager.default.removeItem(at: token) }
+        let editor = BotEditorModel(client: client, bot: try decodedBot(bot()))
+        #expect(!editor.isDirty && editor.closeDisposition == .dismiss)
+        editor.name += " "
+        #expect(!editor.isDirty && editor.closeDisposition == .dismiss)
+        editor.brief = "新的说明"
+        #expect(editor.isDirty && editor.closeDisposition == .confirmDiscard)
+        editor.brief = "说明"
+        #expect(!editor.isDirty && editor.closeDisposition == .dismiss)
+        editor.brief = "再改一次"
+        #expect(await editor.save() == nil)
+        #expect(editor.isDirty && editor.closeDisposition == .blocked)
+    }
+
+    @Test func loadingChoosesAnAvailableDefaultOnlyForAnUntouchedNewDraft() async throws {
+        var sample = bot()
+        sample["executors"] = [["cli": "codex", "model": "local-model", "effort": "high"]]
+        let transport = BotEditorTransport(connectors: [("claude-code", "不可用"), ("codex", nil)], bots: [sample])
+        let (client, token) = try client(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let fresh = BotEditorModel(client: client, bot: nil)
+        await fresh.load()
+        #expect(fresh.executors.first?.cli == "codex")
+        #expect(fresh.executors.first?.model == "local-model")
+        #expect(!fresh.isDirty && fresh.closeDisposition == .dismiss)
+
+        let edited = BotEditorModel(client: client, bot: nil)
+        edited.name = "新员工"
+        await edited.load()
+        #expect(edited.executors.first?.cli == "claude-code")
+        #expect(edited.isDirty && edited.closeDisposition == .confirmDiscard)
+
+        let existing = BotEditorModel(client: client, bot: try decodedBot(bot()))
+        await existing.load()
+        #expect(existing.executors.first?.cli == "claude-code")
+        #expect(!existing.isDirty && existing.closeDisposition == .dismiss)
+    }
+
+    @Test func movingAndRemovingExecutorsKeepOrderAndProtectTheLastRow() throws {
+        let (client, token) = try client(BotEditorTransport())
+        defer { try? FileManager.default.removeItem(at: token) }
+        let editor = BotEditorModel(client: client, bot: nil)
+        let first = try #require(editor.executors.first)
+        let second = BotEditorModel.ExecutorRow(cli: "codex", model: "sample", effort: "medium")
+        editor.removeExecutor(first.id)
+        #expect(editor.executors.map(\.id) == [first.id] && !editor.isDirty)
+        editor.executors.append(second)
+        editor.moveExecutor(first.id, by: -1)
+        #expect(editor.executors.map(\.id) == [first.id, second.id])
+        editor.moveExecutor(first.id, by: 1)
+        #expect(editor.executors.map(\.id) == [second.id, first.id] && editor.isDirty)
+        editor.leftExecutorBoxes.insert(second.id)
+        editor.removeExecutor(second.id)
+        #expect(editor.executors.map(\.id) == [first.id] && !editor.isDirty)
+        #expect(!editor.leftExecutorBoxes.contains(second.id))
+    }
+
+    @Test func pickedDirectoriesResolveRelativeToTheWorkspace() {
+        let root = URL(fileURLWithPath: "/private/tmp/anpai-sample-workspace", isDirectory: true)
+        let child = root.appendingPathComponent("nested")
+        let outside = URL(fileURLWithPath: "/private/tmp/anpai-outside")
+        #expect(WorkspacePath.displayPickedDirectory(child, workspace: root) == child.path)
+        #expect(WorkspacePath.displayPickedDirectory(outside, workspace: root) == outside.path)
+        #expect(WorkspacePath.relative(child.path, workspace: root) == "nested")
+        #expect(WorkspacePath.relative(outside.path, workspace: root) == nil)
+    }
+
     @Test func effortLevelsKeepStoredValuesAndShowChineseNames() {
         #expect(EffortLevel.allCases.map(\.rawValue) == ["low", "medium", "high", "xhigh", "max"])
         #expect(EffortLevel.allCases.map(\.label) == ["低", "中", "高", "更高", "最高"])

@@ -342,7 +342,7 @@ extension ChatImageInputTests {
         let session = f.setup.session.id
         m.selectSession(nil, load: false)
         m.addPictures(f.sources())
-        #expect(m.sendBlockedReason == "先启动会话")
+        #expect(m.sendBlockedReason == "先开始对话")
         m.selectSession(session, load: false)
         m.isReadOnly = true
         m.addPictures(f.sources())
@@ -974,7 +974,7 @@ extension ChatImageInputTests {
         await m.send()
         #expect(m.draftPictures.count == 2 && m.draft == "保留")
         #expect(m.currentEchoes.isEmpty)
-        #expect(m.sendBlockedReason == "这个会话暂时发不了消息")
+        #expect(m.sendBlockedReason == "这段对话暂时发不了消息")
         #expect(await f.wire.uploads == 0)
     }
 

@@ -9,6 +9,18 @@ public final class WorkspaceSettingsModel {
         public let distribution: AnpaiAPI.Check?
     }
 
+    static func issueExplanation(_ code: String) -> String {
+        switch code {
+        case "root_extra": "顶层有额外的文件或文件夹"
+        case "frontmatter_invalid": "文件开头的说明格式有问题"
+        case "number_conflict": "编号重复"
+        case "chain_hash": "项目记录不完整或校验失败"
+        case "symlink_escape": "链接指向工作空间之外"
+        case "symlink_broken": "链接指向的位置无法读取"
+        default: "这里出了点问题，暂时没法判断原因"
+        }
+    }
+
     private let client: APIClient
     private var currentReload: UUID?
     public private(set) var diagnostics = Diagnostics(health: nil, distribution: nil)

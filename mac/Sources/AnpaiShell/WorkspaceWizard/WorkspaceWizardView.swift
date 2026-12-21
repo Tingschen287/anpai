@@ -5,67 +5,99 @@ struct WorkspaceWizardView: View {
     let model: WorkspaceWizardModel
     @Environment(\.colorScheme) private var scheme
 
+    private let fieldWidth: CGFloat = 520
+
     var body: some View {
+        let dark = scheme == .dark
         VStack(alignment: .leading, spacing: Space.l) {
             Text("选择工作空间").font(.system(size: 20, weight: .semibold))
-            Picker("工作空间", selection: binding(\.mode)) {
-                Text("新建全套目录").tag(WorkspaceWizardModel.Mode.create)
-                Text("接入已有目录").tag(WorkspaceWizardModel.Mode.mount)
-                Text("只建工作室").tag(WorkspaceWizardModel.Mode.disabled)
+            VStack(alignment: .leading, spacing: Space.s) {
+                Picker("工作空间", selection: binding(\.mode)) {
+                    ForEach(WorkspaceWizardModel.Mode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+                Text(model.mode.explanation)
+                    .foregroundStyle(ShellPalette.soft(dark))
+                    .contentTransition(Motion.content(.text))
+                    .animation(Motion.animation(.micro), value: model.mode)
             }
-            .pickerStyle(.inline)
-            .labelsHidden()
-            Text(explanation).foregroundStyle(ShellPalette.soft(scheme == .dark))
+
+            VStack(alignment: .leading, spacing: Space.s) {
+                VStack(alignment: .leading, spacing: Space.xxs) {
+                    fieldLabel("目录位置")
+                    HStack {
+                        TextField("目录位置", text: binding(\.path))
+                            .labelsHidden()
+                            .accessibilityIdentifier("workspace-path")
+                        Button("选择…") { chooseDirectory() }
+                            .buttonStyle(ChatSecondaryButtonStyle(compact: true))
+                    }
+                }
+                if model.mode.needsWorkFiles {
+                    VStack(alignment: .leading, spacing: Space.s) {
+                        field("工作目录", binding(\.studio), identifier: "workspace-studio")
+                        field("员工说明文件", binding(\.brief), identifier: "workspace-brief")
+                    }
+                    .transition(Motion.insert(.standard))
+                }
+            }
+            .animation(Motion.animation(.standard), value: model.mode.needsWorkFiles)
+
+            VStack(alignment: .leading, spacing: Space.xs) {
+                if let failure = model.failure {
+                    Text(failure.message)
+                        .foregroundStyle(ShellPalette.blockedText(dark))
+                        .accessibilityIdentifier("workspace-failure")
+                        .transition(Motion.insert(.micro))
+                }
+                Text("以后可在「设置 → 工作空间」里再设。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(ShellPalette.soft(dark))
+            }
+            .animation(Motion.animation(.micro), value: model.failure)
+
             HStack {
-                TextField("工作空间目录", text: binding(\.path))
-                    .accessibilityIdentifier("workspace-path")
-                Button("选择…") { chooseDirectory() }
-            }
-            if model.mode != .mount {
-                TextField("工作室", text: binding(\.studio))
-                    .accessibilityIdentifier("workspace-studio")
-                TextField("说明文件", text: binding(\.brief))
-                    .accessibilityIdentifier("workspace-brief")
-            }
-            if let failure = model.failure {
-                Text(message(for: failure.code)).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
-                    .accessibilityIdentifier("workspace-failure")
-            }
-            HStack {
-                Button("暂不设置") { model.cancel() }
+                Button("暂不设置") { model.deferSetup() }
+                    .buttonStyle(ChatSecondaryButtonStyle())
                     .keyboardShortcut(.cancelAction)
                     .accessibilityIdentifier("workspace-cancel")
                 Spacer()
-                if model.confirming { ProgressView().controlSize(.small) }
-                Button(confirmTitle) {
+                LoadingSlot(owner: "workspace-confirm", reading: model.confirming) {
+                    ProgressView().controlSize(.small).accessibilityLabel("正在设置")
+                }
+                Button(model.failure == nil ? model.mode.confirmTitle : "再试一次") {
                     Task {
                         guard model.presented else { return }
                         await model.confirm()
                     }
                 }
+                .buttonStyle(ChatPrimaryButtonStyle())
                 .keyboardShortcut(.defaultAction)
-                .disabled(model.confirming || model.path.isEmpty
-                          || (model.mode != .mount && (model.studio.isEmpty || model.brief.isEmpty)))
+                .disabled(!model.canConfirm)
                 .accessibilityIdentifier("workspace-confirm")
             }
         }
         .padding(Space.l)
-        .frame(width: 520)
+        .frame(width: fieldWidth)
         .disabled(model.confirming)
+        .interactiveDismissDisabled(model.confirming)
         .background { WorkspaceWizardSheetTermination() }
     }
 
-    private var confirmTitle: String {
-        if model.failure != nil { return "再试一次" }
-        return model.mode == .mount ? "接入这个目录" : "新建工作空间"
+    private func field(_ title: String, _ value: Binding<String>, identifier: String) -> some View {
+        VStack(alignment: .leading, spacing: Space.xxs) {
+            fieldLabel(title)
+            TextField(title, text: value)
+                .labelsHidden()
+                .accessibilityIdentifier(identifier)
+        }
     }
 
-    private var explanation: String {
-        switch model.mode {
-        case .create: "00 到 08 九个目录、说明文件、工作室"
-        case .mount: "只检查，不改文件"
-        case .disabled: "不建 00 到 08"
-        }
+    private func fieldLabel(_ title: String) -> some View {
+        Text(title).font(.system(size: 12, weight: .medium)).accessibilityHidden(true)
     }
 
     private func binding(_ keyPath: KeyPath<WorkspaceWizardModel, String>) -> Binding<String> {
@@ -91,15 +123,6 @@ struct WorkspaceWizardView: View {
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
         model.select(model.mode, path: url.path, studio: model.studio, brief: model.brief)
-    }
-
-    private func message(for code: String) -> String {
-        switch code {
-        case "permission_denied": "这里无法用作工作空间"
-        case "path_conflict": "同名文件已存在，或目录已有内容。请另选位置，或挂载已有目录。"
-        case "path_not_found": "没做成：这个目录找不到了，可能被挪走或删掉了。"
-        default: "没做成：原因没认出来"
-        }
     }
 }
 

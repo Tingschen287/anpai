@@ -25,6 +25,28 @@ import Testing
         #expect(size(GraphActionStatus(phase: .idle) {}).height == 0)
     }
 
+    @Test func panelActionsMapStatusAndRetryAndUseMotionWithoutAWindow() throws {
+        let failure = PanelActionFailure(APIClientError.remote(status: 409, code: "CONFLICT"))
+        let success = try result(status: "succeeded", executed: true)
+        #expect(PanelActionPhase.idle.statusMessage == nil)
+        #expect(PanelActionPhase.running.statusMessage == "提交中…")
+        #expect(PanelActionPhase.succeeded(success).statusMessage == success.message)
+        #expect(PanelActionPhase.failed(failure).statusMessage == failure.message)
+        #expect(PanelActionPhase.failed(failure).hasFailure)
+        #expect(!PanelActionPhase.running.hasFailure)
+        let context = try source("ContextColumn.swift")
+        let declaration = try #require(context.range(of: "struct PluginActionStatusLine: View"))
+        let statusLine = String(context[declaration.lowerBound...])
+        for code in [try source("GraphPanelView.swift"), statusLine] {
+            #expect(code.contains(".transition(Motion.insert(.micro))"))
+            #expect(code.contains(".contentTransition(Motion.content(.text))"))
+        }
+        #expect(try source("PluginPanelView.swift").contains("PluginActionStatusLine(phase: actions.phase(for: request)) { actions.retry(request) }"))
+        #expect(statusLine.contains("Button(\"再试一次\", action: retry).buttonStyle(TextButtonStyle())"))
+        #expect(Motion.describe(.insert(.micro), reduced: true) == .passage(.fade))
+        #expect(Motion.describe(.banner, reduced: true) != .passage(.drop))
+    }
+
     // MARK: H4 — 保存 while it saves
 
     /// The timing is `LoadingSlotRule`'s, tested in `MotionTests`; this is what the button shows either way.
@@ -89,13 +111,18 @@ import Testing
 
     @Test func everyChangeToTheExecutorOrderIsAnimatedAndARemovedRowLeavesAtOnce() throws {
         let code = try source("BotEditor.swift")
-        let changes = code.components(separatedBy: "\n").filter {
-            $0.range(of: #"editor\.executors\.(swapAt|remove|append)\("#, options: .regularExpression) != nil
-        }
-        #expect(changes.count == 4, "上移、下移、删除、添加")
-        for line in changes {
-            #expect(line.contains("withAnimation(Motion.animation(.standard)) {"), "\(line)")
-        }
+        let card = try #require(code.range(of: "private func executorCard"))
+        let helper = try #require(code.range(of: "private func executorAction"))
+        let hint = try #require(code.range(of: "private func hint"))
+        let actions = code[card.lowerBound..<helper.lowerBound]
+        let actionButton = code[helper.lowerBound..<hint.lowerBound]
+        #expect(actions.components(separatedBy: "executorAction(").count == 4, "上移、下移、删除")
+        #expect(actions.range(of: #"executorAction\("上移",.*\{\s*editor\.moveExecutor\(id, by: -1\)"#, options: .regularExpression) != nil)
+        #expect(actions.range(of: #"executorAction\("下移",.*\{\s*editor\.moveExecutor\(id, by: 1\)"#, options: .regularExpression) != nil)
+        #expect(actions.range(of: #"executorAction\("移除",.*\{\s*editor\.removeExecutor\(id\)"#, options: .regularExpression) != nil)
+        #expect(actionButton.contains("withAnimation(Motion.animation(.standard)) { action() }"))
+        let append = #"withAnimation\(Motion\.animation\(\.standard\)\)\s*\{\s*editor\.executors\.append\("#
+        #expect(code.range(of: append, options: .regularExpression) != nil, "添加")
         #expect(code.contains(".transition(Motion.appear)"))
     }
 

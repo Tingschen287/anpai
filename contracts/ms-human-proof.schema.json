@@ -42,6 +42,20 @@
     {
       "type": "object",
       "properties": {
+        "type": {"const":"issue_owner_review"},
+        "request_id": {"type":"string","pattern":"^[a-f0-9]{32}$"},
+        "task_id": {"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"},
+        "revision": {"type":"integer","minimum":1},
+        "verdict": {"type":"string","enum":["accept","rework"]},
+        "reason": {"type":"string","maxLength":4096,"description":"Non-blank for rework; the service also enforces a 4096-byte UTF-8 limit."},
+        "run_watermark": {"type":"integer","minimum":0,"description":"The hand-back the window confirmed; a newer hand-back never inherits this proof."}
+      },
+      "required": ["type","request_id","task_id","revision","verdict","reason","run_watermark"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
         "type": {"const":"issued"},
         "request_id": {"type":"string","pattern":"^[a-f0-9]{32}$"},
         "proof": {"type":"string","pattern":"^[a-f0-9]{64}$"},

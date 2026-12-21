@@ -474,7 +474,8 @@ class MS:
 
     def proof(self, request):
         use = request.get('use')
-        if use not in ('issue', 'issue_resume', 'issue_inbox_resume', 'issue_run_resolution', 'issue_run_interrupt'):
+        if use not in ('issue', 'issue_resume', 'issue_inbox_resume', 'issue_run_resolution', 'issue_run_interrupt',
+                      'issue_owner_review'):
             raise ValueError('invalid proof purpose')
         authority = self.tm.backend.proof_authority
         method = getattr(authority, use, None)
