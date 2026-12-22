@@ -4,9 +4,24 @@ import Darwin
 public enum APIClientError: Error, Equatable {
     case invalidEndpoint, insecureToken, invalidResponse, invalidRequest
     case remote(status: Int, code: String), streamAlreadyRunning, unverifiedStreamStart
+    /// Only the session-message write opts into carrying the service's displayable reason.
+    case remoteWithMessage(status: Int, code: String, message: String?)
+
+    public var remoteStatus: Int? {
+        switch self {
+        case .remote(let status, _), .remoteWithMessage(let status, _, _): status
+        default: nil
+        }
+    }
+    public var remoteCode: String? {
+        switch self {
+        case .remote(_, let code), .remoteWithMessage(_, let code, _): code
+        default: nil
+        }
+    }
 }
 
-/// The service refused a signed answer and said why. Only APIClient.answer carries the message:
+/// The service refused a signed answer and said why. APIClient.answer carries the message:
 /// the window signs in time, and the answer can still reach the service after the decision expired.
 public struct APIRefusal: Error, Equatable, Sendable {
     public let status: Int, code: String, message: String?
@@ -116,13 +131,17 @@ public struct APIClient: Sendable {
     }
     private func send<T: Decodable>(_ request: URLRequest, as: T.Type,
                                     reportImageRejection: Bool = false,
-                                    pictureIndex: Int? = nil) async throws -> (T, HTTPURLResponse) {
+                                    pictureIndex: Int? = nil,
+                                    reportMessage: Bool = false) async throws -> (T, HTTPURLResponse) {
         let (data, response) = try await transport.data(for: request)
         guard (200..<300).contains(response.statusCode) else {
             let detail = try? JSONDecoder().decode(Failure.self, from: data).error
             let code = detail?.code ?? "INVALID_RESPONSE"
             if reportImageRejection, code == "IMAGE_REJECTED" {
                 throw APIImageRejection(index: pictureIndex, reason: detail?.message)
+            }
+            if reportMessage {
+                throw APIClientError.remoteWithMessage(status: response.statusCode, code: code, message: detail?.message)
             }
             // Do not expose remote error.message, request body, proof, or credentials.
             throw APIClientError.remote(status: response.statusCode, code: code)
@@ -146,11 +165,14 @@ public struct APIClient: Sendable {
         version: Int? = nil, lease: AnpaiAPI.LeaseHandle? = nil,
         reportImageRejection: Bool = false, pictureIndex: Int? = nil, as: T.Type
     ) async throws -> T {
-        try await send(try writeRequest(path, method: method, body: body, key: key, version: version, lease: lease),
-                       as: T.self, reportImageRejection: reportImageRejection, pictureIndex: pictureIndex).0
+        let reportsMessage = method == .post && path.count == 4
+            && path[0] == "v1" && path[1] == "sessions" && path[3] == "messages"
+        return try await send(try writeRequest(path, method: method, body: body, key: key, version: version, lease: lease),
+                              as: T.self, reportImageRejection: reportImageRejection, pictureIndex: pictureIndex,
+                              reportMessage: reportsMessage).0
     }
-    /// POST /v1/decisions/{id}/answer. The one write that reports the service's reason: the
-    /// refusal is the service's own text, and a late answer is told so instead of a bare code.
+    /// POST /v1/decisions/{id}/answer. The refusal is the service's own text, and a late
+    /// answer is told so instead of a bare code.
     public func answer(decisionID: String, body: AnpaiAPI.AnswerInput, key: String) async throws -> AnpaiAPI.Decision {
         let r = try writeRequest(["v1", "decisions", decisionID, "answer"], method: .post, body: body, key: key)
         let (data, response) = try await transport.data(for: r)

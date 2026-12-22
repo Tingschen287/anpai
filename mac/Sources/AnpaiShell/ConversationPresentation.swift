@@ -317,6 +317,155 @@ struct TurnSteps: Equatable {
     }
 }
 
+/// What a staff member is doing right now: the roster row's second line and its avatar's mark.
+/// A run still going wins; then a run the service could not confirm or that failed, while the
+/// supervisor still has the task `running`; else the person is at rest.
+struct WorkerActivity: Equatable {
+    enum Phase: Equatable { case running, needsAttention, idle }
+    enum Attention: Equatable { case unknown, failed }
+
+    let phase: Phase
+    let attention: Attention?
+    let taskID: String?
+    let taskTitle: String?
+    let runID: String?
+    let sessionID: String?
+    /// The run's own word: queued, running, done, failed or unknown; nil without a run.
+    let runStatus: String?
+
+    static let idle = WorkerActivity(phase: .idle, attention: nil, taskID: nil, taskTitle: nil,
+                                     runID: nil, sessionID: nil, runStatus: nil)
+
+    /// The avatar's mark; nil at rest.
+    var status: String? {
+        switch phase {
+        case .running: "running"
+        case .needsAttention: attention == .failed ? "failed" : "unknown"
+        case .idle: nil
+        }
+    }
+
+    /// One line: the state and the task's short title, or the person's own description at rest.
+    func line(for bot: AnpaiAPI.Bot) -> String {
+        let task = taskTitle.map(Self.shortTitle).flatMap { $0.isEmpty ? nil : $0 }
+        switch phase {
+        case .running: return task.map { "正在干活 · " + $0 } ?? "正在干活"
+        case .needsAttention:
+            let word = attention == .failed ? "运行失败" : "超时待确认"
+            return task.map { word + " · " + $0 } ?? word
+        case .idle: return Self.idleLine(for: bot)
+        }
+    }
+
+    /// A staff member at rest: the CLI and model it runs on, else its role. Never its `brief`,
+    /// which is a path in the skills directory.
+    static func idleLine(for bot: AnpaiAPI.Bot) -> String {
+        if let executor = bot.executors.first, !executor.cli.isEmpty {
+            let model = clean(executor.model)
+            return [cliName(executor.cli), model].compactMap { $0.isEmpty ? nil : $0 }.joined(separator: " · ")
+        }
+        switch bot.type {
+        case "worker": return "执行员"
+        case "reviewer": return "验收员"
+        default: return "员工"
+        }
+    }
+
+    static func cliName(_ cli: String) -> String {
+        switch cli.lowercased() {
+        case "codex": "Codex"
+        case "claude-code", "claude": "Claude Code"
+        case "opencode": "OpenCode"
+        case "kimi-acp", "kimi": "Kimi"
+        case "grok": "Grok"
+        default: clean(cli)
+        }
+    }
+
+    /// A task title for one line: external text cleaned, white space folded, cut to 40 characters.
+    static func shortTitle(_ title: String) -> String {
+        let value = clean(title)
+        guard value.count > 40 else { return value }
+        return String(value.prefix(40)) + "…"
+    }
+
+    private static func clean(_ value: String) -> String {
+        DisplayText.clean(value).replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+    }
+}
+
+/// One run under the supervisor whose conversation is open, for the live bar above the timeline.
+struct SupervisorRun: Identifiable, Equatable {
+    enum Kind: Equatable { case running, unknown, failed, done }
+
+    let task: AnpaiAPI.Task
+    let run: AnpaiAPI.Run
+    let kind: Kind
+    /// When this run ended in this window; nil while it is still going.
+    let finishedAt: Date?
+
+    var id: String { run.id }
+    /// Who runs it; one person may run several tasks at once.
+    var botID: String { run.executor }
+    /// Running first, then what waits for the supervisor, then what just finished.
+    var rank: Int {
+        switch kind {
+        case .running: 0
+        case .unknown, .failed: 1
+        case .done: 2
+        }
+    }
+
+    var status: ChatStatus {
+        switch kind {
+        case .running: ChatStatus(.pending, "运行中")
+        case .unknown: ChatStatus(.warning, "超时待确认")
+        case .failed: ChatStatus(.failure, "运行失败")
+        case .done: ChatStatus(.success, "已完成")
+        }
+    }
+    /// The avatar's mark on the card, the same one the roster row shows for this person.
+    var mark: String? {
+        switch kind {
+        case .running: "running"
+        case .unknown: "unknown"
+        case .failed: "failed"
+        case .done: nil
+        }
+    }
+
+    /// Running: when its session began. Finished: when it ended in this window.
+    func time(sessionStartedAt: String?, now: Date) -> String? {
+        if let finishedAt {
+            return finishedAt.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)) + " 完成"
+        }
+        guard let sessionStartedAt, let date = SessionDate.parse(sessionStartedAt), date <= now else { return nil }
+        let clock = date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+        return Calendar.current.isDate(date, inSameDayAs: now) ? clock + " 开始"
+            : date.formatted(.dateTime.month(.defaultDigits).day()) + " " + clock + " 开始"
+    }
+
+    /// The bar's one line: who is busy, what waits, what just finished. People are counted once
+    /// however many tasks they run; the tasks are added when there are more of them than people.
+    static func summary(_ runs: [SupervisorRun]) -> String {
+        func count(_ kind: Kind) -> Int { runs.filter { $0.kind == kind }.count }
+        var parts: [String] = []
+        let running = runs.filter { $0.kind == .running }
+        let people = Set(running.map(\.botID)).count
+        if people > 0 {
+            parts.append(running.count > people ? "\(people) 位在干活 · \(running.count) 项" : "\(people) 位在干活")
+        }
+        let unknown = count(.unknown)
+        if unknown > 0 { parts.append("\(unknown) 项超时待确认") }
+        let failed = count(.failed)
+        if failed > 0 { parts.append("\(failed) 项运行失败") }
+        let done = count(.done)
+        if done > 0 { parts.append("\(done) 项刚完成") }
+        return (["手下动态"] + parts).joined(separator: " · ")
+    }
+}
+
 extension ConversationModel.Turn {
     var displayedFailureReason: String? {
         guard state == "failed", kind == .conversation else { return nil }

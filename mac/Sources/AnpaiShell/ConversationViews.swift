@@ -512,8 +512,25 @@ extension ChatRichText {
                 var run = AttributedString(DisplayText.literal(value))
                 run.inlinePresentationIntent = .stronglyEmphasized
                 text += run
-            case .code(let value):
+            case .italic(let value):
                 var run = AttributedString(DisplayText.literal(value))
+                run.inlinePresentationIntent = .emphasized
+                text += run
+            case .boldItalic(let value):
+                var run = AttributedString(DisplayText.literal(value))
+                run.inlinePresentationIntent = [.stronglyEmphasized, .emphasized]
+                text += run
+            case .strike(let value):
+                var run = AttributedString(DisplayText.literal(value))
+                run.inlinePresentationIntent = .strikethrough
+                text += run
+            case .boldStrike(let value):
+                var run = AttributedString(DisplayText.literal(value))
+                run.inlinePresentationIntent = [.stronglyEmphasized, .strikethrough]
+                text += run
+            case .code(let value), .boldCode(let value):
+                var run = AttributedString(DisplayText.literal(value))
+                if case .boldCode = span { run.inlinePresentationIntent = .stronglyEmphasized }
                 run.font = .system(size: 13, design: .monospaced)
                 run.backgroundColor = ChatPalette.surface(.hover, dark: dark)
                 text += run
@@ -566,11 +583,9 @@ private struct RichReply: View {
             inline(spans).font(.system(size: max(16, 23 - CGFloat(level) * 2), weight: .semibold))
                 .accessibilityAddTraits(.isHeader)
         case .item(let marker, let spans):
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(verbatim: marker).foregroundStyle(ChatPalette.ink(.mute, dark: dark))
-                    .frame(minWidth: 16, alignment: .trailing)
-                inline(spans)
-            }
+            itemRow(marker: marker, spans: spans, level: 0)
+        case .indentedItem(let level, let marker, let spans):
+            itemRow(marker: marker, spans: spans, level: level)
         case .quote(let depth, let spans):
             inline(spans).foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
                 .padding(.leading, 12)
@@ -578,18 +593,21 @@ private struct RichReply: View {
                     Capsule().fill(ChatPalette.ink(.mute, dark: dark).opacity(0.5)).frame(width: 3)
                 }
                 .padding(.leading, CGFloat(depth - 1) * 12)
-        case .code(let value):
-            RichCodeBlock(value: value, width: width, dark: dark, copy: copy)
-        case .table(let rows):
+        case .fencedCode(let language, let value):
+            RichCodeBlock(value: value, language: language, width: width, dark: dark, copy: copy)
+        case .table(let alignments, let rows):
             ScrollView(.horizontal) {
                 Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 0) {
                     ForEach(rows.indices, id: \.self) { row in
                         GridRow {
                             ForEach(rows[row].indices, id: \.self) { col in
+                                let alignment = col < alignments.count ? alignments[col] : .leading
                                 inline(rows[row][col])
                                     .font(.system(size: row == 0 ? 13 : 14.5,
                                                   weight: row == 0 || col == 0 ? .semibold : .regular))
                                     .foregroundStyle(ChatPalette.ink(row == 0 ? .secondary : .primary, dark: dark))
+                                    .multilineTextAlignment(alignment == .trailing ? .trailing : alignment == .center ? .center : .leading)
+                                    .gridColumnAlignment(alignment == .trailing ? .trailing : alignment == .center ? .center : .leading)
                                     .fixedSize().padding(.vertical, 8)
                             }
                         }
@@ -599,12 +617,25 @@ private struct RichReply: View {
                 .padding(.bottom, 6)
             }
             .frame(width: width, alignment: .leading)
+        case .divider:
+            Rectangle().fill(ChatPalette.ink(.mute, dark: dark).opacity(0.25))
+                .frame(height: 1).frame(maxWidth: .infinity).padding(.vertical, 4)
         }
+    }
+
+    private func itemRow(marker: String, spans: [ChatRichText.Span], level: Int) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(verbatim: marker).foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                .frame(minWidth: 16, alignment: .trailing)
+            inline(spans)
+        }
+        .padding(.leading, CGFloat(level) * 16)
     }
 }
 
 private struct RichCodeBlock: View {
     let value: String
+    let language: String?
     let width: CGFloat
     let dark: Bool
     let copy: (String) -> Void
@@ -613,31 +644,39 @@ private struct RichCodeBlock: View {
     var body: some View {
         let isCopied = copied != nil
         VStack(alignment: .trailing, spacing: 4) {
-            Button {
-                copy(value)
-                copied = UUID()
-            } label: {
-                HStack(spacing: Space.xxs) {
-                    Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
-                        .contentTransition(Motion.content(.symbol))
-                        .animation(Motion.animation(.micro), value: isCopied)
-                    if isCopied {
-                        Text("已复制")
-                            .contentTransition(Motion.content(.text))
-                            .transition(Motion.fade)
-                    }
+            HStack(spacing: Space.xs) {
+                if let language {
+                    Text(verbatim: language)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
                 }
-                .foregroundStyle(isCopied ? ChatTone.success.text(dark: dark) : ChatPalette.ink(.secondary, dark: dark))
-                .animation(Motion.animation(.micro), value: isCopied)
-                .motionPresence(isCopied, tier: .quick)
-            }
-            .buttonStyle(ChatSecondaryButtonStyle(compact: true))
-            .help(isCopied ? "已复制" : "复制代码")
-            .accessibilityLabel(isCopied ? "已复制" : "复制代码")
-            .task(id: copied) {
-                guard copied != nil else { return }
-                do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
-                copied = nil
+                Spacer(minLength: 0)
+                Button {
+                    copy(value)
+                    copied = UUID()
+                } label: {
+                    HStack(spacing: Space.xxs) {
+                        Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                            .contentTransition(Motion.content(.symbol))
+                            .animation(Motion.animation(.micro), value: isCopied)
+                        if isCopied {
+                            Text("已复制")
+                                .contentTransition(Motion.content(.text))
+                                .transition(Motion.fade)
+                        }
+                    }
+                    .foregroundStyle(isCopied ? ChatTone.success.text(dark: dark) : ChatPalette.ink(.secondary, dark: dark))
+                    .animation(Motion.animation(.micro), value: isCopied)
+                    .motionPresence(isCopied, tier: .quick)
+                }
+                .buttonStyle(ChatSecondaryButtonStyle(compact: true))
+                .help(isCopied ? "已复制" : "复制代码")
+                .accessibilityLabel(isCopied ? "已复制" : "复制代码")
+                .task(id: copied) {
+                    guard copied != nil else { return }
+                    do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
+                    copied = nil
+                }
             }
             ScrollView(.horizontal) {
                 Text(verbatim: DisplayText.literal(value)).font(.system(size: 13, design: .monospaced))
@@ -844,9 +883,12 @@ struct ConversationList: View {
                 Button { choose(bot.id) } label: {
                     HStack(spacing: Space.s) {
                         BotAvatar(style: BotAvatarStyle.resolve(id: bot.id, type: bot.type, avatar: bot.avatar, dark: dark),
-                                  status: detail.answering ? "running" : nil,
+                                  status: detail.status,
                                   ringColor: ChatPalette.surface(selected ? .selected : .sidebar, dark: dark))
-                        let previewLine = (!detail.line.isEmpty && !(selected && detail.answering)) ? detail.line : nil
+                        // A supervisor answering shows that in the conversation itself, so its row keeps only
+                        // the name while selected; a staff member's live line stays, it names the task.
+                        let staff = !BotAvatarStyle.supervisorTypes.contains(bot.type)
+                        let previewLine = (!detail.line.isEmpty && (staff || !selected || !detail.answering)) ? detail.line : nil
                         VStack(alignment: .leading, spacing: Space.xxs) {
                             HStack(spacing: Space.xs) {
                                 Text(DisplayText.clean(bot.name)).font(.system(size: Metrics.chatList, weight: .semibold))
@@ -1136,6 +1178,113 @@ extension ConversationModel {
     }
 }
 
+/// The supervisor's live bar: what its staff are running right now, under the conversation's own
+/// banner and above the timeline. Nothing is drawn while nothing is running, waiting or just
+/// finished; each card opens that person's conversation at the run's own session.
+struct SupervisorWorkersBar: View {
+    let model: ConversationModel
+    @State private var expanded = true
+    @Environment(\.colorScheme) private var scheme
+
+    private var dark: Bool { scheme == .dark }
+
+    var body: some View {
+        let runs = model.supervisorRuns()
+        let summary = SupervisorRun.summary(runs)
+        VStack(spacing: 0) {
+            if !runs.isEmpty {
+                VStack(alignment: .leading, spacing: Space.xs) {
+                    HStack(spacing: Space.xs) {
+                        Text(summary)
+                            .font(.system(size: Metrics.chatNote, weight: .semibold))
+                            .contentTransition(Motion.content(.text))
+                            .animation(Motion.animation(.micro), value: summary)
+                        if model.connection == .unavailable {
+                            Text("离线前的状态")
+                                .font(.system(size: Metrics.chatCaption))
+                                .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                        }
+                        Spacer(minLength: 0)
+                        Button {
+                            withAnimation(Motion.animation(.quick)) { expanded.toggle() }
+                        } label: {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .medium))
+                                .motionDisclosureRotation(expanded)
+                                .frame(width: Metrics.chatAction, height: Metrics.chatAction)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(ChatButtonStyle())
+                        .accessibilityLabel(expanded ? "收起手下动态" : "展开手下动态")
+                        .accessibilityValue(expanded ? "已展开" : "已收起")
+                        .accessibilityIdentifier("supervisor-workers-toggle")
+                    }
+                    .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
+                    if expanded {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(alignment: .top, spacing: Space.xs) {
+                                ForEach(runs) { item in card(item) }
+                            }
+                            .padding(.vertical, Space.xxs)
+                        }
+                        .background { OverlayScrollers(hideVertical: true).accessibilityHidden(true) }
+                        .transition(Motion.fade)
+                    }
+                }
+                .padding(.leading, Space.m).padding(.trailing, Space.s).padding(.vertical, Space.s)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(ChatPalette.surface(.card, dark: dark))
+                .overlay(alignment: .bottom) { Hairline() }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("supervisor-workers")
+                .transition(Motion.banner(.top))
+            }
+        }
+        .clipped()
+        .motionPresence(!runs.isEmpty, tier: .standard)
+    }
+
+    /// One run: who, which task (one line; the whole title on hover), its state and when it began.
+    private func card(_ item: SupervisorRun) -> some View {
+        let bot = model.bots.first { $0.id == item.run.executor }
+        let name = bot.map { DisplayText.clean($0.name) } ?? "执行员"
+        let title = DisplayText.clean(item.task.title)
+        let started = model.sessions.first { $0.id == item.run.session_id }?.started_at
+        return Button {
+            model.openWorker(botID: item.run.executor, sessionID: item.run.session_id)
+        } label: {
+            VStack(alignment: .leading, spacing: Space.xxs) {
+                HStack(spacing: Space.xs) {
+                    BotAvatar(style: BotAvatarStyle.resolve(id: item.run.executor, type: bot?.type ?? "worker",
+                                                            avatar: bot?.avatar ?? BotAvatarStyle.defaultAvatar, dark: dark),
+                              size: Metrics.avatar, status: item.mark,
+                              ringColor: ChatPalette.surface(.card, dark: dark))
+                    Text(name)
+                        .font(.system(size: Metrics.chatNote, weight: .semibold))
+                        .lineLimit(1).truncationMode(.tail)
+                    Spacer(minLength: 0)
+                    if let time = item.time(sessionStartedAt: started, now: model.currentTime) {
+                        Text(verbatim: time)
+                            .font(.system(size: Metrics.chatCaption)).monospacedDigit()
+                            .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                    }
+                }
+                Text(verbatim: WorkerActivity.shortTitle(title))
+                    .font(.system(size: Metrics.chatCaption))
+                    .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                    .lineLimit(1).truncationMode(.tail)
+                StatusLabel(item.status)
+                    .font(.system(size: Metrics.chatCaption))
+            }
+            .frame(width: 220, alignment: .leading)
+            .help(title)
+        }
+        .buttonStyle(ChatRowButtonStyle())
+        .accessibilityIdentifier("supervisor-worker-\(item.run.id)")
+        .accessibilityLabel("\(name)，\(item.status.text)，\(WorkerActivity.shortTitle(title))")
+    }
+}
+
 struct ConversationView: View {
     let model: ConversationModel
     @State private var confirmResume = false
@@ -1314,8 +1463,22 @@ struct ConversationView: View {
                     HStack(spacing: Space.xs) {
                         switch echo.phase {
                         case .failed:
-                            StatusLabel(ChatStatus(.failure, line))
-                            Button("再试一次") { Task { await model.retryEcho(echo.id) } }.disabled(!model.canSend)
+                            VStack(alignment: .trailing, spacing: 3) {
+                                HStack(spacing: Space.xs) {
+                                    StatusLabel(ChatStatus(.failure, line))
+                                    Button("再试一次") { Task { await model.retryEcho(echo.id) } }.disabled(!model.canSend)
+                                }
+                                if let reason = echo.failureDetail, !reason.isEmpty {
+                                    Text(verbatim: reason)
+                                        .font(.system(size: Metrics.chatCaption))
+                                        .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                                        .multilineTextAlignment(.trailing)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .lineLimit(4)
+                                        .help(reason)
+                                        .accessibilityIdentifier("conversation-echo-reason-\(echo.id)")
+                                }
+                            }
                         case .sendUnconfirmed:
                             StatusLabel(ChatStatus(.warning, "送达未确认"))
                             Button("核对送达") { Task { await model.verifyDelivery(echo.id) } }
@@ -1776,7 +1939,7 @@ struct ConversationView: View {
                         }
                     }
                     if let message = model.chatFooter {
-                        if message == "正在重新查这一轮的状态…" {
+                        if message == ConversationModel.turnStatusNotice {
                             HStack(spacing: Space.xs) {
                                 progressMark
                                 Text(message)
@@ -1994,6 +2157,7 @@ struct ConversationView: View {
         let hasDrawer = model.expandedDecision != nil
         return VStack(spacing: 0) {
             banner(width: width, presentation: presentation)
+            SupervisorWorkersBar(model: model)
             VStack(spacing: 0) {
                 if let confirmation = model.inboxRecoveryConfirmation {
                     StatusLabel(ChatStatus(.success, confirmation))

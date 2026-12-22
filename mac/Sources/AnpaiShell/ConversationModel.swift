@@ -83,15 +83,24 @@ final class ConversationModel {
         let line: String
         let time: String?
         let answering: Bool
+        /// The avatar's live mark: `running`, `unknown` or `failed`; nil at rest.
+        var status: String? = nil
     }
 
+    /// The roster row of a supervisor: the reply it is writing, else the last one's first sentence.
+    /// A staff member's row shows what it is running instead (see `WorkerActivity`); its `brief` is a
+    /// file path and never reaches the list.
     func detail(for bot: AnpaiAPI.Bot) -> PersonDetail {
+        if !BotAvatarStyle.supervisorTypes.contains(bot.type) {
+            let activity = workerActivity(for: bot.id)
+            return PersonDetail(line: activity.line(for: bot), time: nil, answering: false, status: activity.status)
+        }
         let fallback = PersonDetail(line: DisplayText.clean(bot.brief), time: nil, answering: false)
         let id = bot.id == selectedBotID ? selectedSessionID : preferredSession(for: bot.id)?.id
         guard let session = sessions.first(where: { $0.id == id && $0.bot_id == bot.id }) else { return fallback }
         if connection == .connected, streamNotice == nil, session.state == "busy",
            calibrationPending[session.id] == nil, calibrationPending[nil] == nil {
-            return PersonDetail(line: "正在回答", time: nil, answering: true)
+            return PersonDetail(line: "正在回答", time: nil, answering: true, status: "running")
         }
         guard let preview = previews[.init(botID: bot.id, sessionID: session.id)],
               let sentence = preview.sentence else { return fallback }
@@ -209,6 +218,7 @@ final class ConversationModel {
         let text: String
         var phase: Phase
         var failure: String? = nil
+        var failureDetail: String? = nil
         var imageRefs: [AnpaiAPI.ImageRef]? = nil
         var line: String? {
             switch phase {
@@ -308,6 +318,8 @@ final class ConversationModel {
         }
     }
     private let now: () -> Date
+    /// The model's own clock, for a view that shows an instant the model measured.
+    var currentTime: Date { now() }
     /// Waits out a failed calibration's backoff. Tests substitute a pause they release themselves.
     private let pause: @Sendable (Duration) async throws -> Void
     /// Waits out the empty slot a newly opened conversation keeps before it writes 「正在读取…」.
@@ -344,7 +356,7 @@ final class ConversationModel {
     private var historyGeneration = 0
     var chatFooter: String? {
         let stream = connection == .unavailable ? nil : streamNotice?.text
-        if let notice = selectedDraftKey.flatMap({ notices[$0] }) {
+        if let notice = selectedNotice {
             if notice.category == .history { return stream }
             if notice.category == .send && currentEchoes.contains(where: { $0.phase == .failed || $0.phase == .sendUnconfirmed }) {
                 return stream
@@ -668,6 +680,14 @@ final class ConversationModel {
         if let text { notices[key] = Notice(category: category, text: text) }
         else if notices[key]?.category == category { notices.removeValue(forKey: key) }
     }
+    /// The selected conversation's notice. The poll loop's 「正在重新查这一轮的状态…」 belongs to a
+    /// turn still live: a conversation with none, at rest or settled, never shows it, even if a
+    /// cancelled loop or a missed event left the notice in place.
+    private var selectedNotice: Notice? {
+        guard let notice = selectedDraftKey.flatMap({ notices[$0] }) else { return nil }
+        if notice.category == .turnStatus, activeTurn == nil { return nil }
+        return notice
+    }
     var bots: [AnpaiAPI.Bot] = []
     var sessions: [AnpaiAPI.Session] = []
     var decisions: [AnpaiAPI.Decision] = []
@@ -692,14 +712,14 @@ final class ConversationModel {
     }
     var connection: ConnectionState = .connecting { didSet { if oldValue != connection { resetEditor() } } }
     var conversationMessage: String? {
-        selectedDraftKey.flatMap { notices[$0]?.text } ?? streamNotice?.text
+        selectedNotice?.text ?? streamNotice?.text
     }
     var message: String? {
         conversationMessage ?? lastAnswerNoticeID.flatMap { answerNotices[$0] }
     }
     /// The notice under the timeline, unless the message's own echo already says it in place.
     var footerMessage: String? {
-        guard let notice = selectedDraftKey.flatMap({ notices[$0] }) else { return streamNotice?.text }
+        guard let notice = selectedNotice else { return streamNotice?.text }
         let shownInPlace = notice.category == .send && currentEchoes.contains { $0.phase == .failed || $0.phase == .sendUnconfirmed }
         return shownInPlace ? streamNotice?.text : notice.text
     }
@@ -956,8 +976,48 @@ final class ConversationModel {
     }
     private func rejected(_ status: Int) -> Bool { (400..<500).contains(status) || status == 501 }
     private func rejected(_ error: APIClientError) -> Bool {
-        if case .remote(let status, _) = error { return rejected(status) }
+        if let status = error.remoteStatus { return rejected(status) }
         return false
+    }
+    /// A compact, cleaned reason for a failed send: the service's own displayable text when
+    /// it sent one, otherwise a friendly Chinese explanation. Never includes raw bodies,
+    /// headers, tokens or stack traces.
+    static func sendFailureDetail(_ error: any Error) -> String {
+        if let api = error as? APIClientError {
+            if case .remoteWithMessage(_, let code, let message) = api,
+               let cleaned = cleanedServiceMessage(message, code: code) {
+                return cleaned
+            }
+            if let status = api.remoteStatus {
+                switch status {
+                case 409: return "对话状态或 Bot 版本变了，请按提示处理后重试，或开一个新对话"
+                case 400, 422: return "服务没接受这条消息，请检查内容后再试"
+                case 401, 403: return "没有权限发这条消息，请检查权限后再试"
+                case 404: return "找不到这个对话了，请返回列表重新选择"
+                case 429: return "发得太频繁了，稍后再试"
+                case 500...: return "本机服务出错了，稍后再试"
+                default: return "服务拒绝了这条消息，请稍后再试"
+                }
+            }
+            switch api {
+            case .invalidEndpoint, .insecureToken: return "连不上本机服务，请稍后再试"
+            case .invalidRequest: return "这次请求没发出去，请再试一次"
+            case .invalidResponse: return "本机服务回的内容看不懂，请稍后再试"
+            case .streamAlreadyRunning, .unverifiedStreamStart: return "连接出了点问题，请稍后再试"
+            default: return "没送到，请稍后再试"
+            }
+        }
+        if error is URLError { return "连不上本机服务，请检查网络后再试" }
+        if error is DecodingError { return "本机服务回的内容看不懂，请稍后再试" }
+        return "发送出错了，请稍后再试"
+    }
+    private static func cleanedServiceMessage(_ raw: String?, code: String) -> String? {
+        guard let raw else { return nil }
+        let clean = DisplayText.clean(raw)
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean != code else { return nil }
+        return String(clean.prefix(240))
     }
     /// Why the service refused an answer: its own words when it gives a reason beyond the code
     /// (a late answer is told 决定已过期), the fixed texts otherwise.
@@ -1075,6 +1135,11 @@ final class ConversationModel {
                 closeExpandedDecision()
                 calibrationPending = calibrationPending.filter { $0.value.epoch == snapshot.epoch }
                 if decisionCalibrationPending?.epoch != snapshot.epoch { decisionCalibrationPending = nil }
+                // Another service epoch may have finished a run while the stream was away: read the
+                // runs of every task a supervisor still has `running` once more, a read still in
+                // flight included.
+                runsReread.formUnion(runsReading)
+                runsReadRevision.removeAll()
                 cancelCalibration()
             }
             replayedSessions.removeAll()
@@ -1082,6 +1147,7 @@ final class ConversationModel {
             bots = snapshot.objects.bots
             work.tasks = snapshot.objects.tasks
             work.bots = bots
+            refreshWorkerRuns()
             mergeConversationSnapshot(snapshot, cursor: cursor)
             events.replace(snapshot.objects.events ?? [])
             // 首读有行没读出来时自己补读一次；之后的快照留给「重新读取」（X4）。
@@ -1121,6 +1187,8 @@ final class ConversationModel {
                     upsert(session)
                 }
                 if session.state == "unknown" { leases[session.id]?.uncertain = true }
+                // A session at rest has no turn whose status is still being looked up.
+                if ["idle", "ended", "unknown"].contains(session.state) { clearTurnStatus(session.id) }
                 if session.id == selectedSessionID,
                    ["idle", "ended", "unknown"].contains(session.state) || (session.state == "busy" && activeTurn == nil) {
                     Task { await loadHistory(session.id) }
@@ -1141,13 +1209,18 @@ final class ConversationModel {
                         work.recordReason(event)
                     }
                 }
+                // An event that ends the turn settles it: nothing is left to look up again.
+                if event.duration_ms != nil || event.ended_at != nil { clearTurnStatus(event.session_id) }
                 poll(event.session_id, event.turn_id)
             case .task(let task):
                 work.update(task)
                 if task.graph_ref != nil && task.id == work.selectedID {
                     Task { await work.refreshDetail() }
                 }
-            case .run(let run): work.update(run)
+                taskChanged(task)
+            case .run(let run):
+                work.update(run)
+                recordFinishedRun(run)
             case .event(let event): events.update(event)
             case .decisionCreated(let decision):
                 if decisionCreatedAt[decision.id] == nil {
@@ -1482,12 +1555,18 @@ final class ConversationModel {
         setNotice("还没确认对话已打开", category: .start, for: pending.conversationKey)
     }
     private func setEchoPhase(_ mid: String, _ phase: Echo.Phase) {
-        if let i = echoes.firstIndex(where: { $0.id == mid }) { echoes[i].phase = phase }
+        if let i = echoes.firstIndex(where: { $0.id == mid }) {
+            echoes[i].phase = phase
+            if phase != .failed { echoes[i].failureDetail = nil }
+        }
     }
-    private func failEcho(_ mid: String) {
+    private func failEcho(_ mid: String, detail: String? = nil) {
         guard let echo = echoes.first(where: { $0.id == mid }) else { return }
         if journal[echo.sessionID]?.first == mid { journal[echo.sessionID] = nil }
         setEchoPhase(mid, .failed)
+        if let i = echoes.firstIndex(where: { $0.id == mid }) {
+            echoes[i].failureDetail = detail
+        }
         setNotice("没送到", category: .send, for: DraftKey(botID: echo.botID, sessionID: echo.sessionID))
     }
     private func readAllPages<Value: Decodable & Sendable>(_ path: [String], as: Value.Type) async throws -> [Value] {
@@ -1838,7 +1917,9 @@ final class ConversationModel {
             if originals[mid] != nil {
                 let reason = leaseStatus ?? (connection != .connected ? "连不上本机服务，请稍后再试" : "这段对话暂时发不了消息")
                 await restoreRefusedPictures(mid, key: conversationKey, clearedVersion: clearedVersion, reason: reason)
-            } else { failEcho(mid) }
+            } else {
+                failEcho(mid, detail: connection != .connected ? "连不上本机服务，请稍后再试" : "这段对话暂时发不了消息")
+            }
             endBusy(conversationKey)
             return false
         }
@@ -1870,13 +1951,15 @@ final class ConversationModel {
             // No message request exists yet, so even a lost chunk response is safe to start over.
             if originals[mid] != nil {
                 let reason: String
-                switch error {
-                case APIClientError.remote(_, "IMAGE_REJECTED"): reason = "第 1 张图片未通过检查，请重新添加"
-                case APIClientError.remote(429, _): reason = "待发图片太多，稍后再试"
-                default: reason = "图片没传完，请重新发送"
+                if let api = error as? APIClientError, api.remoteCode == "IMAGE_REJECTED" {
+                    reason = "第 1 张图片未通过检查，请重新添加"
+                } else if let api = error as? APIClientError, api.remoteStatus == 429 {
+                    reason = "待发图片太多，稍后再试"
+                } else {
+                    reason = "图片没传完，请重新发送"
                 }
                 await restoreRefusedPictures(mid, key: conversationKey, clearedVersion: clearedVersion, reason: reason)
-            } else { failEcho(mid) }
+            } else { failEcho(mid, detail: Self.sendFailureDetail(error)) }
         }
         endBusy(conversationKey)
         if let turn = delivered { await loadHistory(sessionID); poll(sessionID, turn) }
@@ -1917,7 +2000,7 @@ final class ConversationModel {
             // An earlier attempt may have arrived: only the same request may follow it.
             if retry { markSendUnconfirmed(pending); return nil }
             pendingSends.removeValue(forKey: pending.sessionID)
-            failEcho(pending.input.mid)
+            failEcho(pending.input.mid, detail: connection != .connected ? "连不上本机服务，请稍后再试" : "这段对话暂时发不了消息")
             return nil
         }
         do {
@@ -1953,7 +2036,7 @@ final class ConversationModel {
             return nil
         } catch let error as APIClientError {
             if rejected(error) {
-                if pending.input.images != nil, case .remote(_, let code) = error {
+                if pending.input.images != nil, let code = error.remoteCode {
                     if retry {
                         // Refusal of a replay cannot disprove an earlier successful write.
                         return await reconcileUnknownSend(pending)
@@ -1967,7 +2050,7 @@ final class ConversationModel {
                 }
                 pendingSends.removeValue(forKey: pending.sessionID)
                 await checkLease(pending.sessionID)
-                failEcho(pending.input.mid)
+                failEcho(pending.input.mid, detail: Self.sendFailureDetail(error))
                 return nil
             }
             return await reconcileUnknownSend(pending)
@@ -2306,12 +2389,22 @@ final class ConversationModel {
     }
     private struct EmptyBody: Encodable, Sendable {}
     func applyTurnState(session: String, turn: String, state: String, durationMS: Int? = nil) {
+        // A settled turn leaves no 「正在重新查这一轮的状态…」 behind, whichever way it settled.
+        if Self.settledStates.contains(state) { clearTurnStatus(session) }
         let i = turnIndex(turn, sessionID: session)
         if let durationMS { turns[i].durationMS = durationMS }
         let previous = turns[i].state
-        if ["succeeded", "interrupted", "failed", "unknown"].contains(previous) { return }
+        if Self.settledStates.contains(previous) { return }
         if previous == "cancel_pending" && state == "running" { return }
         turns[i].state = state
+    }
+    /// Turn states that end a turn for good; the poll loop stops at them.
+    static let settledStates: Set<String> = ["succeeded", "interrupted", "failed", "unknown"]
+    /// The notice the poll loop raises when one status read failed. It belongs to that loop alone
+    /// and goes as soon as a read succeeds, the turn settles or the session comes to rest.
+    static let turnStatusNotice = "正在重新查这一轮的状态…"
+    private func clearTurnStatus(_ session: String) {
+        setNotice(nil, category: .turnStatus, for: draftKey(for: session))
     }
     func waitForPolls() async { await polls.wait() }
     func waitForInterruptRetries() async { await interruptRetries.wait() }
@@ -2319,11 +2412,14 @@ final class ConversationModel {
         let key = session + ":" + turn
         guard polling.insert(key).inserted else { return }
         polls.track { [self] in
-            defer { polling.remove(key) }
+            // A cancelled loop must not leave its notice spinning either.
+            defer { polling.remove(key); clearTurnStatus(session) }
             while !Task.isCancelled {
                 do {
                     let value = try await client.get(["v1", "sessions", session, "turns", turn], as: AnpaiAPI.SessionTurn.self)
                     guard value.id == turn, value.session_id == session else { throw APIClientError.invalidResponse }
+                    // The read came back: the 「正在重新查…」 line has said what it had to, whatever the state is.
+                    clearTurnStatus(session)
                     recordDelivery(value)
                     applyTurnState(session: session, turn: turn, state: value.state, durationMS: value.duration_ms)
                     let turnKey = TurnKey(sessionID: session, turnID: turn)
@@ -2336,15 +2432,191 @@ final class ConversationModel {
                     }
                     if !["running", "cancel_pending"].contains(value.state) {
                         if let accepted = acceptedInterrupts[turnKey] { forgetInterrupt(accepted) }
+                        clearTurnStatus(session)
                         await loadHistory(session); return
                     }
                 } catch {
-                    setNotice("正在重新查这一轮的状态…", category: .turnStatus, for: draftKey(for: session))
+                    let turnKey = TurnKey(sessionID: session, turnID: turn)
+                    if turnSettled(session, turn) {
+                        // The stream settled this turn, or its session came to rest, while this read was
+                        // away: nothing is left to look up, so the line stays down. The loop ends here
+                        // unless a stop is still waiting on this turn, which the reads go on confirming.
+                        clearTurnStatus(session)
+                        if pendingInterrupts[turnKey] == nil, acceptedInterrupts[turnKey] == nil { return }
+                    } else {
+                        setNotice(Self.turnStatusNotice, category: .turnStatus, for: draftKey(for: session))
+                    }
                 }
                 try? await Task.sleep(for: .seconds(2))
             }
         }
     }
+    /// Whether nothing is left to look up for this turn: it settled, or its session is at rest.
+    private func turnSettled(_ session: String, _ turn: String) -> Bool {
+        if let state = turns.first(where: { $0.id == turn && $0.sessionID == session })?.state,
+           Self.settledStates.contains(state) { return true }
+        return ["idle", "ended", "unknown"].contains(sessions.first { $0.id == session }?.state ?? "")
+    }
+
+    // MARK: - Staff's live state
+
+    /// Runs read per task, oldest first. Only tasks a supervisor still has `running` are read, once
+    /// per revision and once per `task.updated`: a roster of many staff costs no request per bot.
+    private(set) var taskRuns: [String: [AnpaiAPI.Run]] = [:]
+    private var runsReadRevision: [String: Int] = [:]
+    private var runsReading: Set<String> = []
+    /// Tasks asked for again while a read of them was in flight: read once more when that read ends.
+    private var runsReread: Set<String> = []
+    private let workerRunReads = InFlightLoads()
+    /// A run the stream reported as ended, and when. The live bar's 「刚完成」 lasts half an hour, and
+    /// a read that began before the finish never turns that run back to `running`.
+    private(set) var finishedRuns: [String: FinishedRun] = [:]
+    struct FinishedRun: Equatable { let run: AnpaiAPI.Run; let at: Date }
+    static let recentlyFinished: TimeInterval = 30 * 60
+
+    private func isSupervisor(_ botID: String) -> Bool {
+        bots.first { $0.id == botID }.map { BotAvatarStyle.supervisorTypes.contains($0.type) } ?? false
+    }
+    private func taskIsRunning(_ id: String) -> Bool {
+        work.tasks.first { $0.id == id }?.state == "running"
+    }
+
+    /// What a staff member is doing now. A run still going wins; the person's latest session being
+    /// busy or starting without a known run counts as work too. Then a run the service could not
+    /// confirm or that failed while the supervisor still has the task `running`, the latest such; a
+    /// latest session whose state is `unknown` likewise. Only the latest session speaks: an older one
+    /// the service never confirmed does not hold the person once a newer one is at rest.
+    /// A supervisor is never a worker here.
+    func workerActivity(for botID: String) -> WorkerActivity {
+        guard !isSupervisor(botID) else { return .idle }
+        let runs = taskRuns.values.joined().filter { $0.executor == botID }
+        func activity(_ run: AnpaiAPI.Run, phase: WorkerActivity.Phase, attention: WorkerActivity.Attention?) -> WorkerActivity {
+            WorkerActivity(phase: phase, attention: attention, taskID: run.task_id,
+                           taskTitle: work.tasks.first { $0.id == run.task_id }?.title,
+                           runID: run.id, sessionID: run.session_id, runStatus: run.status)
+        }
+        if let live = runs.first(where: { ["queued", "running"].contains($0.status) }) {
+            return activity(live, phase: .running, attention: nil)
+        }
+        let latest = sessions.filter { $0.bot_id == botID }.min(by: Self.moreRecent)
+        if let latest, ["busy", "starting"].contains(latest.state) {
+            return WorkerActivity(phase: .running, attention: nil, taskID: nil, taskTitle: nil,
+                                  runID: nil, sessionID: nil, runStatus: nil)
+        }
+        let settled = runs.filter { ["unknown", "failed"].contains($0.status) && taskIsRunning($0.task_id) }
+        if let latestRun = settled.max(by: { (finishedRuns[$0.id]?.at ?? .distantPast) < (finishedRuns[$1.id]?.at ?? .distantPast) }) {
+            return activity(latestRun, phase: .needsAttention, attention: latestRun.status == "failed" ? .failed : .unknown)
+        }
+        if latest?.state == "unknown" {
+            return WorkerActivity(phase: .needsAttention, attention: .unknown, taskID: nil, taskTitle: nil,
+                                  runID: nil, sessionID: nil, runStatus: nil)
+        }
+        return .idle
+    }
+
+    /// The open supervisor's runs for the live bar: the latest run of each task it still has `running`.
+    /// A run still going, one the service could not confirm or that failed, and one that ended in
+    /// this window. Running first, then what waits, newest end first; then what just finished.
+    func supervisorRuns() -> [SupervisorRun] {
+        guard let lead = selectedBot, isSupervisor(lead.id) else { return [] }
+        let now = now()
+        var result: [SupervisorRun] = []
+        for task in work.tasks where task.owner_bot == lead.id && task.state == "running" {
+            guard let run = taskRuns[task.id]?.last else { continue }
+            let kind: SupervisorRun.Kind
+            switch run.status {
+            case "queued", "running": kind = .running
+            case "unknown": kind = .unknown
+            case "failed": kind = .failed
+            case "done":
+                guard let ended = finishedRuns[run.id]?.at, now.timeIntervalSince(ended) < Self.recentlyFinished else { continue }
+                kind = .done
+            default: continue
+            }
+            result.append(SupervisorRun(task: task, run: run, kind: kind, finishedAt: kind == .running ? nil : finishedRuns[run.id]?.at))
+        }
+        return result.sorted {
+            $0.rank != $1.rank ? $0.rank < $1.rank
+                : ($0.finishedAt ?? .distantPast) != ($1.finishedAt ?? .distantPast)
+                    ? ($0.finishedAt ?? .distantPast) > ($1.finishedAt ?? .distantPast) : $0.id < $1.id
+        }
+    }
+
+    /// Reads the runs of each task a supervisor still has `running` that were not read at this
+    /// revision. One read per such task; none while the service is away.
+    func refreshWorkerRuns() {
+        guard connection != .unavailable else { return }
+        let due = work.tasks.filter { task in
+            task.state == "running" && isSupervisor(task.owner_bot)
+                && runsReadRevision[task.id] != task.revision && !runsReading.contains(task.id)
+        }
+        for task in due {
+            runsReading.insert(task.id)
+            workerRunReads.track { await self.readRuns(of: task) }
+        }
+    }
+    private func readRuns(of task: AnpaiAPI.Task) async {
+        var stored = false
+        defer {
+            runsReading.remove(task.id)
+            if stored {
+                // An update that came while reading (a new run under the same revision), or a revision
+                // that moved, is read once more now that this read no longer holds the task. A failed
+                // read waits for its own update instead of retrying in a loop.
+                if runsReread.remove(task.id) != nil { runsReadRevision[task.id] = nil }
+                if runsReadRevision[task.id] != work.tasks.first(where: { $0.id == task.id })?.revision { refreshWorkerRuns() }
+            }
+        }
+        do {
+            var after = 0, runs: [AnpaiAPI.Run] = []
+            while true {
+                let page = try await client.get(["v1", "tasks", task.id, "runs"], query: ["after": String(after), "limit": "100"],
+                                                as: AnpaiAPI.Page<AnpaiAPI.Run>.self)
+                runs += page.items.filter { $0.task_id == task.id }
+                guard let next = page.next_after else { break }
+                guard next > after else { throw APIClientError.invalidResponse }
+                after = next
+            }
+            guard !Task.isCancelled else { return }
+            // A finish the stream already carried is newer than a read that began before it.
+            taskRuns[task.id] = runs.map { finishedRuns[$0.id]?.run ?? $0 }
+            runsReadRevision[task.id] = task.revision
+            stored = true
+        } catch { /* The next task update, snapshot or reconnect reads again. */ }
+    }
+    /// A task under a supervisor changed. A `running` task may have got a new run under the same
+    /// revision, so its runs are read again (once more after a read still in flight); a task that
+    /// left `running` keeps no runs.
+    private func taskChanged(_ task: AnpaiAPI.Task) {
+        guard isSupervisor(task.owner_bot) else { return }
+        if task.state == "running" {
+            runsReadRevision[task.id] = nil
+            if runsReading.contains(task.id) { runsReread.insert(task.id) }
+        } else { taskRuns[task.id] = nil; runsReadRevision[task.id] = nil }
+        refreshWorkerRuns()
+    }
+    /// The stream's own record of a run that ended: kept where the runs are known, and timed so the
+    /// bar can say it just finished. A task whose runs were never read is read on the next refresh.
+    private func recordFinishedRun(_ run: AnpaiAPI.Run) {
+        let moment = now()
+        finishedRuns = finishedRuns.filter { moment.timeIntervalSince($0.value.at) < Self.recentlyFinished }
+        finishedRuns[run.id] = FinishedRun(run: run, at: moment)
+        if var runs = taskRuns[run.task_id] {
+            if let i = runs.firstIndex(where: { $0.id == run.id }) { runs[i] = run } else { runs.append(run) }
+            taskRuns[run.task_id] = runs
+        } else { runsReadRevision[run.task_id] = nil }
+        refreshWorkerRuns()
+    }
+    /// Opens a staff member's conversation from the supervisor's live bar: the person, then the
+    /// run's own session, so its live output is what comes into view.
+    func openWorker(botID: String, sessionID: String?) {
+        closeExpandedDecision()
+        selectBot(botID)
+        if let sessionID, sessions.contains(where: { $0.id == sessionID && $0.bot_id == botID }) {
+            selectSession(sessionID)
+        }
+    }
+    func waitForWorkerRuns() async { await workerRunReads.wait() }
     func resume() async {
         guard let session = selectedSession, let conversationKey = selectedDraftKey,
               session.state == "unknown", !busy, pendingResumes[session.id] == nil, beginBusy(conversationKey) else { return }
