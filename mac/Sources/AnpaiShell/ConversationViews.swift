@@ -883,9 +883,12 @@ struct ConversationList: View {
                 Button { choose(bot.id) } label: {
                     HStack(spacing: Space.s) {
                         BotAvatar(style: BotAvatarStyle.resolve(id: bot.id, type: bot.type, avatar: bot.avatar, dark: dark),
-                                  status: detail.answering ? "running" : nil,
+                                  status: detail.status,
                                   ringColor: ChatPalette.surface(selected ? .selected : .sidebar, dark: dark))
-                        let previewLine = (!detail.line.isEmpty && !(selected && detail.answering)) ? detail.line : nil
+                        // A supervisor answering shows that in the conversation itself, so its row keeps only
+                        // the name while selected; a staff member's live line stays, it names the task.
+                        let staff = !BotAvatarStyle.supervisorTypes.contains(bot.type)
+                        let previewLine = (!detail.line.isEmpty && (staff || !selected || !detail.answering)) ? detail.line : nil
                         VStack(alignment: .leading, spacing: Space.xxs) {
                             HStack(spacing: Space.xs) {
                                 Text(DisplayText.clean(bot.name)).font(.system(size: Metrics.chatList, weight: .semibold))
@@ -1172,6 +1175,113 @@ extension ConversationModel {
         if selectedBotID == bot, let id = selectedSessionID, !knownSessions.contains(id) {
             focus.wrappedValue = id
         }
+    }
+}
+
+/// The supervisor's live bar: what its staff are running right now, under the conversation's own
+/// banner and above the timeline. Nothing is drawn while nothing is running, waiting or just
+/// finished; each card opens that person's conversation at the run's own session.
+struct SupervisorWorkersBar: View {
+    let model: ConversationModel
+    @State private var expanded = true
+    @Environment(\.colorScheme) private var scheme
+
+    private var dark: Bool { scheme == .dark }
+
+    var body: some View {
+        let runs = model.supervisorRuns()
+        let summary = SupervisorRun.summary(runs)
+        VStack(spacing: 0) {
+            if !runs.isEmpty {
+                VStack(alignment: .leading, spacing: Space.xs) {
+                    HStack(spacing: Space.xs) {
+                        Text(summary)
+                            .font(.system(size: Metrics.chatNote, weight: .semibold))
+                            .contentTransition(Motion.content(.text))
+                            .animation(Motion.animation(.micro), value: summary)
+                        if model.connection == .unavailable {
+                            Text("离线前的状态")
+                                .font(.system(size: Metrics.chatCaption))
+                                .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                        }
+                        Spacer(minLength: 0)
+                        Button {
+                            withAnimation(Motion.animation(.quick)) { expanded.toggle() }
+                        } label: {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .medium))
+                                .motionDisclosureRotation(expanded)
+                                .frame(width: Metrics.chatAction, height: Metrics.chatAction)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(ChatButtonStyle())
+                        .accessibilityLabel(expanded ? "收起手下动态" : "展开手下动态")
+                        .accessibilityValue(expanded ? "已展开" : "已收起")
+                        .accessibilityIdentifier("supervisor-workers-toggle")
+                    }
+                    .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
+                    if expanded {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(alignment: .top, spacing: Space.xs) {
+                                ForEach(runs) { item in card(item) }
+                            }
+                            .padding(.vertical, Space.xxs)
+                        }
+                        .background { OverlayScrollers(hideVertical: true).accessibilityHidden(true) }
+                        .transition(Motion.fade)
+                    }
+                }
+                .padding(.leading, Space.m).padding(.trailing, Space.s).padding(.vertical, Space.s)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(ChatPalette.surface(.card, dark: dark))
+                .overlay(alignment: .bottom) { Hairline() }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("supervisor-workers")
+                .transition(Motion.banner(.top))
+            }
+        }
+        .clipped()
+        .motionPresence(!runs.isEmpty, tier: .standard)
+    }
+
+    /// One run: who, which task (one line; the whole title on hover), its state and when it began.
+    private func card(_ item: SupervisorRun) -> some View {
+        let bot = model.bots.first { $0.id == item.run.executor }
+        let name = bot.map { DisplayText.clean($0.name) } ?? "执行员"
+        let title = DisplayText.clean(item.task.title)
+        let started = model.sessions.first { $0.id == item.run.session_id }?.started_at
+        return Button {
+            model.openWorker(botID: item.run.executor, sessionID: item.run.session_id)
+        } label: {
+            VStack(alignment: .leading, spacing: Space.xxs) {
+                HStack(spacing: Space.xs) {
+                    BotAvatar(style: BotAvatarStyle.resolve(id: item.run.executor, type: bot?.type ?? "worker",
+                                                            avatar: bot?.avatar ?? BotAvatarStyle.defaultAvatar, dark: dark),
+                              size: Metrics.avatar, status: item.mark,
+                              ringColor: ChatPalette.surface(.card, dark: dark))
+                    Text(name)
+                        .font(.system(size: Metrics.chatNote, weight: .semibold))
+                        .lineLimit(1).truncationMode(.tail)
+                    Spacer(minLength: 0)
+                    if let time = item.time(sessionStartedAt: started, now: model.currentTime) {
+                        Text(verbatim: time)
+                            .font(.system(size: Metrics.chatCaption)).monospacedDigit()
+                            .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                    }
+                }
+                Text(verbatim: WorkerActivity.shortTitle(title))
+                    .font(.system(size: Metrics.chatCaption))
+                    .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                    .lineLimit(1).truncationMode(.tail)
+                StatusLabel(item.status)
+                    .font(.system(size: Metrics.chatCaption))
+            }
+            .frame(width: 220, alignment: .leading)
+            .help(title)
+        }
+        .buttonStyle(ChatRowButtonStyle())
+        .accessibilityIdentifier("supervisor-worker-\(item.run.id)")
+        .accessibilityLabel("\(name)，\(item.status.text)")
     }
 }
 
@@ -1829,7 +1939,7 @@ struct ConversationView: View {
                         }
                     }
                     if let message = model.chatFooter {
-                        if message == "正在重新查这一轮的状态…" {
+                        if message == ConversationModel.turnStatusNotice {
                             HStack(spacing: Space.xs) {
                                 progressMark
                                 Text(message)
@@ -2047,6 +2157,7 @@ struct ConversationView: View {
         let hasDrawer = model.expandedDecision != nil
         return VStack(spacing: 0) {
             banner(width: width, presentation: presentation)
+            SupervisorWorkersBar(model: model)
             VStack(spacing: 0) {
                 if let confirmation = model.inboxRecoveryConfirmation {
                     StatusLabel(ChatStatus(.success, confirmation))

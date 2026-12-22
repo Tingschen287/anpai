@@ -344,7 +344,7 @@ public enum StatusColor {
     public static func color(_ status: String) -> Color {
         switch status {
         case "running": ShellPalette.running
-        case "ready", "rework", "submitted": ShellPalette.waiting
+        case "ready", "rework", "submitted", "unknown": ShellPalette.waiting
         case "blocked", "failed": ShellPalette.blocked
         default: ShellPalette.soft(false)
         }
