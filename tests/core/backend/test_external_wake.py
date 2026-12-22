@@ -21,6 +21,7 @@ from core.connectors.claude import ClaudeConnector
 from core.connectors.codex import CodexConnector
 from core.connectors.grok import GrokConnector
 from core.connectors.service import ClaudeCode
+from core.connectors.wiring import production_connectors
 from core.limits import Quota
 from core.store import Store, StoreError
 from core.testing import activate
@@ -750,6 +751,7 @@ class ExternalWakeTests(unittest.TestCase):
         self.backend.connectors['fake'].external_isolation = 'verified'
         from core.backend.sessions import isolation_tier
         self.assertEqual(isolation_tier(self.backend.connectors['fake']), 'verified')
+        self.assertEqual(isolation_tier(production_connectors(self.store, self.root, None)['opencode']), 'none')
         production = ClaudeCode(self.store, self.root)
         production.external_isolation = 'verified'
         self.assertEqual(isolation_tier(production), 'tool_policy')

@@ -838,6 +838,27 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(self.state(s, receipt), 'unknown')
         self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_session_resume', body, id=s['id'])
 
+    def test_opencode_restart_requires_a_private_session_snapshot(self):
+        self.store.register_principal('owner', 'human', 'mac_signed')
+        self.store.register_owner('owner')
+        group = {'pid': 12345, 'process_group_stopped': True, 'cleanup_error': None}
+        snapshot = {'pid': 12345, 'pgid': 12345, 'session': 12345, 'started': [100]}
+        for evidence in (None, {**group, 'process_snapshot': []},
+                         {**group, 'process_snapshot': [{**snapshot, 'session': 12346}]}):
+            with self.subTest(evidence=evidence):
+                s, receipt, _, body = self.restart_with_process(False, cli='opencode', evidence=evidence)
+                self.assertEqual(self.state(s, receipt), 'unknown')
+                self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_session_resume', body, id=s['id'])
+                if evidence is None:
+                    self.assertIsNone(self.store._conn.execute(
+                        'SELECT kind FROM turn_stop_evidence WHERE turn_id=?', (receipt['turn']['id'],),
+                    ).fetchone())
+        s, _, _, body = self.restart_with_process(False, cli='opencode', evidence={
+            **group, 'process_snapshot': [snapshot],
+        })
+        status, resumed = self.call('post_session_resume', {**body, 'proof': 'p' * 32}, id=s['id'])
+        self.assertEqual((status, resumed['cli_session_id']), (201, s['cli_session_id']))
+
     def test_native_restart_resumes_with_resolved_legacy_stop_evidence(self):
         self.store.register_principal('owner', 'human', 'mac_signed')
         self.store.register_owner('owner')

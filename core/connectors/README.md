@@ -16,19 +16,21 @@ Python 3.12 标准库，POSIX 进程后端。没有 Windows 原生后端。
 
 ## 正常服务的执行器
 
-正常启动额外注册 ACP（`kimi`）、Codex（`codex exec --json`）和 Grok（`grok`）。服务先查 PATH，再查各 CLI 的常用安装目录。服务对这三家执行带超时的 `--version`，按可执行文件和 60 秒有效期缓存结果。找不到、无法启动、超时、非零退出或没有版本输出均有明确原因。CLI 在会话中使用已有登录。
+正常启动注册 Claude Code（`claude-code`）、Kimi ACP（`acp`）、Codex（`codex`）、Grok（`grok`）和 OpenCode ACP（`opencode`）。服务先查 PATH，再查各 CLI 的常用安装目录，其中 OpenCode 查 `~/.opencode/bin`。服务执行带超时的 `--version`，按可执行文件和 60 秒有效期缓存结果。找不到、无法启动、超时、非零退出或没有版本输出均有明确原因。CLI 在会话中使用已有登录。
 符号链接可指向查找目录清单之外，可被他人写入的目录中的 CLI 也可能被替换，这些属于本机同用户运行范围内的风险。
 
 OpenAPI 为 `GET /v1/connectors` 的不可用记录声明了可选字符串 `unavailable_reason`，能力标为未知。窗口与获准的主管调用 `GET /v1/status` 时仍返回全局状态。其他会话使用回调凭据调用时，只返回服务、契约版本、绑定的会话 ID 及会话状态。保存 Bot、建 Session、派 Run 或续接遇到不可用执行器时，返回 HTTP 409，`error.code` 为 `CONFLICT`，`error.message` 带原因，另有 `error.request_id`。已有会话若已接收消息再发现 CLI 不可用，`GET /v1/stream/events` 会读到该轮 `session.turn_event`，其 `kind` 为 `error`，`payload` 含 `CONNECTOR_NOT_CONFIGURED`、`cli` 和 `reason`。
 
-ACP 按配置传模型，`effort: default` 和旧配置中的 `low` 都使用 CLI 默认思考程度。Codex 按配置传模型和支持的思考程度。Grok 的 `default` 使用 CLI 默认思考程度。适配器在原生会话确认后将其 id 绑定到服务会话和输入资源。同一服务会话的下一轮沿用该 id。显式续接从会话锁定的 Bot 版本取执行器配置。外部事件会话只支持 Claude Code 的 `tool_policy`。
+Kimi ACP 按配置传模型，`effort: default` 和旧配置中的 `low` 都使用 CLI 默认思考程度。Codex 按配置传模型和支持的思考程度。Grok 的 `default` 使用 CLI 默认思考程度。适配器在原生会话确认后将其 id 绑定到服务会话和输入资源。同一服务会话的下一轮沿用该 id。显式续接从会话锁定的 Bot 版本取执行器配置。外部事件会话只支持 Claude Code 的 `tool_policy`。
+
+OpenCode 用 `opencode acp` 启动。新建与续接均通过 ACP 确认模型、思考程度和 `build` 模式，然后发送提示。支持 `low`、`medium`、`high` 和 `default`，档位由 Bot 配置锁定。OpenCode 和 Kimi 的同名原生会话分别绑定各自的资源。OpenCode 的原生续接独占、计划模式只读与沙箱能力仍待验证。服务图片投递仍受已验证组合表约束。
 
 ### 原生 CLI 子进程环境
 
 - 运行环境：`HOME`、`PATH`、`USER`、`LOGNAME`、`SHELL`、`TMPDIR`、`LANG`、`TERM`。
 - locale：`LC_ALL`、`LC_ADDRESS`、`LC_COLLATE`、`LC_CTYPE`、`LC_IDENTIFICATION`、`LC_MEASUREMENT`、`LC_MESSAGES`、`LC_MONETARY`、`LC_NAME`、`LC_NUMERIC`、`LC_PAPER`、`LC_TELEPHONE`、`LC_TIME`。
 - 出网：`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 和对应小写变量，及 `SSL_CERT_FILE`、`SSL_CERT_DIR`、`NODE_EXTRA_CA_CERTS`。
-- CLI 路径：Claude 无额外专有变量；Kimi `KIMI_CODE_HOME`、`XDG_CONFIG_HOME`、`XDG_CACHE_HOME`；Codex `CODEX_HOME`；Grok `GROK_HOME`、`XDG_CONFIG_HOME`、`XDG_DATA_HOME`。变量名经本机 CLI 实现核对。Kimi 的 `doctor config --help`、Codex 的 `--config` 帮助和 Grok 的 `du --help` 分别说明默认配置或数据目录的用途。
+- CLI 路径包括 Kimi 的 `KIMI_CODE_HOME`、`XDG_CONFIG_HOME`、`XDG_CACHE_HOME`，Codex 的 `CODEX_HOME`，Grok 的 `GROK_HOME`、`XDG_CONFIG_HOME`、`XDG_DATA_HOME`，以及 OpenCode 的 `XDG_CONFIG_HOME`、`XDG_DATA_HOME`、`XDG_CACHE_HOME`。Claude 无额外专有变量。
 - 本轮回调传入 `ANPAI_BASE_URL`、`ANPAI_SESSION`、`ANPAI_SESSION_AUTH=1`、`ANPAI_PYTHON` 和前置 `bin/` 的 `PATH`。外部事件会话和版本探测没有回调。CLI 用同一个会话值填 HTTP bearer 和 `X-Anpai-Session`，仅可访问服务允许的会话接口。普通执行者可查本会话状态，并按会话 trust 发起或查询自己的决定。审查会话可按原资源权限读取任务、Run 和 Review 历史，并提交 Review。写入决定或 Review 时，锁定版本和当前 Bot 的 trust 都须为 owner。主管按已有能力白名单。窗口令牌文件路径仅供窗口客户端使用。
 - Claude 只支持 `HOME` 下原有的默认登录；启动环境设置 `CLAUDE_CONFIG_DIR`、环境认证、替代认证提供方或自定义网关变量时，启动前以固定错误拒绝，不剥离变量后回退到默认账号。其他 CLI 的白名单同样不含密钥变量。
 
@@ -58,7 +60,7 @@ new = connector.resume(session, new_session_id, lease_id=lease_id,
 ## 外部事件档
 
 owner 2026-11-11 定 B：接受工具白名单 + 隔离目录，不是强隔离。`service.ClaudeCode` 声明
-`tool_policy`；Kimi ACP、Codex 和 Grok 暂为 `none`。测试专用 fake 的 `verified` 不代表真实 CLI 隔离。
+`tool_policy`；Kimi ACP、Codex、Grok 和 OpenCode 暂为 `none`。测试专用 fake 的 `verified` 不代表真实 CLI 隔离。
 Claude Code 2.1.322 的 `--help` 提供 `--tools`、`--allowedTools`、`--safe-mode`、`--restricted`、
 `--strict-mcp-config`、`--no-chrome`、`--disable-slash-commands` 和 `--no-session-persistence`；
 启动只允许 `Read,Glob,Grep`，工作目录为数据目录里逐事件新建的空目录，不添加其他目录。
@@ -83,6 +85,20 @@ Claude Code 2.1.322 的 `--help` 提供 `--tools`、`--allowedTools`、`--safe-m
 本地 stdio MCP 仅提供 `anpai status/ask/task/dispatch/run`，其中 `run` 保留旧派工入口。MCP 适配器把固定操作送到
 `/v1/supervisor/tools` 或旧派工路由，服务继续逐项验证身份、参数和操作权限。会话凭据走子进程环境。
 
+### OpenCode ACP
+
+`OpenCodeSupervisorProbe` 在空临时目录用 `--standalone debug config` 检查配置。发现插件、附加指令或同名 `anpai` MCP 时拒绝启动。
+`ISOLATION_ENV` 禁用项目配置、Claude Code 配置和技能、自动更新及文件监听。`OPENCODE_CONFIG_CONTENT` 禁用全部已发现的用户 MCP，默认拒绝所有工具。
+`--standalone debug agents` 必须确认 `build` 最后一条 `deny *` 后仅放行 `anpai_status`、`anpai_ask`、`anpai_task`、`anpai_dispatch`、`anpai_run`。
+每轮启动前核验并使用同一可执行文件的绝对路径。结果缓存 60 秒，CLI 身份或环境变化会重新核验。仅修改用户配置时，缓存到期前可能仍使用旧结果。
+
+每轮单独启动 `opencode acp`。外层进程不接收回调变量。`session/new` 和 `session/load` 仅通过私有标准输入的 `mcpServers` 把地址、会话凭据和认证标志交给本地适配器。
+核验失败或回调不全时拒发。主管请求仍由 `SupervisorGate` 逐项检查。Kimi ACP、Codex 和 Grok 仍拒绝主管会话。
+
+运行 `ANPAI_LIVE_OPENCODE_SUPERVISOR=1 python3.12 -m unittest tests.core.connectors.test_opencode_supervisor -v` 可验证本机 CLI 的配置和权限，不调用模型。
+
+### Claude Code
+
 启动参数为 `--tools ""`（内置工具集为空）、`--allowedTools`（五个 `mcp__anpai__*` 工具逐项列出）、
 `--permission-mode manual`、`--permission-prompts none`、`--strict-mcp-config`、`--mcp-config`（只加载本地 anpai）、
 `--settings`（关闭 hook、Claude.ai 连接器、自动记忆、Git 工作流上下文及 `@文件` 自动展开）、`--disable-slash-commands`、`--restricted`、`--no-chrome`。
@@ -94,7 +110,7 @@ Claude Code 2.1.322 的 `--help` 提供 `--tools`、`--allowedTools`、`--safe-m
 CLI 升级后若不再认这两项，这两道限制会悄悄失效、启动不会被告警；空工具集仍由每次启动前的 `--help` 证明。这两项靠行为探针测试保证，运行时不核对。
 会话 `system/init` 回报的 `tools` 与主管白名单不完全一致时（多出或少报），只记一条服务日志警告并列出差异工具名和 CLI 版本；完全一致记调试日志，收不到 `system/init` 或没有该字段也记警告「未能核对」，不当成通过。工具名和版本格式不符时只记类型、不写原值。该自检只进日志，不拦启动、不改启动参数、不上界面。
 缺少开关、CLI 不可用、带额外参数的启动覆盖、无法确认或可能覆盖白名单的本机及缓存托管策略均拒绝。
-托管策略检查覆盖启动前可读的本机设置与远端缓存。Kimi ACP、Codex 和 Grok 仍拒绝主管会话。
+托管策略检查覆盖启动前可读的本机设置与远端缓存。
 
 主管能力清单：
 

@@ -144,6 +144,7 @@ class CLIProbe:
             'claude': rb'([0-9]+\.[0-9]+\.[0-9]+) \(Claude Code\)',
             'codex': rb'codex-cli ([0-9]+\.[0-9]+\.[0-9]+)',
             'acp': rb'(?:kimi(?:, version)? |Kimi Code (?:CLI )?v?)?([0-9]+\.[0-9]+\.[0-9]+)',
+            'opencode': rb'opencode v?([0-9]+\.[0-9]+\.[0-9]+)',
             'grok': rb'grok ([0-9]+\.[0-9]+\.[0-9]+)(?: \([a-f0-9]+, public [0-9.]+\) \[unified\])?',
         }
         match = re.fullmatch(banners[self.cli], result.stdout.strip()) if self.cli in banners else None
@@ -389,8 +390,9 @@ class ClaudeCode(Connector):
                     continue  # the CLI drained after close() queued it: its outcome is still written
                 data = event['data']
                 if (getattr(turn, 'inbox_item_id', None) or getattr(turn, 'direct_delivery', False)) and (
-                        event['type'] == 'session.output' or data.get('kind') in ('tool_call', 'tool_result', 'usage', 'done')):
-                    # A parsed response for this input proves more than a spawned process.
+                        getattr(handle, 'prompt_sent', True) and
+                        (event['type'] == 'session.output' or data.get('kind') in ('tool_call', 'tool_result', 'usage', 'done'))):
+                    # ACP can emit final usage even when its handshake failed before writing input.
                     turn.confirm_input()
                 if event['type'] == 'session.output':
                     turn.output(data['chunk'])
@@ -411,7 +413,7 @@ class ClaudeCode(Connector):
                         session = store.get_session(handle.session.id)
                     if session is not None:
                         store.append_stream_event('session.state', session_view(store, session))
-            if (bind_native and turn.session['cli'] == 'acp' and state in ('succeeded', 'failed')
+            if (bind_native and turn.session['cli'] in ('acp', 'opencode') and state in ('succeeded', 'failed')
                     and handle.cancel_at is None and turn.backend.store.get_turn(turn.id)['state'] == 'cancel_pending'):
                 # The ACP writer refused the queued cancel. The ledger cannot
                 # return a cancel_pending turn to running or settle it naturally.

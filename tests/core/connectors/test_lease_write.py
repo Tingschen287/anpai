@@ -15,6 +15,7 @@ from core.connectors import ClaudeConnector, ConnectorError, LeaseGate, Turn
 from core.connectors.acp import ACPConnector
 from core.connectors.codex import CodexConnector
 from core.connectors.grok import GrokConnector
+from tests.core.connectors.test_acp_opencode import opencode_connector
 
 
 PIPE_FAKE = r'''
@@ -337,7 +338,7 @@ class LeaseWriteTests(unittest.TestCase):
 
     def test_every_connector_rechecks_at_actual_input_boundary(self):
         """A fake clock or changed identity/fence cannot slip past a paused write."""
-        for name in ('claude', 'codex', 'acp', 'grok'):
+        for name in ('claude', 'codex', 'acp', 'grok', 'opencode'):
             for change in ('expiry', 'generation', 'principal', 'resource'):
                 with self.subTest(connector=name, change=change), tempfile.TemporaryDirectory() as tmp:
                     authority = {'time': 0, 'generation': 1, 'principal': 'owner', 'resource': 'r'}
@@ -356,6 +357,8 @@ class LeaseWriteTests(unittest.TestCase):
                     elif name == 'acp':
                         options['command'] = (sys.executable, '-u', '-c', ACP_FAKE)
                         cli = ACPConnector(gate, model='test-model', **options)
+                    elif name == 'opencode':
+                        cli = opencode_connector(gate, turn_timeout=4)
                     else:
                         options['command'] = (sys.executable, '-u', '-c', GROK_FAKE)
                         cli = GrokConnector(gate, model='test-model', **options)
@@ -440,7 +443,7 @@ class LeaseWriteTests(unittest.TestCase):
             self.assertFalse(Path(tmp, 'cancelled').exists())
 
     def test_partial_input_is_checked_again_before_the_next_chunk(self):
-        for name in ('claude', 'acp', 'grok'):
+        for name in ('claude', 'acp', 'grok', 'opencode'):
             with self.subTest(connector=name), tempfile.TemporaryDirectory() as tmp:
                 clock, chunks = [0], [0]
 
@@ -449,14 +452,15 @@ class LeaseWriteTests(unittest.TestCase):
                             and generation == 1 and principal == 'owner'}
 
                 gate = LeaseGate(status)
-                command = (sys.executable, '-u', '-c', {'claude': PIPE_FAKE, 'acp': ACP_FAKE,
-                                                        'grok': GROK_FAKE}[name])
-                if name == 'claude':
-                    cli = ClaudeConnector(gate, command=command, turn_timeout=5)
-                elif name == 'acp':
-                    cli = ACPConnector(gate, command=command, model='test-model', turn_timeout=5)
+                if name == 'opencode':
+                    cli = opencode_connector(gate, turn_timeout=5)
                 else:
-                    cli = GrokConnector(gate, command=command, model='test-model', turn_timeout=5)
+                    driver, fixture, model = {
+                        'claude': (ClaudeConnector, PIPE_FAKE, None),
+                        'acp': (ACPConnector, ACP_FAKE, 'test-model'),
+                        'grok': (GrokConnector, GROK_FAKE, 'test-model'),
+                    }[name]
+                    cli = driver(gate, command=(sys.executable, '-u', '-c', fixture), model=model, turn_timeout=5)
                 lease = dict(lease_id='window', generation=1, principal='owner')
                 session = cli.start('s', tmp, **lease)
                 selected, resume = threading.Event(), threading.Event()

@@ -17,6 +17,7 @@ _CLI = {
     'claude': frozenset(),
     'codex': frozenset({'CODEX_HOME'}),
     'grok': frozenset({'GROK_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME'}),
+    'opencode': frozenset({'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME'}),
 }
 _CALLBACK = frozenset({'PATH', 'ANPAI_BASE_URL', 'ANPAI_PYTHON',
                        'ANPAI_SESSION', 'ANPAI_SESSION_AUTH'})

@@ -1,11 +1,12 @@
-"""Kimi Code ACP (NDJSON JSON-RPC over stdio), using existing CLI login.
+"""ACP (NDJSON JSON-RPC over stdio), using existing CLI login.
 
 No credential/config file access. One process per turn: initialize, new/load,
-manual mode, prompt, receipt, drain and stop. Later turns load the native id.
+configure, prompt, receipt, drain and stop. Later turns load the native id.
 The service supplies a shared LeaseGate and owns identity, redaction and storage.
 """
 from dataclasses import dataclass, field
 from collections import deque
+from collections.abc import Callable
 import json
 import os
 import selectors
@@ -16,16 +17,21 @@ import time
 
 from ._environment import child_environment
 from ._native import confirm_native
+from ._opencode_supervisor import restricted_launch
 from ._process import ProcessLifecycle, _process_key
-from .claude import ClaudeConnector, ConnectorError, Turn
+from .claude import ClaudeConnector, ConnectorError, Session, Turn
 
 
 LIMIT = 1024 * 1024
 _STOP = ProcessLifecycle()
+_CONFIG_FIELDS = (("model", "model"), ("effort", "thought_level"), ("mode", "mode"))
 
 
 @dataclass
 class _Turn(Turn):
+    session: Session = field(repr=False)  # Session.env may contain callback credentials.
+    mcp_servers: tuple = field(default=(), repr=False)
+    cleanup_isolation: Callable[[], None] | None = field(default=None, repr=False)
     outgoing: deque = field(default_factory=deque, repr=False)
     expected: tuple | None = None
     prompted: bool = False
@@ -36,6 +42,8 @@ class _Turn(Turn):
     agent: dict = field(default_factory=dict)
     actual_model: str | None = None
     actual_effort: str | None = None
+    config_target: tuple = ()
+    config_current: tuple | None = None
     context: tuple = (None, None)
     tokens: tuple = (None, None)
     receipt_payload: dict = field(default_factory=dict)
@@ -44,30 +52,38 @@ class _Turn(Turn):
 
 
 class ACPConnector(ClaudeConnector):
-    image_input = True
-    external_isolation = 'none'
     """Same Session/Turn interface as Claude, with fail-closed ACP permissions.
 
-    Plan mode is NOT a read-only boundary (A3); native load exclusivity is only
-    an additional Kimi safeguard. All writers still need the service lease.
+    Kimi's A3 capability results apply to the default configuration.
     start/resume/emit and process-group stop checks share the Claude implementation.
     """
+    image_input = True
+    external_isolation = 'none'
     capabilities = dict(resume=True, stream_json=True, interrupt=True,
                         json_schema=None, sandbox="unknown",
                         native_resume_exclusive=True, plan_mode_read_only=False,
                         service_lease_required=True)
 
     def __init__(self, gate, *, command=("kimi",), model=None,
-                 turn_timeout=300, cancel_timeout=10):
+                 turn_timeout=300, cancel_timeout=10, resource_namespace="kimi",
+                 env_cli="acp", model_mode="argv", mode_id="default",
+                 supported_efforts=frozenset(), capabilities=None):
         if (not command or not isinstance(model, str) or not model or
                 model.startswith("-") or any(c.isspace() for c in model) or
                 turn_timeout <= 0 or cancel_timeout <= 0):
             raise ValueError("command, explicit model and positive timeouts required")
+        if model_mode not in ("argv", "config_option"):
+            raise ValueError("unsupported ACP model configuration")
         self.gate, self.command, self.model = gate, tuple(command), model
         self.turn_timeout, self.cancel_timeout = turn_timeout, cancel_timeout
+        self.resource_namespace, self.env_cli = resource_namespace, env_cli
+        self.model_mode, self.mode_id = model_mode, mode_id
+        self.supported_efforts = supported_efforts
+        if capabilities is not None:
+            self.capabilities = dict(capabilities)
 
     def _bind(self, native_id, resource):
-        if self.gate.native_resources.setdefault(("kimi", native_id), resource) != resource:
+        if self.gate.native_resources.setdefault((self.resource_namespace, native_id), resource) != resource:
             raise ConnectorError("CONFLICT")
 
     def _check(self, session, resource):
@@ -76,7 +92,16 @@ class ACPConnector(ClaudeConnector):
         if session.native_id:
             self._bind(session.native_id, resource)
 
-    def send(self, session, turn_id, text, *, lease_id, generation, principal, images=None):
+    def send(self, session, turn_id, text, *, lease_id, generation, principal, images=None,
+             restricted_env=None, mcp_servers=None):
+        servers = ()
+        if session.restricted:
+            if self.model_mode != "config_option" or self.mode_id != "build":
+                raise ConnectorError("CONNECTOR_NOT_CONFIGURED")
+        elif restricted_env is not None or mcp_servers is not None:
+            raise ValueError("unexpected supervisor launch options")
+        else:
+            env = child_environment(self.env_cli, session.env)
         if images is not None and session.external:
             raise ConnectorError("EXTERNAL_ISOLATION_UNAVAILABLE")
         if not turn_id or not isinstance(text, str) or (not text and images is None):
@@ -87,7 +112,10 @@ class ACPConnector(ClaudeConnector):
             raise ValueError("explicit model required")
         if session.effort is not None:
             # Never silently claim to have applied a reasoning override.
-            raise ValueError("ACP reasoning override is unavailable")
+            if self.model_mode == "argv":
+                raise ValueError("ACP reasoning override is unavailable")
+            if session.effort not in self.supported_efforts:
+                raise ValueError("unsupported ACP reasoning effort")
         with self.gate.hold(session.id, lease_id, generation, principal, session.resource_id) as resource:
             self._check(session, resource)
             old = self.gate.turns.get(resource)
@@ -98,15 +126,26 @@ class ACPConnector(ClaudeConnector):
                 raise ConnectorError("CONFLICT")
             if images is not None:
                 images.check()
+            if session.restricted:
+                # Recheck the exact proof after lease and input checks, just before spawn.
+                env = child_environment(self.env_cli, None)
+                try:
+                    overrides, servers = restricted_launch(restricted_env, mcp_servers, self.command, env)
+                except ValueError:
+                    raise ConnectorError("CONNECTOR_NOT_CONFIGURED") from None
+                env.update(overrides)
             turn = _Turn(turn_id, session, lease_id=lease_id, generation=generation,
-                         principal=principal, images=images)
+                         principal=principal, images=images, mcp_servers=servers)
+            if self.model_mode == "config_option":
+                turn.config_target = (model, session.effort or "default", self.mode_id)
             turn._rerun_input_guard = getattr(session, '_rerun_input_guard', None)
             self.gate.turns[resource] = session.turn = turn
             session.state = "busy"
             try:
+                args = ("--model", model, "acp") if self.model_mode == "argv" else ("acp",)
                 turn.process = subprocess.Popen(
-                    [*self.command, "--model", model, "acp"], cwd=session.workdir,
-                    env=child_environment("acp", session.env), stdin=subprocess.PIPE,
+                    [*self.command, *args], cwd=session.workdir,
+                    env=env, stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
                 try:
                     turn.root_identity = self._process_info(turn.process.pid)
@@ -119,6 +158,8 @@ class ACPConnector(ClaudeConnector):
                 turn.drained.set()
                 turn.events.put(None)
                 return turn
+            if session.restricted:
+                turn.cleanup_isolation = restricted_env.cleanup
             threading.Thread(target=self._run, args=(turn, text, model, lease_id, generation, principal),
                              daemon=True).start()
             return turn
@@ -207,8 +248,8 @@ class ACPConnector(ClaudeConnector):
 
     @staticmethod
     def _reject_handshake(turn):
-        # No complete prompt has been written. Discard a queued frame if the
-        # peer announced a different model after replying to session/set_mode.
+        # No complete prompt has been written. Discard a queued frame when the
+        # peer cannot confirm the requested configuration or image capability.
         turn.outgoing.clear()
         turn.images.reject("发送前看图能力已变化")
         turn.state, turn.result_seen = "failed", True
@@ -302,25 +343,68 @@ class ACPConnector(ClaudeConnector):
 
     @staticmethod
     def _models(options):
+        return ACPConnector._config_values(options, "model", "model")
+
+    @staticmethod
+    def _config_values(options, config_id, category):
         if not isinstance(options, list) or not all(isinstance(o, dict) for o in options):
             return []
         return [o.get("currentValue") for o in options
-                if o.get("category") == "model" or o.get("id") == "model"]
+                if o.get("category") == category or o.get("id") == config_id]
+
+    def _set_config_option(self, turn, ident, config_id, value):
+        self._request(turn, ident, "session/set_config_option",
+                      dict(sessionId=turn.session.native_id, configId=config_id, value=value))
+
+    def _config_snapshot(self, options):
+        values = [self._config_values(options, *field) for field in _CONFIG_FIELDS]
+        if all(len(items) == 1 and isinstance(items[0], str) and items[0] for items in values):
+            return tuple(items[0] for items in values)
+        return None
+
+    def _reject_config(self, turn):
+        if turn.images is not None:
+            return self._reject_handshake(turn)
+        turn.outgoing.clear()
+        raise ValueError("requested ACP configuration not confirmed")
+
+    def _check_config_update(self, turn, update):
+        kind = update.get("sessionUpdate")
+        if kind == "current_mode_update":
+            if update.get("currentModeId") != turn.config_target[2]:
+                return self._reject_config(turn)
+            if turn.config_current is not None:
+                turn.config_current = (*turn.config_current[:2], turn.config_target[2])
+        elif kind == "config_option_update":
+            current = self._config_snapshot(update.get("configOptions"))
+            # Each setter locks another field. Fields awaiting their setters may
+            # still report the previous value, or transition to the target early.
+            locked = min(turn.expected[0] - 2, len(_CONFIG_FIELDS))
+            if (current is None or current[:locked] != turn.config_target[:locked]
+                    or (turn.config_current is not None and any(
+                        value not in (target, previous)
+                        for value, target, previous in zip(current, turn.config_target, turn.config_current)))):
+                return self._reject_config(turn)
+            turn.config_current = current
 
     def _map(self, turn, raw, text, model, lease_id, generation, principal):
+        config_option = self.model_mode == "config_option"
+        mode_reply, prompt_reply = (5, 6) if config_option else (3, 4)
         if not isinstance(raw, dict) or raw.get("jsonrpc") != "2.0":
             raise ValueError("invalid JSON-RPC")
         if "method" in raw:
             self._notification(turn, raw)
-            if (turn.images is not None and not turn.result_seen and not turn.prompt_sent
-                    and raw["method"] == "session/update"):
-                update = raw["params"]["update"]
-                if (update.get("sessionUpdate") == "config_option_update"
-                        and self._models(update.get("configOptions", [])) != [model]):
-                    self._reject_handshake(turn)
+            if not turn.result_seen and not turn.prompt_sent and raw["method"] == "session/update":
+                if config_option and turn.expected and turn.expected[0] >= 3:
+                    self._check_config_update(turn, raw["params"]["update"])
+                elif not config_option and turn.images is not None:
+                    update = raw["params"]["update"]
+                    if (update.get("sessionUpdate") == "config_option_update"
+                            and self._models(update.get("configOptions", [])) != [model]):
+                        self._reject_handshake(turn)
             return
         ident = raw.get("id")
-        if turn.result_seen and (ident == 4 or turn.images is not None):
+        if turn.result_seen and (ident == prompt_reply or turn.images is not None):
             return  # Duplicate receipts cannot revise the first outcome or usage.
         if not turn.expected or type(ident) is not int or ident != turn.expected[0]:
             raise ValueError("unmatched RPC response")
@@ -344,10 +428,13 @@ class ACPConnector(ClaudeConnector):
                 if (not isinstance(prompt_caps, dict) or prompt_caps.get("image") is not True
                         or (turn.session.native_id and caps.get("loadSession") is not True)):
                     return self._reject_handshake(turn)
-            if turn.session.native_id and not caps.get("loadSession"):
-                self._receipt(turn, error=dict(code=-32601))
-                return
-            params = dict(cwd=turn.session.workdir, mcpServers=[])
+            if turn.session.native_id:
+                load = caps.get("loadSession")
+                if not load or (config_option and load is not True):
+                    self._receipt(turn, error=dict(code=-32601))
+                    return
+            params = dict(cwd=turn.session.workdir, mcpServers=list(turn.mcp_servers))
+            turn.mcp_servers = ()
             if turn.session.native_id:
                 params["sessionId"] = turn.session.native_id
             self._request(turn, 2, "session/load" if turn.session.native_id else "session/new", params)
@@ -360,6 +447,9 @@ class ACPConnector(ClaudeConnector):
                 raise ValueError("invalid native session id")
             self._bind(native, turn.session.resource_id)
             confirm_native(turn.session, native)
+            if config_option:
+                turn.config_current = self._config_snapshot(result.get("configOptions"))
+                return self._set_config_option(turn, 3, "model", model)
             options = result.get("configOptions", [])
             # The service verifies model-specific recognition evidence. ACP
             # must independently confirm that exact model on new AND load.
@@ -371,24 +461,37 @@ class ACPConnector(ClaudeConnector):
                                        if o.get("category") == "thought_level"), None)
             if turn.actual_model != model:
                 raise ValueError("requested model not confirmed")
-            self._request(turn, 3, "session/set_mode", dict(sessionId=native, modeId="default"))
-        elif ident == 3:
+            self._request(turn, 3, "session/set_mode", dict(sessionId=native, modeId=self.mode_id))
+        elif config_option and 3 <= ident <= mode_reply:
+            current = self._config_snapshot(result.get("configOptions"))
+            locked = ident - 2
+            if current is None or current[:locked] != turn.config_target[:locked]:
+                return self._reject_config(turn)
+            turn.config_current = current
+            turn.actual_model = current[0]
+            if ident == 3:
+                return self._set_config_option(turn, 4, "effort", turn.config_target[1])
+            turn.actual_effort = current[1]
+            if ident == 4:
+                return self._set_config_option(turn, mode_reply, "mode", turn.config_target[2])
+        elif ident == prompt_reply:
+            return self._receipt(turn, result)
+
+        if ident == mode_reply:
             # Recheck the fence after handshake, at actual prompt dispatch.
             with self.gate.hold(turn.session.id, lease_id, generation, principal, turn.session.resource_id) as resource:
                 self._check(turn.session, resource)
                 if turn.cancel_at is not None:
                     raise ValueError("cancelled before prompt")
                 if turn.images is not None:
-                    if "configOptions" in result and self._models(result["configOptions"]) != [model]:
+                    if not config_option and "configOptions" in result and self._models(result["configOptions"]) != [model]:
                         return self._reject_handshake(turn)
                     turn.images.check()
                     prompt = turn.images.blocks("acp", text)
                 else:
                     prompt = [dict(type="text", text=text)]
-                self._request(turn, 4, "session/prompt", dict(sessionId=turn.session.native_id, prompt=prompt))
+                self._request(turn, prompt_reply, "session/prompt", dict(sessionId=turn.session.native_id, prompt=prompt))
                 turn.prompted = True
-        elif ident == 4:
-            self._receipt(turn, result)
 
     def _run(self, turn, text, model, lease_id, generation, principal):
         proc, pending, failure = turn.process, bytearray(), None
@@ -401,6 +504,29 @@ class ACPConnector(ClaudeConnector):
                     os.set_blocking(stream.fileno(), False)
                 for stream in (proc.stdout, proc.stderr):
                     selector.register(stream, selectors.EVENT_READ)
+
+                def read_stdout():
+                    nonlocal pending
+                    try:
+                        chunk = os.read(proc.stdout.fileno(), 65536)
+                    except BlockingIOError:
+                        return False
+                    if not chunk:
+                        selector.unregister(proc.stdout)
+                        return False
+                    pending.extend(chunk)
+                    while b"\n" in pending:
+                        line, _, rest = pending.partition(b"\n")
+                        pending = bytearray(rest)
+                        if len(line) > LIMIT:
+                            raise ValueError("oversize record")
+                        if line.strip():
+                            with self.gate.lock:
+                                self._map(turn, json.loads(line), text, model, lease_id, generation, principal)
+                    if len(pending) > LIMIT:
+                        raise ValueError("oversize record")
+                    return True
+
                 while selector.get_map() or proc.poll() is None:
                     now = time.monotonic()
                     with self.gate.lock:
@@ -433,22 +559,46 @@ class ACPConnector(ClaudeConnector):
                     if (receipt_at is not None and now - receipt_at > .2 and
                             not terminated and proc.poll() is None):
                         try:
-                            os.killpg(proc.pid, signal.SIGTERM)
-                            terminated = True
+                            with self.gate.lock, proc._waitpid_lock:
+                                self._verify_root(turn)
+                                os.killpg(proc.pid, signal.SIGTERM)
+                                terminated = True
                         except ProcessLookupError:
                             pass
-                    for key, _ in selector.select(.02):
+                    ready = selector.select(.02)
+                    if self.model_mode == "config_option":
+                        ready.sort(key=lambda event: event[0].fileobj is not proc.stdout)
+                    for key, _ in ready:
                         stream = key.fileobj
+                        if stream is proc.stdout:
+                            read_stdout()
+                            continue
                         if stream is proc.stdin:
                             if not turn.outgoing:
-                                continue  # A natural receipt discarded an unsent cancel.
-                            data, handle, check_running = turn.outgoing[0]
+                                continue  # Reading stdout can discard a queued frame.
+                            frame = turn.outgoing[0]
+                            data, handle, check_running = frame
 
                             def written(sent):
                                 if handle is not None:
                                     turn.cancel_bytes += sent
                                 if check_running and sent == len(data):
                                     turn.prompt_sent = True
+
+                            if check_running and self.model_mode == "config_option":
+                                # Notifications can arrive after select reports stdin writable.
+                                while (not turn.result_seen and proc.stdout in selector.get_map()
+                                       and read_stdout()):
+                                    if time.monotonic() - started > self.turn_timeout:
+                                        raise ConnectorError("receipt_timeout")
+                                if turn.result_seen:
+                                    if turn.outgoing and turn.outgoing[0] is frame:
+                                        turn.outgoing.popleft()
+                                    continue
+                                if proc.stdout not in selector.get_map():
+                                    raise ValueError("stdout closed before prompt")
+                                if pending:
+                                    continue  # A partial notification may invalidate the prompt.
 
                             try:
                                 sent = self.gate.write(turn, stream.fileno(), data[:65536],
@@ -464,23 +614,9 @@ class ACPConnector(ClaudeConnector):
                             if not data:
                                 turn.outgoing.popleft()
                             continue
-                        chunk = os.read(stream.fileno(), 65536)
-                        if not chunk:
+                        # Drain stderr without recording credentials.
+                        if not os.read(stream.fileno(), 65536):
                             selector.unregister(stream)
-                            continue
-                        if stream is proc.stderr:
-                            continue  # Drain diagnostics without recording credentials.
-                        pending.extend(chunk)
-                        while b"\n" in pending:
-                            line, _, rest = pending.partition(b"\n")
-                            pending = bytearray(rest)
-                            if len(line) > LIMIT:
-                                raise ValueError("oversize record")
-                            if line.strip():
-                                with self.gate.lock:
-                                    self._map(turn, json.loads(line), text, model, lease_id, generation, principal)
-                        if len(pending) > LIMIT:
-                            raise ValueError("oversize record")
                 if pending.strip():
                     raise ValueError("truncated JSON-RPC record")
         except ConnectorError as error:
@@ -543,8 +679,13 @@ class ACPConnector(ClaudeConnector):
                 with self.gate.lock:
                     self._unknown(turn, "process_cleanup_unconfirmed")
             finally:
-                turn.drained.set()
-                turn.events.put(None)
+                try:
+                    if turn.cleanup_isolation is not None:
+                        turn.cleanup_isolation()
+                        turn.cleanup_isolation = None
+                finally:
+                    turn.drained.set()
+                    turn.events.put(None)
 
 
 KimiConnector = ACPConnector
