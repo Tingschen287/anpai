@@ -94,28 +94,47 @@ def _read_internal(ctx, kind, key):
         return None
 
 
-def _input(body):
-    if not isinstance(body, dict) or not {'context', 'options', 'recommend'} <= body.keys() or body.keys() - {'context', 'options', 'recommend', 'action', 'action_approve_option'}:
-        raise _error('INVALID_REQUEST')
+def _decision_problem(body):
+    """Name the first invalid field of a Decision; never echo a submitted value or key."""
+    if not isinstance(body, dict):
+        return '请求体必须是 JSON 对象。'
+    if body.keys() - {'context', 'options', 'recommend', 'action', 'action_approve_option'}:
+        return '含未定义的字段，只允许：context、options、recommend、action、action_approve_option。'
+    missing = {'context', 'options', 'recommend'} - body.keys()
+    if missing:
+        return '缺少必填字段：' + '、'.join(sorted(missing)) + '。'
     options = body['options']
-    if (not isinstance(body['context'], str) or not body['context'] or
-        not isinstance(options, list) or not options or
-        any(not isinstance(value, str) or not value for value in options) or
-        not isinstance(body['recommend'], str) or body['recommend'] not in options):
-        raise _error('INVALID_REQUEST')
+    if not isinstance(body['context'], str) or not body['context']:
+        return 'context 应为非空字符串。'
+    if not isinstance(options, list) or not options:
+        return 'options 应为至少一项的数组。'
+    if any(not isinstance(value, str) or not value for value in options):
+        return 'options 的每一项应为非空字符串。'
+    if not isinstance(body['recommend'], str) or body['recommend'] not in options:
+        return 'recommend 应为非空字符串，且必须是 options 中的一项。'
     action, approve = body.get('action'), body.get('action_approve_option')
     if action is None:
         if approve is not None:
-            raise _error('INVALID_REQUEST')
+            return '没有 action 时 action_approve_option 必须为 null。'
     else:
         if not isinstance(action, dict) or set(action) != {'target', 'action', 'arguments'}:
-            raise _error('INVALID_REQUEST')
+            return 'action 应为只含 target、action、arguments 三个字段的对象。'
         target = action['target']
-        if (not isinstance(target, dict) or
-            not (target == {'kind': 'core'} or (set(target) == {'kind', 'plugin_id'} and target['kind'] == 'plugin' and isinstance(target['plugin_id'], str) and target['plugin_id'])) or
-            not isinstance(action['action'], str) or not action['action'] or
-            not isinstance(action['arguments'], dict) or approve not in options):
-            raise _error('INVALID_REQUEST')
+        if not isinstance(target, dict) or not (
+                target == {'kind': 'core'} or (set(target) == {'kind', 'plugin_id'} and target['kind'] == 'plugin'
+                                               and isinstance(target['plugin_id'], str) and target['plugin_id'])):
+            return 'action.target 应为 {"kind":"core"} 或 {"kind":"plugin","plugin_id":…}。'
+        if not isinstance(action['action'], str) or not action['action']:
+            return 'action.action 应为非空字符串。'
+        if not isinstance(action['arguments'], dict) or approve not in options:
+            return 'action.arguments 应为对象；带 action 时 action_approve_option 必须是 options 中的一项。'
+    return None
+
+
+def _input(body):
+    problem = _decision_problem(body)
+    if problem:
+        raise _error('INVALID_REQUEST', problem)
 
 
 def _redaction_values(ctx):

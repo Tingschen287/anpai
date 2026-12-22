@@ -242,8 +242,8 @@
         "requestBody": {"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/SupervisorToolInput"}}}},
         "responses": {
           "200": {
-            "description": "Result of status.",
-            "content": {"application/json":{"schema":{"$ref":"openapi.json#/components/schemas/Status"}}}
+            "description": "Result of status: the service Status plus the calling supervisor's own bot_id, session_id and configured dispatch roles.",
+            "content": {"application/json":{"schema":{"$ref":"#/components/schemas/SupervisorStatus"}}}
           },
           "201": {
             "description": "Result of ask, task, or dispatch.",
@@ -876,6 +876,22 @@
             "additionalProperties": false
           }
         ]
+      },
+      "SupervisorStatus": {
+        "description": "Result of the status tool for the calling supervisor: the fields of Status plus the caller's own bot_id, session_id and configured dispatch roles. GET /v1/status keeps returning Status alone.",
+        "type": "object",
+        "properties": {
+          "service": {"$ref":"openapi.json#/components/schemas/Status/properties/service"},
+          "contract_version": {"$ref":"openapi.json#/components/schemas/Status/properties/contract_version"},
+          "connectors": {"$ref":"openapi.json#/components/schemas/Status/properties/connectors"},
+          "plugins": {"$ref":"openapi.json#/components/schemas/Status/properties/plugins"},
+          "tripped": {"$ref":"openapi.json#/components/schemas/Status/properties/tripped"},
+          "supervisor_bot_id": {"type":"string","minLength":1},
+          "session_id": {"type":"string","minLength":1},
+          "dispatch_roles": {"type":"array","items":{"$ref":"#/components/schemas/Role"},"uniqueItems":true}
+        },
+        "required": ["service","contract_version","connectors","plugins","tripped","supervisor_bot_id","session_id","dispatch_roles"],
+        "additionalProperties": false
       },
       "ThreadAssignInput": {
         "type": "object",

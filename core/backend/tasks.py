@@ -2,6 +2,7 @@
 import uuid
 
 from core.api import APIError
+from core.store import StoreError
 
 from .events import atomic, rows
 from .registry import if_match, validate
@@ -100,6 +101,13 @@ def create(backend, params, query, body, headers):
 
     def commit():
         active(backend, who)
+        try:
+            backend.store.get_bot(body['owner_bot'])
+        except StoreError as exc:
+            # Name the field without echoing the value: a name or alias was sent where a bot_id belongs.
+            if exc.code == 'NOT_FOUND':
+                raise APIError(404, 'NOT_FOUND', '未找到对应的 owner_bot，请传入有效的 bot_id（32 位十六进制，不是名字）。') from None
+            raise
         return 201, backend.store.create_task(uuid.uuid4().hex, body, who['principal'])
 
     return once(backend, who, 'POST', '/v1/tasks', headers, body, commit)

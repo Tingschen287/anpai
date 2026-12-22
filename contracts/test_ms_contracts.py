@@ -16,7 +16,7 @@ from core.api.service import (
     SUPERVISOR_PATHS,
 )
 from core.backend.registry import Backend
-from core.backend.sessions import save_text
+from core.backend.sessions import Connector, issue_identity, save_text
 from core.identity.proofs import ProofAuthority, ProofError
 from core.store import Store
 from core.store.binding import BindingLedger
@@ -45,6 +45,10 @@ NOW = "2026-11-20T00:00:00Z"
 def validator(name):
     ref = f"{API_PATH.as_uri()}#/components/schemas/{name}"
     return VALIDATOR.evolve(schema={"$ref": ref})
+
+
+def legacy(name):
+    return VALIDATOR.evolve(schema={"$ref": f"{LEGACY_PATH.as_uri()}#/components/schemas/{name}"})
 
 
 class MSContractTests(unittest.TestCase):
@@ -220,6 +224,78 @@ class MSContractTests(unittest.TestCase):
                         {"tool": "dispatch", "input": {"task_revision": 1, "role": "code"}}):
             with self.subTest(tool=request["tool"]):
                 self.assertFalse(tool.is_valid(request))
+
+    def test_supervisor_status_extends_status_only_for_the_typed_tool(self):
+        status = next(f["response"] for f in json.loads((ROOT / "http.fixtures.json").read_text())
+                      if f["method"] == "get" and f["path"] == "/v1/status")
+        typed = validator("SupervisorStatus")
+        full = status | {"supervisor_bot_id": "a" * 32, "session_id": "session", "dispatch_roles": ["code", "lookup"]}
+        typed.validate(full)
+        for bad in (status, full | {"definition": {}}, full | {"dispatch_roles": ["not a role"]},
+                    full | {"dispatch_roles": ["code", "code"]}, full | {"supervisor_bot_id": ""}):
+            with self.subTest(bad=bad):
+                self.assertFalse(typed.is_valid(bad))
+        self.assertEqual(API["paths"]["/v1/supervisor/tools"]["post"]["responses"]["200"]["content"][
+            "application/json"]["schema"], {"$ref": "#/components/schemas/SupervisorStatus"})
+        # GET /v1/status keeps both published shapes, closed as before; the typed fields stay out of it.
+        public = LEGACY["paths"]["/v1/status"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+        public = Draft202012Validator(public | {"components": LEGACY["components"]}, format_checker=FormatChecker())
+        public.validate(status)
+        public.validate({"service": "anpai", "contract_version": "1.0.0-draft.1", "session_id": "s", "state": "idle"})
+        self.assertFalse(public.is_valid(full))
+        self.assertFalse(public.is_valid(status | {"supervisor_bot_id": "a" * 32}))
+
+    def test_supervisor_tool_schemas_match_the_contract_inputs(self):
+        from core.connectors._supervisor_tools import COMMANDS, _problem, input_schema
+        aligned = {"task": (LEGACY, "TaskInput"), "ask": (LEGACY, "DecisionInput"),
+                   "run": (LEGACY, "RunInput"), "dispatch": (API, "DispatchInput")}
+        self.assertEqual(list(COMMANDS), ["status", "ask", "task", "dispatch", "run"])
+        self.assertEqual(input_schema("status")["properties"], {})
+        good = {"task": {"title": "t", "owner_bot": "a" * 32, "change": True},
+                "ask": {"context": "q", "options": ["a", "b"], "recommend": "a"},
+                "dispatch": {"task_revision": 1, "role": "code"},
+                "run": {"task_id": "t", "executor": "e", "model": "m", "effort": "low", "session_id": "s",
+                        "bot_version": 1, "task_revision": 1}}
+        bad = {"task": [{"title": "t", "owner_bot": "a" * 32, "change": "合并"},
+                        {"title": "t", "owner_bot": "a" * 32}, {"title": "t", "owner_bot": 1, "change": True},
+                        {"title": "t", "owner_bot": "a" * 32, "change": True, "executor": "e"}],
+               "ask": [{"context": "q", "options": [], "recommend": "a"}, {"context": "", "options": ["a"], "recommend": "a"},
+                       {"context": "q", "options": ["a", ""], "recommend": "a"}, {"context": "q", "options": "a", "recommend": "a"}],
+               "dispatch": [{"role": "code"}, {"task_revision": "1", "role": "code"}, {"task_revision": 0, "role": "code"},
+                            {"task_revision": 1, "role": "bad role"}, {"task_revision": 1, "role": "code", "executor": "e"}],
+               "run": [{"task_id": "t", "executor": "e", "model": "m", "effort": "low", "session_id": "s", "bot_version": "1",
+                        "task_revision": 1},
+                       {"task_id": "t", "executor": "e", "model": "m", "effort": "low", "session_id": "s", "bot_version": 1},
+                       {"task_id": "t", "executor": "e", "model": "m", "effort": "low", "session_id": "s",
+                        "bot_version": 1, "task_revision": True}]}
+        for tool, (document, name) in aligned.items():
+            with self.subTest(tool=tool):
+                schema = input_schema(tool)
+                Draft202012Validator.check_schema(schema)
+                inner, component = schema["properties"]["input"], document["components"]["schemas"][name]
+                self.assertEqual(sorted(inner["properties"]), sorted(component["properties"]))
+                self.assertEqual(sorted(inner["required"]), sorted(component["required"]))
+                self.assertIs(inner["additionalProperties"], False)
+                self.assertIs(schema["additionalProperties"], False)
+                self.assertEqual(sorted(schema["required"]), sorted(["input"] + (["task_id"] if tool == "dispatch" else [])))
+                contract = Draft202012Validator({"$ref": f"#/components/schemas/{name}", "components": document["components"]},
+                                                format_checker=FormatChecker())
+                adapter = Draft202012Validator(schema)
+                arguments = {"input": good[tool]} | ({"task_id": "task"} if tool == "dispatch" else {})
+                self.assertIsNone(_problem(schema, arguments, tool))
+                self.assertTrue(adapter.is_valid(arguments))
+                self.assertTrue(contract.is_valid(good[tool]))
+                for body in bad[tool]:
+                    self.assertIsNotNone(_problem(schema, {"input": body}, tool), body)
+                    self.assertFalse(adapter.is_valid({"input": body}), body)
+                    self.assertFalse(contract.is_valid(body), body)
+        # The types the model must get right are spelled out, not left to guess.
+        task = input_schema("task")["properties"]["input"]["properties"]
+        self.assertEqual([task[key]["type"] for key in ("title", "owner_bot", "change")], ["string", "string", "boolean"])
+        dispatch = input_schema("dispatch")["properties"]["input"]["properties"]
+        self.assertEqual((dispatch["task_revision"]["type"], dispatch["role"]["type"]), ("integer", "string"))
+        run = input_schema("run")["properties"]["input"]["properties"]
+        self.assertEqual([run[key]["type"] for key in ("bot_version", "task_revision")], ["integer", "integer"])
 
     def test_thread_binding_uses_task_and_server_managed_fields(self):
         binding = {"id": "binding", "source": "fixture", "group_id": "group", "thread_id": "thread",
@@ -435,6 +511,47 @@ class MSRuntimeProjectionTests(unittest.TestCase):
                             "run_watermark": watermark},
                       key="owner-review-again")
         self.assertEqual((duplicate.exception.status, duplicate.exception.code), (409, "CONFLICT"))
+
+    def test_typed_status_tool_projects_the_supervisor_status(self):
+        class Capable(Connector):
+            supervisor_capabilities = frozenset({"conversation", "decision", "task", "dispatch", "ledger_read_once"})
+
+        self.backend.connectors["fake"] = Capable()
+        self.store.create_bot("lead", "Lead", {"type": "supervisor", "trust": "owner",
+                                              "executors": [{"cli": "fake", "model": "demo", "effort": "low"}]})
+        self.store.create_session("lead-session", "lead", "fake", "human", "studio")
+        self.store.register_input_resource("lead-resource", "fake")
+        self.store.link_session_resource("lead-session", "lead-resource")
+        issue_identity(self.backend, "lead-session", self.store.get_bot("lead"))
+        headers = {"X-Anpai-Session": self.backend.identities.token("lead-session")}
+
+        def typed_status(turn):
+            self.store.create_turn(turn, "lead-session")
+            status, body = self.backend.handle("post_supervisor_tool", {}, {}, {"tool": "status"}, headers)
+            self.assertEqual(status, 200)
+            validator("SupervisorStatus").validate(body)
+            return body
+
+        body = typed_status("lead-turn-1")
+        self.assertEqual((body["supervisor_bot_id"], body["session_id"]), ("lead", "lead-session"))
+        # The fixture's minimal worker is no dispatch candidate, exactly as _role_policy sees it.
+        self.assertEqual(body["dispatch_roles"], [])
+        self.store.create_bot("coder", "Coder", {"name": "Coder", "avatar": "C", "type": "worker", "mode": "resident",
+                                                 "executors": [{"cli": "fake", "model": "demo", "effort": "low"}],
+                                                 "studio": "studio", "brief": "brief.md", "listen": {"version": 1, "rules": []},
+                                                 "trust": "owner"})
+        self.store.transition_turn("lead-turn-1", "succeeded")
+        body = typed_status("lead-turn-2")
+        self.assertEqual(body["dispatch_roles"], ["code", "lookup", "worker"])
+        # The same supervisor reads the published Status from GET /v1/status, nothing more.
+        self.store.transition_turn("lead-turn-2", "succeeded")
+        self.store.create_turn("lead-turn-3", "lead-session")
+        status, plain = self.backend.handle("get_status", {}, {}, None, headers, session_callback=True)
+        self.assertEqual(status, 200)
+        legacy("Status").validate(plain)
+        self.assertFalse(legacy("Status").is_valid(body))
+        self.assertEqual({key: body[key] for key in plain}, plain)
+        self.assertEqual(set(body) - set(plain), {"supervisor_bot_id", "session_id", "dispatch_roles"})
 
     def test_scorecard_projects_unknown_and_verified_counts_from_ledger(self):
         self.run_fixture()
