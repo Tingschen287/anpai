@@ -9,11 +9,12 @@ inline key or a `{file:...}` reference is never read, kept or reported. Raw stdo
 stay inside this module: only validated model ids, the effort ceilings and a fixed error code
 leave it. Cleanup signals the read's own process group and nothing else.
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 import json
 import os
 import re
+import select
 import selectors
 import shutil
 import signal
@@ -379,7 +380,7 @@ def configured_models(path):
         chunks, total = [], 0
         if stat.S_ISREG(info.st_mode) and info.st_size <= MAX_CONFIG:
             while total <= MAX_CONFIG:
-                chunk = os.read(fd, 65536)
+                chunk = os.read(fd, min(65536, MAX_CONFIG + 1 - total))
                 if not chunk:
                     break
                 total += len(chunk)
@@ -430,40 +431,48 @@ def _read(stream, limit, deadline, clock):
         stream.close()
 
 
-def _kill_group(pgid):
-    """SIGKILL the one process group this read created; a group that already emptied is the end state."""
+def _await_exit(pid, timeout):
+    """EOF can precede exit. Observe exit without releasing the group leader's PID."""
+    if hasattr(os, 'waitid'):
+        deadline = time.monotonic() + timeout
+        while not os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _DiscoveryError('timeout')
+            time.sleep(min(0.01, remaining))
+    else:  # macOS Python does not expose waitid.
+        with closing(select.kqueue()) as queue:
+            event = select.kevent(pid, filter=select.KQ_FILTER_PROC,
+                                  flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                  fflags=select.KQ_NOTE_EXIT)
+            try:
+                queue.control([event], 0, 0)
+            except ProcessLookupError:
+                return
+            if not queue.control(None, 1, timeout):
+                raise _DiscoveryError('timeout')
+
+
+def _stop(proc, exited):
+    """Signal once while the leader still reserves the group ID, then only wait."""
+    reaped = False
     try:
-        os.killpg(pgid, signal.SIGKILL)
-    except OSError:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
         pass
-
-
-def _group_gone(pgid):
-    try:
-        os.killpg(pgid, 0)
-    except OSError:
-        return True
-    return False
-
-
-def _stop(proc):
-    """Kill the process group this call created, then reap the CLI and wait for the group to go.
-
-    The CLI was started in a session of its own, so its pid is the group id and nothing else
-    is in that group. The signal goes out first: while the CLI is unreaped that id cannot belong
-    to anyone else, and a member that outlives it (a child still holding the pipe) is reached
-    all the same. No process outside this group is ever signalled.
-    """
-    if proc.stdout is not None and not proc.stdout.closed:
-        proc.stdout.close()
-    _kill_group(proc.pid)
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        pass
-    deadline = time.monotonic() + 3
-    while not _group_gone(proc.pid) and time.monotonic() < deadline:
-        time.sleep(0.02)
+    except PermissionError:
+        # Darwin can report EPERM when only the unreaped leader remains.
+        if not exited or os.uname().sysname != 'Darwin':
+            raise
+    finally:
+        try:
+            status = proc.wait(timeout=5)
+            reaped = True
+        except subprocess.TimeoutExpired:
+            pass
+    if not reaped:
+        raise _DiscoveryError('timeout')
+    return status
 
 
 def run(argv, *, env, cwd, timeout, limit, clock):
@@ -475,15 +484,18 @@ def run(argv, *, env, cwd, timeout, limit, clock):
         raise _DiscoveryError('unavailable') from None
     except (OSError, ValueError, subprocess.SubprocessError):
         raise _DiscoveryError('failed') from None
-    deadline = clock() + timeout
+    exited = False
     try:
+        deadline = clock() + timeout
         output = _read(proc.stdout, limit, deadline, clock)
-        try:
-            status = proc.wait(timeout=max(deadline - clock(), 0.1))
-        except subprocess.TimeoutExpired:
-            raise _DiscoveryError('timeout') from None
+        _await_exit(proc.pid, max(deadline - clock(), 0.1))
+        exited = True
     finally:
-        _stop(proc)
+        try:
+            if proc.stdout is not None and not proc.stdout.closed:
+                proc.stdout.close()
+        finally:
+            status = _stop(proc, exited)
     if status:
         raise _DiscoveryError('failed')
     return output

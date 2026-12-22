@@ -9,6 +9,7 @@ import http.client
 import io
 import json
 import os
+import signal
 from pathlib import Path
 import sys
 import tempfile
@@ -20,6 +21,7 @@ import uuid
 from core.api import APIError, LocalService
 from core.backend import Backend, ledger
 from core.backend.sessions import connectors_view
+from core.connectors import catalog
 from core.connectors._opencode_supervisor import ISOLATION_ENV
 from core.connectors.catalog import EFFORTS, MAX_CONFIG, MAX_ID, MAX_MODELS, ModelCatalog
 from core.connectors.wiring import production_connectors
@@ -390,6 +392,27 @@ class ListingTests(CatalogCase):
         self.assertEqual(self.catalog.get('opencode', object()).public(),
                          {'models': [], 'supported_efforts': ['default', 'low', 'medium', 'high'],
                           'model_discovery_error': 'unavailable'})
+
+
+class CleanupTests(unittest.TestCase):
+    def test_group_signal_precedes_reaping_on_success_and_timeout(self):
+        for timeout in (False, True):
+            events = []
+            with self.subTest(timeout=timeout), patch.object(catalog.subprocess, 'Popen') as start, \
+                    patch.object(catalog, '_read', return_value=b'ok'), \
+                    patch.object(catalog, '_await_exit') as observe, \
+                    patch.object(os, 'killpg', side_effect=lambda pid, sig: events.append((pid, sig))):
+                proc = start.return_value
+                proc.pid = 123
+                proc.wait.side_effect = lambda **kwargs: events.append('wait') or 0
+                kwargs = dict(env={}, cwd='.', timeout=1, limit=10, clock=time.monotonic)
+                if timeout:
+                    observe.side_effect = catalog._DiscoveryError('timeout')
+                    with self.assertRaisesRegex(catalog._DiscoveryError, 'timeout'):
+                        catalog.run(['fixture'], **kwargs)
+                else:
+                    self.assertEqual(catalog.run(['fixture'], **kwargs), b'ok')
+                self.assertEqual(events, [(123, signal.SIGKILL), 'wait'])
 
 
 class IsolationTests(CatalogCase):
