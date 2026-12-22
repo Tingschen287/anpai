@@ -1,9 +1,11 @@
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -25,25 +27,32 @@ native = "synthetic-native"
 behavior = Path("behavior").read_text() if Path("behavior").exists() else ""
 config = {"model": "before-configure", "effort": "high", "mode": "plan"}
 categories = {"model": "model", "effort": "thought_level", "mode": "mode"}
-if behavior == "no-effort":
-    del config["effort"]
+
+def frame(**event):
+    return json.dumps(dict(jsonrpc="2.0", **event))
 
 def emit(**event):
-    print(json.dumps(dict(jsonrpc="2.0", **event)), flush=True)
+    print(frame(**event), flush=True)
 
 def reply(ident, **result):
     emit(id=ident, result=result)
 
-def options():
+def options(values=None):
     return [dict(id=key, category=categories[key], currentValue=value)
-            for key, value in config.items()]
+            for key, value in (config if values is None else values).items()]
+
+def notification(kind, **fields):
+    return dict(method="session/update", params=dict(sessionId=native, update=dict(sessionUpdate=kind, **fields)))
 
 def update(kind, **fields):
-    emit(method="session/update", params=dict(sessionId=native, update=dict(sessionUpdate=kind, **fields)))
+    emit(**notification(kind, **fields))
 
-def finish_when_released(ident):
+def wait_for_release():
     while not Path("finish").exists():
         time.sleep(.01)
+
+def finish_when_released(ident):
+    wait_for_release()
     reply(ident, stopReason="end_turn")
 
 for line in sys.stdin:
@@ -77,9 +86,25 @@ for line in sys.stdin:
         config[key] = "unconfirmed" if behavior == "wrong-" + key else value
         if key == "mode" and Path("hold-mode").exists():
             Path("native-ready").touch()
-            while not Path("finish").exists():
-                time.sleep(.01)
-        reply(ident, configOptions=options())
+            wait_for_release()
+        if behavior.startswith("reply-" + key + "-"):
+            _, _, field, change = behavior.split("-")
+            snapshot = config.copy()
+            if change == "absent":
+                del snapshot[field]
+            else:
+                snapshot[field] = "changed"
+            reply(ident, configOptions=options(snapshot))
+        elif behavior.startswith("notify-" + key + "-"):
+            field = behavior.split("-")[-1]
+            if field == "currentMode":
+                event = notification("current_mode_update", currentModeId="plan")
+            else:
+                event = notification("config_option_update", configOptions=options({**config, field: "changed"}))
+            response = frame(id=ident, result=dict(configOptions=options()))
+            print(response + "\n" + frame(**event), flush=True)
+        else:
+            reply(ident, configOptions=options())
     elif method == "session/prompt":
         assert params["sessionId"] == native and config["mode"] == "build"
         Path("delivered").touch()
@@ -103,6 +128,9 @@ for line in sys.stdin:
             reply(prompt, stopReason="end_turn", **({"usage": {"inputTokens": 9, "outputTokens": 2}}
                                                    if behavior == "tokens" else {}))
             update("usage_update", used=161, size=1048576)
+            if behavior == "linger":
+                Path("receipt-written").touch()
+                wait_for_release()
     elif method == "session/cancel":
         assert ident is None and params == dict(sessionId=native)
         Path("cancelled").touch()
@@ -202,15 +230,34 @@ class OpenCodeACPTests(unittest.TestCase):
                         self.assertNotIn("private fixture diagnostic", str(list(turn.read(timeout=1))))
         self.assertFalse((self.work / "delivered").exists())
 
-    def test_effort_option_may_be_absent_only_when_defaulted(self):
-        turn = self.send("no-effort")
-        self.assertEqual(turn.wait(5), "succeeded")
-        self.assertIsNone(turn.actual_effort)
-        self.assertEqual([params["configId"] for method, params in self.calls()
-                          if method == "session/set_config_option"], ["model", "mode"])
-        self.session.effort = "medium"
-        self.assertEqual(self.send("no-effort").wait(5), "unknown")
-        self.assertFalse(self.session.turn.prompt_sent)
+    def assert_config_rejected(self, behavior, with_images):
+        self.start_peer()
+        images = Mock() if with_images else None
+        if images is not None:
+            images.blocks.return_value = [{"type": "image", "mimeType": "image/png", "data": "fixture"}]
+        turn = self.send(behavior, images=images)
+        self.assertEqual(turn.wait(5), "failed" if with_images else "unknown")
+        self.assertFalse(turn.prompt_sent)
+        self.assertNotIn("session/prompt", [method for method, _ in self.calls()])
+        if images is not None:
+            images.reject.assert_called_once()
+
+    def test_every_configuration_reply_confirms_the_locked_fields(self):
+        cases = ["reply-model-effort-absent", "reply-effort-model-changed",
+                 "reply-effort-mode-absent"]
+        cases.extend(f"reply-mode-{field}-{change}" for field in ("model", "effort", "mode")
+                     for change in ("absent", "changed"))
+        for behavior in cases:
+            for with_images in (False, True):
+                with self.subTest(behavior=behavior, images=with_images):
+                    self.assert_config_rejected(behavior, with_images)
+
+    def test_configuration_notifications_revoke_the_pending_prompt(self):
+        for behavior in ("notify-model-effort", "notify-effort-model", "notify-mode-model", "notify-mode-effort",
+                         "notify-mode-mode", "notify-mode-currentMode"):
+            for with_images in (False, True):
+                with self.subTest(behavior=behavior, images=with_images):
+                    self.assert_config_rejected(behavior, with_images)
 
     def test_version_resume_and_image_guards(self):
         for behavior, expected in (("bad-version", "unknown"), ("no-load", "failed"),
@@ -246,6 +293,28 @@ class OpenCodeACPTests(unittest.TestCase):
         self.assertTrue(turn.stopped)
         self.assertEqual(turn.stop_kind, "cancel_receipt")
         self.assertTrue((self.work / "cancelled").exists())
+
+    def test_receipt_cleanup_refuses_to_signal_a_replaced_process_identity(self):
+        process_info = self.cli._process_info
+        checked = threading.Event()
+
+        def replaced_identity(pid):
+            info = process_info(pid)
+            if (self.work / "receipt-written").exists():
+                checked.set()
+                return replace(info, started=(*info.started, 999))
+            return info
+
+        with patch.object(self.cli, "_process_info", side_effect=replaced_identity), \
+                patch("core.connectors.acp.os.killpg") as signal_group:
+            turn = self.send("linger")
+            try:
+                self.assertTrue(checked.wait(4))
+            finally:
+                (self.work / "finish").touch()
+            self.assertEqual(turn.wait(5), "succeeded")
+            self.assertTrue(turn.stopped)
+            signal_group.assert_not_called()
 
     def test_unconfirmed_outcome_is_unknown(self):
         for behavior, code in (("abnormal-exit", "abnormal_exit"), ("no-receipt", "missing_receipt"),

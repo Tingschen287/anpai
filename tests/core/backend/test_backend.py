@@ -814,7 +814,7 @@ class BackendTests(unittest.TestCase):
         return s, receipt, fence, body
 
     def test_native_restart_never_infers_stop_from_root_exit(self):
-        for cli in ('codex', 'grok', 'acp', 'opencode'):
+        for cli in ('codex', 'grok', 'acp'):
             with self.subTest(cli=cli):
                 s, receipt, _, body = self.restart_with_process(False, cli=cli)
                 self.assertEqual(self.state(s, receipt), 'unknown')
@@ -832,13 +832,32 @@ class BackendTests(unittest.TestCase):
         self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_session_resume', body, id=s['id'])
 
     def test_a09_acp_restart_rejects_legacy_group_only_evidence(self):
-        for cli in ('acp', 'opencode'):
-            with self.subTest(cli=cli):
-                s, receipt, _, body = self.restart_with_process(False, cli=cli, evidence={
-                    'pid': 12345, 'process_group_stopped': True, 'cleanup_error': None, 'process_snapshot': [],
-                })
+        s, receipt, _, body = self.restart_with_process(False, cli='acp', evidence={
+            'pid': 12345, 'process_group_stopped': True, 'cleanup_error': None, 'process_snapshot': [],
+        })
+        self.assertEqual(self.state(s, receipt), 'unknown')
+        self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_session_resume', body, id=s['id'])
+
+    def test_opencode_restart_requires_a_private_session_snapshot(self):
+        self.store.register_principal('owner', 'human', 'mac_signed')
+        self.store.register_owner('owner')
+        group = {'pid': 12345, 'process_group_stopped': True, 'cleanup_error': None}
+        snapshot = {'pid': 12345, 'pgid': 12345, 'session': 12345, 'started': [100]}
+        for evidence in (None, {**group, 'process_snapshot': []},
+                         {**group, 'process_snapshot': [{**snapshot, 'session': 12346}]}):
+            with self.subTest(evidence=evidence):
+                s, receipt, _, body = self.restart_with_process(False, cli='opencode', evidence=evidence)
                 self.assertEqual(self.state(s, receipt), 'unknown')
                 self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_session_resume', body, id=s['id'])
+                if evidence is None:
+                    self.assertIsNone(self.store._conn.execute(
+                        'SELECT kind FROM turn_stop_evidence WHERE turn_id=?', (receipt['turn']['id'],),
+                    ).fetchone())
+        s, _, _, body = self.restart_with_process(False, cli='opencode', evidence={
+            **group, 'process_snapshot': [snapshot],
+        })
+        status, resumed = self.call('post_session_resume', {**body, 'proof': 'p' * 32}, id=s['id'])
+        self.assertEqual((status, resumed['cli_session_id']), (201, s['cli_session_id']))
 
     def test_native_restart_resumes_with_resolved_legacy_stop_evidence(self):
         self.store.register_principal('owner', 'human', 'mac_signed')
@@ -938,7 +957,7 @@ class BackendTests(unittest.TestCase):
         inherited_bin = self.dir / 'inherited-bin'
         inherited_bin.mkdir()
         bypassed = self.dir / 'cli-bypassed'
-        for name in ('claude', 'codex', 'grok', 'kimi', 'opencode'):
+        for name in ('claude', 'codex', 'grok', 'kimi'):
             candidate = inherited_bin / name
             candidate.write_text(f'#!/bin/sh\n: > {shlex.quote(str(bypassed))}\necho fixture 1.0\n')
             candidate.chmod(0o700)
@@ -948,7 +967,7 @@ class BackendTests(unittest.TestCase):
         fixtures = self.dir / 'fixtures'
         fixtures.mkdir()
         probed = self.dir / 'cli-fixtures-probed'
-        for name in ('codex', 'grok', 'kimi', 'opencode'):
+        for name in ('codex', 'grok', 'kimi'):
             fixture = fixtures / name
             fixture.write_text(
                 f'#!/bin/sh\n[ "$#" -eq 1 ] && [ "$1" = --version ] || exit 99\n'
@@ -993,7 +1012,7 @@ with patch('core.connectors.wiring._search_directories', return_value=(fixtures,
         self.assertEqual(request('GET', '/v1/status')[1]['service'], 'anpai')
         with self.subTest(boundary='CLI'):
             self.assertFalse(bypassed.exists())
-            self.assertCountEqual(probed.read_text().splitlines(), ('codex', 'grok', 'kimi', 'opencode'))
+            self.assertCountEqual(probed.read_text().splitlines(), ('codex', 'grok', 'kimi'))
         with self.subTest(boundary='runtime'):
             self.assertFalse(inherited.exists())
             self.assertTrue((runtime / 'human-proof.sock').exists())

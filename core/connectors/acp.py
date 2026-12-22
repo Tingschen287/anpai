@@ -22,6 +22,7 @@ from .claude import ClaudeConnector, ConnectorError, Turn
 
 LIMIT = 1024 * 1024
 _STOP = ProcessLifecycle()
+_CONFIG_FIELDS = (("model", "model"), ("effort", "thought_level"), ("mode", "mode"))
 
 
 @dataclass
@@ -36,6 +37,8 @@ class _Turn(Turn):
     agent: dict = field(default_factory=dict)
     actual_model: str | None = None
     actual_effort: str | None = None
+    config_target: tuple = ()
+    config_current: tuple | None = None
     context: tuple = (None, None)
     tokens: tuple = (None, None)
     receipt_payload: dict = field(default_factory=dict)
@@ -111,6 +114,8 @@ class ACPConnector(ClaudeConnector):
                 images.check()
             turn = _Turn(turn_id, session, lease_id=lease_id, generation=generation,
                          principal=principal, images=images)
+            if self.model_mode == "config_option":
+                turn.config_target = (model, session.effort or "default", self.mode_id)
             turn._rerun_input_guard = getattr(session, '_rerun_input_guard', None)
             self.gate.turns[resource] = session.turn = turn
             session.state = "busy"
@@ -219,8 +224,8 @@ class ACPConnector(ClaudeConnector):
 
     @staticmethod
     def _reject_handshake(turn):
-        # No complete prompt has been written. Discard a queued frame if the
-        # peer announced a different model after confirming the configuration.
+        # No complete prompt has been written. Discard a queued frame when the
+        # peer cannot confirm the requested configuration or image capability.
         turn.outgoing.clear()
         turn.images.reject("发送前看图能力已变化")
         turn.state, turn.result_seen = "failed", True
@@ -327,6 +332,37 @@ class ACPConnector(ClaudeConnector):
         self._request(turn, ident, "session/set_config_option",
                       dict(sessionId=turn.session.native_id, configId=config_id, value=value))
 
+    def _config_snapshot(self, options):
+        values = [self._config_values(options, *field) for field in _CONFIG_FIELDS]
+        if all(len(items) == 1 and isinstance(items[0], str) and items[0] for items in values):
+            return tuple(items[0] for items in values)
+        return None
+
+    def _reject_config(self, turn):
+        if turn.images is not None:
+            return self._reject_handshake(turn)
+        turn.outgoing.clear()
+        raise ValueError("requested ACP configuration not confirmed")
+
+    def _check_config_update(self, turn, update):
+        kind = update.get("sessionUpdate")
+        if kind == "current_mode_update":
+            if update.get("currentModeId") != turn.config_target[2]:
+                return self._reject_config(turn)
+            if turn.config_current is not None:
+                turn.config_current = (*turn.config_current[:2], turn.config_target[2])
+        elif kind == "config_option_update":
+            current = self._config_snapshot(update.get("configOptions"))
+            # Each setter locks another field. Fields awaiting their setters may
+            # still report the previous value, or transition to the target early.
+            locked = min(turn.expected[0] - 2, len(_CONFIG_FIELDS))
+            if (current is None or current[:locked] != turn.config_target[:locked]
+                    or (turn.config_current is not None and any(
+                        value not in (target, previous)
+                        for value, target, previous in zip(current, turn.config_target, turn.config_current)))):
+                return self._reject_config(turn)
+            turn.config_current = current
+
     def _map(self, turn, raw, text, model, lease_id, generation, principal):
         config_option = self.model_mode == "config_option"
         mode_reply, prompt_reply = (5, 6) if config_option else (3, 4)
@@ -334,13 +370,14 @@ class ACPConnector(ClaudeConnector):
             raise ValueError("invalid JSON-RPC")
         if "method" in raw:
             self._notification(turn, raw)
-            if (turn.images is not None and not turn.result_seen and not turn.prompt_sent
-                    and (not config_option or turn.actual_model is not None)
-                    and raw["method"] == "session/update"):
-                update = raw["params"]["update"]
-                if (update.get("sessionUpdate") == "config_option_update"
-                        and self._models(update.get("configOptions", [])) != [model]):
-                    self._reject_handshake(turn)
+            if not turn.result_seen and not turn.prompt_sent and raw["method"] == "session/update":
+                if config_option and turn.expected and turn.expected[0] >= 3:
+                    self._check_config_update(turn, raw["params"]["update"])
+                elif not config_option and turn.images is not None:
+                    update = raw["params"]["update"]
+                    if (update.get("sessionUpdate") == "config_option_update"
+                            and self._models(update.get("configOptions", [])) != [model]):
+                        self._reject_handshake(turn)
             return
         ident = raw.get("id")
         if turn.result_seen and (ident == prompt_reply or turn.images is not None):
@@ -386,6 +423,7 @@ class ACPConnector(ClaudeConnector):
             self._bind(native, turn.session.resource_id)
             confirm_native(turn.session, native)
             if config_option:
+                turn.config_current = self._config_snapshot(result.get("configOptions"))
                 return self._set_config_option(turn, 3, "model", model)
             options = result.get("configOptions", [])
             # The service verifies model-specific recognition evidence. ACP
@@ -399,36 +437,29 @@ class ACPConnector(ClaudeConnector):
             if turn.actual_model != model:
                 raise ValueError("requested model not confirmed")
             self._request(turn, 3, "session/set_mode", dict(sessionId=native, modeId=self.mode_id))
-        elif config_option and ident == 3:
-            options = result.get("configOptions", [])
-            if self._models(options) != [model]:
-                if turn.images is not None:
-                    return self._reject_handshake(turn)
-                raise ValueError("requested model not confirmed")
-            turn.actual_model = model
-            target_effort = turn.session.effort or "default"
-            if self._config_values(options, "effort", "thought_level"):
-                return self._set_config_option(turn, 4, "effort", target_effort)
-            if target_effort != "default":
-                raise ValueError("requested effort is unavailable")
-            self._set_config_option(turn, mode_reply, "mode", self.mode_id)
-        elif config_option and ident == 4:
-            target_effort = turn.session.effort or "default"
-            if self._config_values(result.get("configOptions", []), "effort", "thought_level") != [target_effort]:
-                raise ValueError("requested effort not confirmed")
-            turn.actual_effort = target_effort
-            self._set_config_option(turn, mode_reply, "mode", self.mode_id)
-        elif ident == mode_reply:
-            if config_option and self._config_values(result.get("configOptions", []),
-                                                     "mode", "mode") != [self.mode_id]:
-                raise ValueError("requested mode not confirmed")
+        elif config_option and 3 <= ident <= mode_reply:
+            current = self._config_snapshot(result.get("configOptions"))
+            locked = ident - 2
+            if current is None or current[:locked] != turn.config_target[:locked]:
+                return self._reject_config(turn)
+            turn.config_current = current
+            turn.actual_model = current[0]
+            if ident == 3:
+                return self._set_config_option(turn, 4, "effort", turn.config_target[1])
+            turn.actual_effort = current[1]
+            if ident == 4:
+                return self._set_config_option(turn, mode_reply, "mode", turn.config_target[2])
+        elif ident == prompt_reply:
+            return self._receipt(turn, result)
+
+        if ident == mode_reply:
             # Recheck the fence after handshake, at actual prompt dispatch.
             with self.gate.hold(turn.session.id, lease_id, generation, principal, turn.session.resource_id) as resource:
                 self._check(turn.session, resource)
                 if turn.cancel_at is not None:
                     raise ValueError("cancelled before prompt")
                 if turn.images is not None:
-                    if "configOptions" in result and self._models(result["configOptions"]) != [model]:
+                    if not config_option and "configOptions" in result and self._models(result["configOptions"]) != [model]:
                         return self._reject_handshake(turn)
                     turn.images.check()
                     prompt = turn.images.blocks("acp", text)
@@ -436,8 +467,6 @@ class ACPConnector(ClaudeConnector):
                     prompt = [dict(type="text", text=text)]
                 self._request(turn, prompt_reply, "session/prompt", dict(sessionId=turn.session.native_id, prompt=prompt))
                 turn.prompted = True
-        elif ident == prompt_reply:
-            self._receipt(turn, result)
 
     def _run(self, turn, text, model, lease_id, generation, principal):
         proc, pending, failure = turn.process, bytearray(), None
@@ -482,16 +511,24 @@ class ACPConnector(ClaudeConnector):
                     if (receipt_at is not None and now - receipt_at > .2 and
                             not terminated and proc.poll() is None):
                         try:
-                            os.killpg(proc.pid, signal.SIGTERM)
-                            terminated = True
+                            with self.gate.lock, proc._waitpid_lock:
+                                self._verify_root(turn)
+                                os.killpg(proc.pid, signal.SIGTERM)
+                                terminated = True
                         except ProcessLookupError:
                             pass
-                    for key, _ in selector.select(.02):
+                    ready = selector.select(.02)
+                    # Drain queued output and finish partial records before dispatching a prompt.
+                    pending_update = self.model_mode == "config_option" and (
+                        bool(pending) or any(key.fileobj is proc.stdout for key, _ in ready))
+                    for key, _ in ready:
                         stream = key.fileobj
                         if stream is proc.stdin:
                             if not turn.outgoing:
                                 continue  # A natural receipt discarded an unsent cancel.
                             data, handle, check_running = turn.outgoing[0]
+                            if check_running and pending_update:
+                                continue
 
                             def written(sent):
                                 if handle is not None:

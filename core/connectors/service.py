@@ -390,8 +390,9 @@ class ClaudeCode(Connector):
                     continue  # the CLI drained after close() queued it: its outcome is still written
                 data = event['data']
                 if (getattr(turn, 'inbox_item_id', None) or getattr(turn, 'direct_delivery', False)) and (
-                        event['type'] == 'session.output' or data.get('kind') in ('tool_call', 'tool_result', 'usage', 'done')):
-                    # A parsed response for this input proves more than a spawned process.
+                        getattr(handle, 'prompt_sent', True) and
+                        (event['type'] == 'session.output' or data.get('kind') in ('tool_call', 'tool_result', 'usage', 'done'))):
+                    # ACP can emit final usage even when its handshake failed before writing input.
                     turn.confirm_input()
                 if event['type'] == 'session.output':
                     turn.output(data['chunk'])

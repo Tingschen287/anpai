@@ -1,7 +1,9 @@
 """Availability, configuration and external-event isolation of the production registry."""
 import ast
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import chdir
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -72,15 +74,19 @@ class ConnectorWiringTests(unittest.TestCase):
         if not (self.bin / 'ps').exists():
             (self.bin / 'ps').symlink_to('/bin/ps')
 
-    def start_native_turn(self, cli, work, text):
+    def native_session(self, cli, work):
         executor = {'cli': cli, 'model': 'test-model', 'effort': 'low'}
         bot = self.call('post_bots', {**seed.DEFAULT, 'type': 'worker', 'executors': [executor]})
-        sid = self.call('post_sessions', {'bot_id': bot['id'], 'workdir': work.name})['id']
+        return self.call('post_sessions', {'bot_id': bot['id'], 'workdir': work.name})
+
+    def start_native_turn(self, cli, work, text):
+        session = self.native_session(cli, work)
+        sid = session['id']
         lease = self.call('post_session_lease_acquire', {'holder': 'window'}, id=sid)
         headers = {'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])}
         ref = self.call('post_v1_content', {'text': text, 'media_type': 'text/plain'})
         receipt = self.call('post_sessions_id_messages', {
-            'mid': uuid.uuid4().hex, 'thread': sid, 'to': bot['id'], 'kind': 'question', 'body_ref': ref,
+            'mid': uuid.uuid4().hex, 'thread': sid, 'to': session['bot_id'], 'kind': 'question', 'body_ref': ref,
         }, headers=headers, id=sid)
         tid = receipt['turn']['id']
         handle = self.backend.connectors[cli].sessions[sid].turn
@@ -658,6 +664,75 @@ else:
                     'CODEX_HOME': '/codex', 'GROK_HOME': '/grok', 'ANPAI_SESSION': 'inherited'}
         with patch.dict(os.environ, {**allowed, **excluded}, clear=True):
             self.assertEqual(child_environment('opencode'), allowed)
+
+    def test_opencode_handshake_error_does_not_mark_an_inbox_item_delivered(self):
+        self.install_native_fixture('opencode')
+        work = self.root / 'inbox-work'
+        work.mkdir()
+        (work / 'behavior').write_text('rpc-model')
+        session = self.native_session('opencode', work)
+        inbox = self.backend.inbox
+        source = uuid.uuid4().hex
+        self.store.create_decision(source, 'fixture question', ['keep', 'skip'], 'keep')
+        self.store.answer_decision(source, 'keep', 'local', 'mac_signed')
+        inbox.start()
+        item_id = inbox.ledger.enqueue('decision_answer', source, inbox.ledger.locate(session['id']))
+        inbox.ready.set()
+
+        self.wait_for(lambda: inbox.ledger.find(session['bot_id'], 'decision_answer', source)['state']
+                      in ('blocked', 'delivered'))
+        item, = self.call('get_inbox_items', bot_id=session['bot_id'])['items']
+        self.assertEqual((item['state'], item['blocked_reason'], item['receipt']), ('blocked', 'START_UNCONFIRMED', None))
+        tid = inbox.ledger.start_intent(item_id)['turn_id']
+        self.assertEqual(self.store.get_turn(tid)['state'], 'failed')
+        events = rows(self.store, 'SELECT kind,payload FROM turn_events WHERE turn_id=?', tid)
+        self.assertTrue(any(e['kind'] == 'usage' for e in events))
+        self.assertTrue(any(json.loads(e['payload']).get('rpc_code') == -32602 for e in events))
+        self.assertFalse((work / 'delivered').exists())
+
+    def test_opencode_service_rejects_images_without_verified_support(self):
+        from core.backend import images
+        from tests.core.backend.test_images import png
+
+        self.install('opencode', '[ "$1" = "--version" ] && printf "opencode v2.6.6\\n"')
+        work = self.root / 'image-work'
+        work.mkdir()
+        session = self.native_session('opencode', work)
+        sid = session['id']
+        view = self.call('get_session_image_capability', id=sid)
+        self.assertEqual((view['state'], view['binding']['version']), ('unverified', '2.6.6'))
+        lease = self.call('post_session_lease_acquire', {'holder': 'window'}, id=sid)
+        headers = {'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])}
+        data = png(2, 3)
+        upload = self.call('post_session_image_uploads', {'media_type': 'image/png', 'total_bytes': len(data)}, id=sid)
+        self.call('put_session_image_chunk', {'data': base64.b64encode(data).decode()},
+                  id=sid, upload_id=upload['upload_id'], index='0')
+        image = self.call('post_session_image_complete', {'sha256': hashlib.sha256(data).hexdigest()},
+                          id=sid, upload_id=upload['upload_id'])['image']
+        body = {'mid': uuid.uuid4().hex, 'thread': sid, 'to': session['bot_id'], 'kind': 'question',
+                'images': [{key: image[key] for key in ('id', 'sha256')}]}
+        driver = self.backend.connectors['opencode'].driver
+        with patch.object(driver, 'send', wraps=driver.send) as native_send:
+            with self.assertRaises(APIError) as caught:
+                self.call('post_sessions_id_messages', body, headers, id=sid)
+            self.assertEqual((caught.exception.status, caught.exception.code), (409, 'IMAGE_CAPABILITY_CHANGED'))
+            self.assertEqual(rows(self.store, 'SELECT id FROM session_turns WHERE session_id=?', sid), [])
+
+            # Simulate a capability disappearing after admission. The native
+            # ImageInput must independently refuse against the real support table.
+            capability = images.capability
+
+            def changed(backend, session, *, before_turn=None):
+                if before_turn is None:
+                    return {**view, 'state': 'available', 'max_images': 1}
+                return capability(backend, session, before_turn=before_turn)
+
+            with patch.object(images, 'capability', side_effect=changed):
+                receipt = self.call('post_sessions_id_messages', body, headers, id=sid)
+            tid = receipt['turn']['id']
+            self.assertEqual(self.store.get_turn(tid)['state'], 'failed')
+            self.assertEqual(self.store.images.delivery(tid)['state'], 'rejected')
+            native_send.assert_not_called()
 
     def test_grok_effort_cannot_supply_cli_flags(self):
         definition = {**seed.DEFAULT,
