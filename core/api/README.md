@@ -22,7 +22,7 @@ HTTP 需要 bearer，Host 必须等于监听地址，Origin 如有提供必须�
 
 `GET /v1/connectors` 的 OpenAPI 契约允许不可用条目带 `unavailable_reason` 字符串。三家原生 CLI 的发现检查使用有超时和缓存的 `--version`，不调模型。保存 Bot、建 Session、派 Run 或续接遇到不可用执行器时返回 HTTP 409 和原因。续接使用旧会话锁定的 Bot 版本。
 
-`GET /v1/connectors?catalog=1` 在每个条目上追加只读模型目录：`models`（最多 2048 项，每项 `id`、`source` 为 `configured`/`bundled`、可选 `supported_efforts`）、`supported_efforts`（连接器级档位上限）和可选 `model_discovery_error`（`unsupported`、`unavailable`、`timeout`、`failed`、`invalid_output`）。`refresh=1` 隐含目录并绕过 60 秒缓存；两者只接受整数 `0`/`1`，其他值或重复参数返回 `400 INVALID_REQUEST`。不传时响应与原契约逐字段一致，`/v1/status` 不带目录字段。目录读取在账本事务外执行，不读凭据、不建会话、不调模型，隔离边界见 `core/connectors/README.md`。
+`GET /v1/connectors?catalog=1` 在每个条目上追加只读模型目录：`models`（最多 2048 项，每项 `id`、`source` 为 `configured`/`bundled`、可选 `supported_efforts`）、`supported_efforts`（连接器级档位上限）和可选 `model_discovery_error`（`unsupported`、`unavailable`、`timeout`、`failed`、`invalid_output`）。`refresh=1` 隐含目录并绕过 60 秒缓存；两者只接受精确的 `0` 或 `1`（`01`、负数、超长数字等一律拒绝），其他值或重复参数返回 `400 INVALID_REQUEST`。不传时响应与原契约逐字段一致，`/v1/status` 不带目录字段。目录读取在账本事务外执行，不读凭据、不建会话、不调模型，隔离边界见 `core/connectors/README.md`。
 
 事件源提供 `snapshot()` 和 `page(after, limit, epoch)`。快照的对象、epoch 和高水位必须来自同一事务，事件也须与对象变更同事务提交。分页必须按 seq 升序、after 排他，并对过期游标抛 `APIError(410, 'CURSOR_EXPIRED')`、未来游标抛 400。服务持续从此来源读取，衔接补拉和实时流。`MemoryEvents` 只供联调和测试，重启会换 epoch，不持久化；带 `bot` 过滤的补拉交给业务后端，未注入时返回 501。
 

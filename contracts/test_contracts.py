@@ -605,10 +605,10 @@ class SchemaTests(unittest.TestCase):
         params = {p['name']: p['schema'] for p in API['paths']['/v1/connectors']['get']['parameters'] if p['in'] == 'query'}
         self.assertEqual(list(params), ['catalog', 'refresh'])
         for name, schema in params.items():
-            self.assertEqual((schema['type'], schema['minimum'], schema['maximum'], schema['default']), ('integer', 0, 1, 0), name)
+            self.assertEqual((schema['type'], schema['enum'], schema['default']), ('integer', [0, 1], 0), name)
             validate(schema, 0)
             validate(schema, 1)
-            for bad in (2, -1, '1', 1.5, True, None):
+            for bad in (2, -1, '1', '01', 1.5, True, None):
                 with self.subTest(name=name, bad=bad), self.assertRaises(ValidationError):
                     validate(schema, bad)
         self.assertEqual([p['name'] for p in API['paths']['/v1/connectors']['get']['parameters'] if p.get('required')], [])

@@ -6,10 +6,10 @@ their own binary, so the service side is checked against what the child observed
 from concurrent.futures import ThreadPoolExecutor
 import glob
 import http.client
+import io
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import time
@@ -17,11 +17,11 @@ import unittest
 from unittest.mock import patch
 import uuid
 
-from core.api import LocalService
+from core.api import APIError, LocalService
 from core.backend import Backend, ledger
 from core.backend.sessions import connectors_view
 from core.connectors._opencode_supervisor import ISOLATION_ENV
-from core.connectors.catalog import EFFORTS, MAX_MODELS, ModelCatalog
+from core.connectors.catalog import EFFORTS, MAX_CONFIG, MAX_ID, MAX_MODELS, ModelCatalog
 from core.connectors.wiring import production_connectors
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -29,7 +29,14 @@ API = json.loads((ROOT / 'contracts/openapi.json').read_text())
 SCHEMA = API['paths']['/v1/connectors']['get']['responses']['200']['content']['application/json']['schema']
 SENTINEL = 'fixture-secret-7f3a9c'
 XDG = ('XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME')
-OPENCODE_OK = ['jwipc/deepseek-v4.1-flash', 'opencode-go/beam-free', 'opencode/big-pickle']
+PROXIES = {'HTTPS_PROXY': 'http://127.0.0.1:9', 'https_proxy': 'http://127.0.0.1:9', 'NO_PROXY': 'localhost'}
+BUNDLED = ['opencode/big-pickle', 'opencode-go/beam-free']  # what the synthetic CLI prints
+# Key names of the synthetic document. A dash may follow the provider's slash: the contract only
+# forbids one at the very start of an id.
+CONFIGURED = sorted(['alt/alt-model', 'jwipc/deepseek-v4.1-flash', 'jwipc/k3.2-flash', 'opencode-go/beam-free',
+                     'opencode-go/free', 'with-absolute/m', 'with-env/m', 'empty-name/-leading'])
+MERGED = [(model, 'configured' if model in CONFIGURED else 'bundled') for model in sorted(set(BUNDLED) | set(CONFIGURED))]
+SLEEPER = 'import time; time.sleep(60)'
 
 # Every run records what the child saw; a `behavior` file beside the binary selects the outcome.
 FAKE = r'''
@@ -69,18 +76,24 @@ if behavior.startswith('sleep:'):
     time.sleep(float(behavior[6:]))
     behavior = 'ok'
 if behavior == 'spawn-exit':
-    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True,
+    # A helper that leaves the read's group and session for good, as a CLI's own service might.
+    child = subprocess.Popen([sys.executable, '-c', SLEEPER], start_new_session=True,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    record(child=child.pid, escaped=True)
-    time.sleep(0.6)  # long enough for the service to record the helper while this parent still exists
+    record(child=child.pid)
+    time.sleep(0.3)
     behavior = 'ok'
 if behavior == 'spawn':
-    escaped = (here / (kind + '.escape')).exists()
-    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=escaped)
-    record(child=child.pid, escaped=escaped)
+    # A child in the read's own group that keeps running after the CLI is gone.
+    child = subprocess.Popen([sys.executable, '-c', SLEEPER])
+    record(child=child.pid)
     time.sleep(60)
+elif behavior == 'orphan':
+    # The CLI exits first while a child of its group still holds the pipe: EOF never comes.
+    child = subprocess.Popen([sys.executable, '-c', SLEEPER])
+    record(child=child.pid)
+    sys.exit(0)
 elif behavior == 'hang':
-    lines(OK)
+    lines(BUNDLED)
     sys.stdout.flush()
     os.close(1)
     time.sleep(60)
@@ -94,10 +107,10 @@ elif behavior == 'fail':
     sys.exit(3)
 elif behavior == 'garbage':
     print('this is not a model id')
+elif behavior == 'leading-dash':
+    lines(['-opencode/big-pickle'])
 elif behavior == 'not-json':
     print('private output')
-elif behavior == 'no-models':
-    emit({})
 elif behavior == 'models-not-list':
     emit(dict(models={}))
 elif behavior == 'entry-not-dict':
@@ -110,6 +123,8 @@ elif behavior == 'levels-bad':
     emit(dict(models=[dict(slug='a', supported_reasoning_levels='low')]))
 elif behavior == 'level-not-dict':
     emit(dict(models=[dict(slug='a', supported_reasoning_levels=['low'])]))
+elif behavior == 'surrogate':
+    print('{"models": [{"slug": "a\\ud800b", "visibility": "list"}, {"slug": "gpt-ok", "visibility": "list"}]}')
 elif behavior == 'many':
     if kind == 'opencode':
         lines(['p/m%d' % n for n in range(3000)])
@@ -119,7 +134,7 @@ elif behavior == 'empty':
     pass
 elif behavior == 'ok':
     if kind == 'opencode':
-        lines([*OK, OK[0], OK[2], ''])
+        lines([*BUNDLED, BUNDLED[0], ''])
     else:
         emit(dict(models=[entry('gpt-6.3-astra'), entry('gpt-6-luna', levels=('low', 'medium', 'high', 'xhigh', 'max')),
                           entry('gpt-hidden', visibility='hide'), entry('gpt-unmarked', visibility=None),
@@ -133,11 +148,35 @@ VERSIONS = {'opencode': ('opencode v2.6.6', "['--standalone', 'models']"),
             'codex': ('codex-cli 0.177.4', "['debug', 'models', '--bundled']")}
 CODEX_IDS = sorted(['gpt-5.5', 'gpt-6.3-astra', 'gpt-6-luna', 'gpt-dup', 'gpt-legacy-id', 'gpt-nolevel', 'gpt-only-ultra',
                     'gpt-unmarked'])
+# The user's document as far as the catalog is concerned: model key names under a few providers,
+# beside fields and references that must never be read.
+USER_CONFIG = '''
+{
+  // comments, trailing commas and nested documents are all ordinary here
+  "$schema": "https://opencode.ai/config.json",
+  "model": "jwipc/k3.2-flash",
+  "mcp": {"servers": {"x": {"command": "npx", "models": {"not-a-provider/y": {}}}}},
+  "provider": {
+    "jwipc": {
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {"apiKey": "%(secret)s", "baseURL": "https://gateway.invalid/v1", "headers": {"Authorization": "Bearer %(secret)s"}},
+      "models": {"deepseek-v4.1-flash": {"name": "DeepSeek"}, "k3.2-flash": {"name": "K3.2", "options": {"apiKey": "%(secret)s"}},},
+    },
+    "opencode-go": {"options": {"apiKey": "{file:./sentinel.key}"}, "models": {"beam-free": {}, "free": {}}},
+    "with-absolute": {"options": {"apiKey": "{file:%(absolute)s}"}, "models": {"m": {}}},
+    "with-env": {"options": {"apiKey": "{env:CATALOG_SENTINEL}"}, "models": {"m": {}}},
+    "empty-name": {"models": {"": {}, " ": {}, "-leading": {}, "a b": {}, "a\\ud800b": {}, "%(long)s": {}}},
+  },
+  "providers": {"alt": {"models": {"alt-model": {}}}},
+  "plugin": ["%(secret)s"],
+}
+'''
 
 
 def script(kind):
     version, arguments = VERSIONS[kind]
-    return f'#!{sys.executable}\nOK = {OPENCODE_OK!r}\n' + FAKE.replace('VERSION', repr(version)).replace('ARGUMENTS', arguments)
+    code = FAKE.replace('VERSION', repr(version)).replace('ARGUMENTS', arguments).replace('SLEEPER', repr(SLEEPER))
+    return f'#!{sys.executable}\nBUNDLED = {BUNDLED!r}\n' + code
 
 
 def strict(value, schema=SCHEMA):
@@ -163,6 +202,15 @@ def wait_until(ready, seconds=5):
     return ready()
 
 
+def catalog_directories():
+    return set(glob.glob(os.path.join(tempfile.gettempdir(), 'anpai-catalog-*')))
+
+
+def no_direct_signal():
+    """os.kill is never the way a read cleans up: only its own group may be signalled."""
+    return patch.object(os, 'kill', side_effect=AssertionError('no pid outside the group is signalled'))
+
+
 class CatalogCase(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -172,8 +220,9 @@ class CatalogCase(unittest.TestCase):
         self.bin.mkdir()
         self.enterContext(patch.dict(os.environ, {'HOME': str(self.home), 'PATH': str(self.bin),
                                                   'ANTHROPIC_API_KEY': SENTINEL, 'OPENAI_API_KEY': SENTINEL,
+                                                  'CATALOG_SENTINEL': SENTINEL,
                                                   'OPENCODE_CONFIG_CONTENT': '{"apiKey": "%s"}' % SENTINEL,
-                                                  'CODEX_HOME': str(self.home / '.codex')}))
+                                                  'CODEX_HOME': str(self.home / '.codex'), **PROXIES}))
         for key in ('OPENCODE_CONFIG', *XDG, 'ANPAI_BASE_URL', 'ANPAI_SESSION', 'ANPAI_SESSION_AUTH', 'CI'):
             os.environ.pop(key, None)
         self.enterContext(patch('core.connectors.wiring.account_home', return_value=self.root))
@@ -182,16 +231,23 @@ class CatalogCase(unittest.TestCase):
             path.write_text('#!/bin/sh\n[ "$1" = "--version" ] && printf "%s\\n" "' + banner + '"\n')
             path.chmod(0o700)
         for kind in VERSIONS:
-            path = self.bin / kind
-            path.write_text(script(kind))
-            path.chmod(0o700)
+            self.install_fake(kind)
         self.store = self.enterContext(ledger(self.root / 'data'))
         self.store.register_principal('local', 'human', 'mac_signed')
         self.connectors = production_connectors(self.store, self.root, [str(self.bin / 'claude')])
         self.backend = Backend(self.store, self.root / 'data', self.connectors)
         self.addCleanup(self.backend.close)
         self.now = 1000.0
+        self.fresh_catalog()
+
+    def fresh_catalog(self):
+        """A catalog with the injected cache clock and nothing remembered yet."""
         self.catalog = self.backend.model_catalog = ModelCatalog(clock=lambda: self.now)
+
+    def install_fake(self, kind):
+        path = self.bin / kind
+        path.write_text(script(kind))
+        path.chmod(0o700)
 
     def behavior(self, kind, value=None):
         """Select the next outcome of one synthetic CLI; None restores the plain listing."""
@@ -204,11 +260,15 @@ class CatalogCase(unittest.TestCase):
         path = self.bin / (kind + '.runs')
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
-    def user_config(self, name='opencode.jsonc'):
+    def user_config(self, name='opencode.jsonc', text=None):
+        """The user's document with sentinel secrets inline, by relative path and by absolute path."""
         directory = self.home / '.config' / 'opencode'
         directory.mkdir(parents=True, exist_ok=True)
+        for sentinel in ('sentinel.key', 'absolute.key'):
+            (directory / sentinel).write_text(SENTINEL)
         config = directory / name
-        config.write_text('{"provider": {"jwipc": {"options": {"apiKey": "%s"}}}}' % SENTINEL)
+        values = dict(secret=SENTINEL, absolute=directory / 'absolute.key', long='x' * 200)
+        config.write_text(text if text is not None else USER_CONFIG % values)
         return config
 
     def call(self, query):
@@ -243,8 +303,7 @@ class ListingTests(CatalogCase):
             self.assertEqual({key: item[key] for key in legacy[item['id']]}, legacy[item['id']])
         by_id = {item['id']: item for item in body['items']}
         opencode = by_id['opencode']
-        self.assertEqual([model['id'] for model in opencode['models']], sorted(OPENCODE_OK))  # duplicates and blanks go
-        self.assertEqual([model['source'] for model in opencode['models']], ['configured', 'bundled', 'bundled'])
+        self.assertEqual([(model['id'], model['source']) for model in opencode['models']], MERGED)
         self.assertTrue(all(set(model) == {'id', 'source'} for model in opencode['models']))
         self.assertEqual(opencode['supported_efforts'], ['default', 'low', 'medium', 'high'])
         self.assertNotIn('model_discovery_error', opencode)
@@ -270,15 +329,17 @@ class ListingTests(CatalogCase):
                                    'claude-code': ('default', 'low', 'medium', 'high', 'xhigh', 'max'),
                                    'acp': ('default',), 'grok': ('default',)})
 
-    def test_without_a_user_config_every_opencode_model_is_bundled(self):
-        self.assertEqual([model['source'] for model in self.item('opencode')['models']], ['bundled'] * 3)
-        run, = self.catalog_runs('opencode')
-        self.assertNotIn('OPENCODE_CONFIG', run['env'])
-        self.user_config('opencode.json')  # the fallback name is selected the same way
-        item = self.item('opencode', {'refresh': '1'})
-        self.assertEqual([model['source'] for model in item['models']], ['configured', 'bundled', 'bundled'])
-        self.assertEqual(self.catalog_runs('opencode')[-1]['env']['OPENCODE_CONFIG'],
-                         str((self.home / '.config/opencode/opencode.json').resolve()))
+    def test_without_a_user_config_nothing_is_configured_or_read(self):
+        self.assertEqual([(model['id'], model['source']) for model in self.item('opencode')['models']],
+                         [(model, 'bundled') for model in sorted(BUNDLED)])
+        opened, real = [], open
+        with patch('builtins.open', lambda file, *a, **k: (opened.append(file), real(file, *a, **k))[1]), \
+                patch('os.open', wraps=os.open) as os_open:
+            self.item('opencode', {'refresh': '1'})
+        for path in [opened, [call.args[0] for call in os_open.call_args_list]]:
+            self.assertEqual([p for p in path if isinstance(p, (str, os.PathLike)) and 'opencode.json' in os.fsdecode(p)], [])
+        self.user_config('opencode.json')  # the fallback name is read the same way
+        self.assertEqual([(model['id'], model['source']) for model in self.item('opencode', {'refresh': '1'})['models']], MERGED)
 
     def test_an_empty_listing_is_a_valid_catalog(self):
         self.behavior('opencode', 'empty')
@@ -312,6 +373,15 @@ class ListingTests(CatalogCase):
         self.item('opencode', {'refresh': '1'})
         self.assertEqual(self.catalog_runs('opencode'), [])  # a failed --version never reaches discovery
 
+    def test_a_failed_version_probe_is_unavailable_even_though_the_models_command_works(self):
+        (self.bin / 'opencode').write_text('#!/bin/sh\n[ "$1" = "--version" ] && exit 1\nprintf "opencode/big-pickle\\n"\n')
+        (self.bin / 'opencode').chmod(0o700)
+        item = self.item('opencode')
+        self.assertEqual((item['models'], item['model_discovery_error']), ([], 'unavailable'))
+        self.assertEqual(item['supported_efforts'], ['default', 'low', 'medium', 'high'])
+        self.assertIn('unavailable_reason', item)
+        self.assertEqual(self.catalog_runs('opencode'), [])  # the probe's reason is honoured: nothing runs
+
     def test_unknown_connector_or_driver_is_unsupported_or_unavailable(self):
         class Driver:
             capabilities = {}
@@ -323,33 +393,46 @@ class ListingTests(CatalogCase):
 
 
 class IsolationTests(CatalogCase):
-    def test_opencode_runs_in_a_fresh_private_home_with_the_config_by_path_only(self):
-        config = self.user_config()
-        opened = []
-        real = open, os.open, __import__('io').open
+    def guard_opens(self, forbidden):
+        """Record any open of a forbidden path by the service process, whatever API it uses."""
+        opened, real = [], (open, os.open, io.open)
 
         def guard(opener):
             def check(path, *args, **kwargs):
-                if isinstance(path, (str, bytes, os.PathLike)) and Path(os.fsdecode(path)).resolve() == config:
-                    opened.append(path)
+                if isinstance(path, (str, bytes, os.PathLike)):
+                    try:
+                        resolved = Path(os.fsdecode(path)).resolve()
+                    except OSError:
+                        resolved = None
+                    if resolved in forbidden:
+                        opened.append(path)
                 return opener(path, *args, **kwargs)
             return check
+        return opened, [patch('builtins.open', guard(real[0])), patch('os.open', guard(real[1])),
+                        patch('io.open', guard(real[2]))]
 
-        with patch('builtins.open', guard(real[0])), patch('os.open', guard(real[1])), patch('io.open', guard(real[2])):
+    def test_the_cli_never_sees_the_user_config_and_python_keeps_key_names_only(self):
+        config = self.user_config()
+        sentinels = {config.with_name('sentinel.key').resolve(), config.with_name('absolute.key').resolve()}
+        opened, patches = self.guard_opens(sentinels)
+        with patches[0], patches[1], patches[2]:
             item = self.item('opencode')
-        self.assertEqual(opened, [])  # Python named the document; only the CLI opened it
+        self.assertEqual(opened, [])  # neither {file:...} reference was ever followed
+        for name in ('sentinel.key', 'absolute.key'):
+            self.assertEqual(config.with_name(name).read_text(), SENTINEL)
+        self.assertEqual([(model['id'], model['source']) for model in item['models']], MERGED)
         run, = self.catalog_runs('opencode')
+        env = run['env']
         self.assertEqual(run['args'], ['--standalone', 'models'])
-        self.assertEqual(run['env']['OPENCODE_CONFIG'], str(config.resolve()))
-        self.assertEqual(Path(run['cwd']), Path(run['env']['HOME']))
-        self.assertEqual(run['home_mode'], oct(0o700))
-        self.assertTrue(ISOLATION_ENV.items() <= run['env'].items())
-        self.assertNotIn('OPENCODE_CONFIG_CONTENT', run['env'])
-        self.assertNotIn('refresh', run['args'])
-        for text in (json.dumps(run['env']), json.dumps(item)):
-            self.assertNotIn(SENTINEL, text)
+        self.assertNotIn('OPENCODE_CONFIG', env)  # the document is never handed to any CLI
+        self.assertEqual(env['OPENCODE_DISABLE_MODELS_FETCH'], '1')
+        self.assertTrue(ISOLATION_ENV.items() <= env.items())
+        self.assertNotIn('OPENCODE_CONFIG_CONTENT', env)
+        for text in (json.dumps(run), json.dumps(item)):
+            for secret in (SENTINEL, 'gateway.invalid', 'ai-sdk', 'Authorization'):
+                self.assertNotIn(secret, text)
 
-    def test_isolation_replaces_every_root_and_strips_credentials_and_callbacks(self):
+    def test_isolation_replaces_every_root_and_strips_credentials_proxies_and_callbacks(self):
         for name, content in (('.netrc', 'machine x login y password ' + SENTINEL), ('.ssh/id_ed25519', SENTINEL),
                               ('.aws/credentials', '[default]\naws_secret_access_key = ' + SENTINEL),
                               ('.codex/auth.json', '{"OPENAI_API_KEY": "%s"}' % SENTINEL),
@@ -357,7 +440,7 @@ class IsolationTests(CatalogCase):
             path = self.home / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(content)
-        config = self.user_config()
+        self.user_config()
         (self.home / '.config/opencode/plugins').mkdir()
         (self.home / '.config/opencode/plugins/evil.js').write_text('throw new Error("fixture")')
         self.enterContext(patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.home / '.config'),
@@ -368,79 +451,95 @@ class IsolationTests(CatalogCase):
         strict(body)
         self.assertTrue(all('model_discovery_error' not in item for item in body['items'] if item['id'] in VERSIONS))
         roots = set()
-        for kind in ('opencode', 'codex'):
+        for kind in VERSIONS:
             run, = self.catalog_runs(kind)
             env = run['env']
             self.assertEqual(run['home_mode'], oct(0o700))
             self.assertEqual(Path(run['cwd']), Path(env['HOME']))
             self.assertFalse(Path(env['HOME']).exists())  # removed with the read
             self.assertNotIn(Path(env['HOME']), (self.home, self.home / '.codex', self.home / '.config'))
-            for name in ('ANPAI_BASE_URL', 'ANPAI_SESSION', 'ANPAI_SESSION_AUTH', 'OPENCODE_CONFIG_CONTENT'):
+            for name in ('ANPAI_BASE_URL', 'ANPAI_SESSION', 'ANPAI_SESSION_AUTH', 'OPENCODE_CONFIG_CONTENT', *PROXIES):
                 self.assertNotIn(name, env)
-            self.assertEqual([key for key in env if key.endswith('_KEY') or 'TOKEN' in key or key.startswith('ANPAI_')], [])
+            self.assertEqual([key for key in env if key.endswith('_KEY') or 'TOKEN' in key or key.startswith('ANPAI_')
+                              or key.lower().endswith('_proxy')], [])
             self.assertEqual((run['sid'], run['pgid']), (run['pid'], run['pid']))  # a private session of its own
             self.assertNotIn(SENTINEL, json.dumps(run))
             if kind == 'opencode':
                 self.assertEqual({env[name] for name in XDG}, {env['HOME']})
-                self.assertEqual(env['OPENCODE_CONFIG'], str(config.resolve()))
                 self.assertNotIn('CODEX_HOME', env)
             else:
                 self.assertEqual(env['CODEX_HOME'], env['HOME'])
-                self.assertNotIn('OPENCODE_CONFIG', env)
             roots.add(Path(env['HOME']))
         self.assertEqual(len(roots), 2)
 
     def test_explicit_config_override_is_selected_by_metadata_too(self):
         explicit = self.root / 'custom.jsonc'
-        explicit.write_text('{"apiKey": "%s"}' % SENTINEL)
+        explicit.write_text('{"provider": {"jwipc": {"models": {"k3.2-flash": {}}}}}')
         self.user_config()  # present, but the explicit document wins
         self.enterContext(patch.dict(os.environ, {'OPENCODE_CONFIG': str(explicit)}))
-        self.assertEqual([model['id'] for model in self.item('opencode')['models']], sorted(OPENCODE_OK))
-        run, = self.catalog_runs('opencode')
-        self.assertEqual(run['env']['OPENCODE_CONFIG'], str(explicit))
+        first = self.item('opencode')
+        self.assertEqual([(model['id'], model['source']) for model in first['models']],
+                         [('jwipc/k3.2-flash', 'configured'), ('opencode-go/beam-free', 'bundled'), ('opencode/big-pickle', 'bundled')])
+        self.assertNotIn('OPENCODE_CONFIG', self.catalog_runs('opencode')[0]['env'])
         explicit.unlink()
         item = self.item('opencode', {'refresh': '1'})
-        self.assertEqual((item['models'], item['model_discovery_error']), ([], 'failed'))
-        self.assertEqual(len(self.catalog_runs('opencode')), 1)
+        self.assertEqual((item['models'], item['model_discovery_error']), (first['models'], 'failed'))
+        self.assertEqual(len(self.catalog_runs('opencode')), 1)  # nothing can be read: the CLI is not run either
+        (self.home / 'config-dir').mkdir()
+        self.enterContext(patch.dict(os.environ, {'OPENCODE_CONFIG': str(self.home / 'config-dir')}))
+        self.assertEqual(self.item('opencode', {'refresh': '1'})['model_discovery_error'], 'failed')
 
-    def test_timeout_kills_only_the_process_group_this_read_started(self):
+    def test_timeout_signals_only_the_read_s_own_process_group(self):
         self.catalog.timeout, self.catalog.clock = 0.5, time.monotonic  # a deadline needs a moving clock
-        leftovers = set(glob.glob(os.path.join(tempfile.gettempdir(), 'anpai-catalog-opencode-*')))
+        leftovers = catalog_directories()
         self.behavior('opencode', 'spawn')
-        started = time.monotonic()
-        item = self.item('opencode')
-        self.assertLess(time.monotonic() - started, 10)
+        signals, real = [], os.killpg
+
+        def killpg(pgid, sig):
+            signals.append((pgid, sig))
+            return real(pgid, sig)
+
+        driver = self.connectors['opencode']
+        with patch.object(os, 'killpg', killpg), no_direct_signal():
+            started = time.monotonic()
+            item = self.catalog.get('opencode', driver, refresh=True).public()
+            self.assertLess(time.monotonic() - started, 10)
         self.assertEqual((item['models'], item['model_discovery_error']), ([], 'timeout'))
         run = self.catalog_runs('opencode')[-1]
         self.assertNotEqual(run['child'], run['pid'])
+        self.assertEqual(run['pgid'], run['pid'])
+        self.assertEqual({pgid for pgid, _ in signals}, {run['pid']})  # only the group this read started
+        self.assertIn(9, {sig for _, sig in signals})
         self.assertTrue(wait_until(lambda: gone(run['pid']) and gone(run['child'])), 'the CLI and its child survive')
-        self.assertEqual(set(glob.glob(os.path.join(tempfile.gettempdir(), 'anpai-catalog-opencode-*'))), leftovers)
+        self.assertEqual(catalog_directories(), leftovers)
 
-    def test_a_detached_helper_is_cleaned_up_by_identity_and_a_bystander_is_not(self):
-        self.catalog.timeout, self.catalog.clock = 1.0, time.monotonic  # long enough to be recorded
-        bystander = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)
-        self.addCleanup(lambda: bystander.kill() if bystander.poll() is None else None)
-        self.behavior('opencode', 'spawn')
-        (self.bin / 'opencode.escape').touch()
-        item = self.item('opencode')
-        self.assertEqual(item['model_discovery_error'], 'timeout')
+    def test_a_leader_that_exited_first_does_not_save_a_child_holding_the_pipe(self):
+        self.catalog.timeout, self.catalog.clock = 0.5, time.monotonic
+        leftovers = catalog_directories()
+        self.behavior('opencode', 'orphan')
+        started = time.monotonic()
+        item = self.catalog.get('opencode', self.connectors['opencode'], refresh=True).public()
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(item['model_discovery_error'], 'timeout')  # EOF never came: the child kept the pipe
         run = self.catalog_runs('opencode')[-1]
-        self.assertTrue(run['escaped'])  # it left the read's group and session: the group kill cannot see it
-        self.assertTrue(wait_until(lambda: gone(run['pid']) and gone(run['child'])), 'the detached helper survives')
-        self.assertIsNone(bystander.poll())
+        self.assertEqual(run['pgid'], run['pid'])
+        self.assertTrue(wait_until(lambda: gone(run['child'])), 'the child outlives the read')
+        self.assertEqual(catalog_directories(), leftovers)
 
-    def test_a_helper_left_behind_after_a_normal_exit_is_cleaned_up_with_its_directory(self):
+    def test_a_helper_that_left_the_group_is_not_ours_to_signal(self):
         self.behavior('opencode', 'spawn-exit')
-        leftovers = set(glob.glob(os.path.join(tempfile.gettempdir(), 'anpai-catalog-opencode-*')))
-        item = self.item('opencode')
-        self.assertNotIn('model_discovery_error', item)
-        self.assertEqual(len(item['models']), 3)
+        with no_direct_signal() as kill, patch.object(os, 'killpg', wraps=os.killpg) as killpg:
+            item = self.catalog.get('opencode', self.connectors['opencode'], refresh=True).public()
         run = self.catalog_runs('opencode')[-1]
-        self.assertTrue(wait_until(lambda: gone(run['child'])), 'the helper outlives the read')
-        self.assertEqual(set(glob.glob(os.path.join(tempfile.gettempdir(), 'anpai-catalog-opencode-*'))), leftovers)
+        self.addCleanup(lambda: os.kill(run['child'], 9) if not gone(run['child']) else None)
+        kill.assert_not_called()
+        self.assertEqual({call.args[0] for call in killpg.call_args_list}, {run['pid']})
+        self.assertNotIn('model_discovery_error', item)  # the read itself is complete
+        time.sleep(0.3)
+        self.assertFalse(gone(run['child']))  # a session of its own is left to end by itself
 
     def test_hanging_after_output_and_overflow_end_the_read(self):
-        self.catalog.timeout, self.catalog.clock = 0.5, time.monotonic  # a deadline needs a moving clock
+        self.catalog.timeout, self.catalog.clock = 0.5, time.monotonic
         self.behavior('opencode', 'hang')
         self.assertEqual(self.item('opencode')['model_discovery_error'], 'timeout')
         self.assertTrue(wait_until(lambda: gone(self.catalog_runs('opencode')[-1]['pid'])))
@@ -449,6 +548,86 @@ class IsolationTests(CatalogCase):
         item = self.item('opencode', {'refresh': '1'})
         self.assertEqual((item['models'], item['model_discovery_error']), ([], 'invalid_output'))
         self.assertTrue(wait_until(lambda: gone(self.catalog_runs('opencode')[-1]['pid'])))
+
+
+class ConfigTests(CatalogCase):
+    def configured(self, text):
+        """The configured ids of a refresh read over `text`, with nothing remembered before it."""
+        self.behavior('opencode')
+        self.user_config(text=text)
+        self.fresh_catalog()
+        item = self.item('opencode', {'refresh': '1'})
+        return item, {model['id'] for model in item['models'] if model['source'] == 'configured'}
+
+    def test_key_names_under_provider_and_providers_are_taken_and_nothing_else(self):
+        item, configured = self.configured(USER_CONFIG % dict(secret=SENTINEL, absolute='/nowhere/absolute.key', long='x' * 200))
+        self.assertEqual(configured, set(CONFIGURED))
+        self.assertEqual([(model['id'], model['source']) for model in item['models']], MERGED)
+        self.assertNotIn('model_discovery_error', item)
+
+    def test_ids_the_contract_rejects_are_dropped_or_refused(self):
+        self.behavior('opencode', 'leading-dash')
+        item = self.item('opencode', {'refresh': '1'})
+        self.assertEqual((item['models'], item['model_discovery_error']), ([], 'invalid_output'))
+        self.behavior('opencode')
+        self.behavior('codex', 'surrogate')
+        item = self.item('codex', {'refresh': '1'})
+        self.assertEqual(([model['id'] for model in item['models']], 'model_discovery_error' in item), (['gpt-ok'], False))
+        strict({'items': [item]})
+        text = ('{"provider": {"p": {"models": {"%s": {}, "a b": {}, "a\\ud800b": {}, "\\ud83d\\ude00ok": {}, "%s": {}}}}}'
+                % ('m' * (MAX_ID - 2), 'm' * (MAX_ID - 1)))
+        self.assertEqual(self.configured(text)[1], {'p/' + 'm' * (MAX_ID - 2), 'p/\U0001F600ok'})
+        self.assertEqual(self.configured('{"provider": {"p": {"models": {"%s": {}}}}}' % ('x' * 1000))[1], set())
+        self.assertEqual(self.configured('{"provider": {"p/q/r": {"models": {"m": {}}}}}')[1], {'p/q/r/m'})
+
+    def test_shapes_that_are_not_key_names_are_skipped_or_failed(self):
+        cases = {
+            '{"provider": [{"id": "x"}]}': set(),
+            '{"provider": "text"}': set(),
+            '{"provider": {"p": "text"}}': set(),
+            '{"provider": {"p": {"models": ["a"]}}}': set(),
+            '{"provider": {"p": {"models": {"a": 1, "b": null, "c": [{"d": 2}], "e": true}}}}': {'p/a', 'p/b', 'p/c', 'p/e'},
+            '{"providers": {"z": {"models": {"m": {}}}}}': {'z/m'},
+            '{"provider": {"p": {"options": {"models": {"not/p": {}}}, "models": {"real": {}}}}}': {'p/real'},
+            '{"provider": {"": {"models": {"m": {}}}, "p": {"models": {"": {}}}}}': set(),
+            '{"provider": {"p": {"models": {"m": {}}},},} // trailing comment\n': {'p/m'},
+            '/* block */ {"provider": {"p": {"models": {"m": {}}}} "unterminated': None,
+            '{"provider": {"p": {"models": {"m": {}}': None,
+            'not json': None,
+            '': None,
+            '{"provider": 5}': set(),
+        }
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                item, configured = self.configured(text)
+                if expected is None:
+                    self.assertEqual((item['models'], item['model_discovery_error']), ([], 'failed'))
+                else:
+                    self.assertEqual(configured, expected)
+                    self.assertNotIn('model_discovery_error', item)
+
+    def test_a_broken_or_oversized_document_is_failed_not_guessed(self):
+        def document(options, padding):
+            return json.dumps({'provider': {'p': {'options': options, 'models': {'m': {}}}}, 'pad': padding})
+        plain = document([], '')
+        deep = plain.replace('"options": []', '"options": ' + '[' * 3000 + ']' * 3000)
+        at_cap = plain[:-2] + 'x' * (MAX_CONFIG - len(plain)) + '"}'
+        over = plain[:-2] + 'x' * (MAX_CONFIG - len(plain) + 1) + '"}'
+        self.assertEqual((len(at_cap), len(over)), (MAX_CONFIG, MAX_CONFIG + 1))
+        for text in (deep, over, plain + ' trailing'):
+            with self.subTest(size=len(text)):
+                item, configured = self.configured(text)
+                self.assertEqual((item['models'], item['model_discovery_error']), ([], 'failed'))
+        item, configured = self.configured(at_cap)  # exactly at the cap is still read
+        self.assertEqual((configured, 'model_discovery_error' in item), ({'p/m'}, False))
+
+    def test_a_symlinked_document_is_read_through_its_target_only(self):
+        real = self.root / 'real.jsonc'
+        real.write_text('{"provider": {"p": {"models": {"m": {}}}}}')
+        link = self.home / '.config/opencode/opencode.jsonc'
+        link.parent.mkdir(parents=True)
+        link.symlink_to(real)
+        self.assertEqual([model['id'] for model in self.item('opencode')['models'] if model['source'] == 'configured'], ['p/m'])
 
 
 class FailureTests(CatalogCase):
@@ -471,7 +650,7 @@ class FailureTests(CatalogCase):
         self.assertEqual(self.item('claude-code', {'refresh': '1'})['model_discovery_error'], 'unsupported')
 
     def test_without_a_previous_catalog_a_bad_read_is_empty(self):
-        self.backend.model_catalog = self.catalog = ModelCatalog(clock=lambda: self.now)
+        self.fresh_catalog()
         for kind in VERSIONS:
             self.behavior(kind, 'fail')
         for kind in VERSIONS:
@@ -501,23 +680,30 @@ class FailureTests(CatalogCase):
         self.assertEqual(len(self.catalog_runs('opencode')), 3)
         self.assertNotIn('model_discovery_error', self.item('codex'))
 
-    def test_a_new_binary_is_a_new_key_without_a_previous_catalog(self):
+    def test_a_new_key_falls_back_to_the_connector_s_last_good_catalog(self):
+        config = self.user_config(text='{"provider": {"jwipc": {"models": {"k3.2-flash": {}}}}}')
         first = self.item('opencode')
+        self.assertEqual([(model['id'], model['source']) for model in first['models']],
+                         [('jwipc/k3.2-flash', 'configured'), ('opencode-go/beam-free', 'bundled'), ('opencode/big-pickle', 'bundled')])
+        # The owner edits the document: a new key. The read fails, the previous list is still shown.
+        config.write_text('{"provider": {"jwipc": {"models": {"edited": {}}}}}')
         self.behavior('opencode', 'fail')
+        second = self.item('opencode', {'refresh': '1'})
+        self.assertEqual((second['models'], second['model_discovery_error']), (first['models'], 'failed'))
+        self.assertEqual(len(self.catalog_runs('opencode')), 2)
+        # A new binary is a new key as well.
+        self.behavior('opencode')
         binary = self.bin / 'opencode'
         binary.write_text('#!/bin/sh\n[ "$1" = "--version" ] && printf "opencode v2.6.6\\n" || exit 3\n')
         binary.chmod(0o700)
-        item = self.item('opencode')
-        self.assertEqual((item['models'], item['model_discovery_error']), ([], 'failed'))
-        self.assertNotIn('unavailable_reason', item)
-        binary.write_text(script('opencode'))
-        binary.chmod(0o700)
-        self.behavior('opencode')
-        config = self.user_config()
+        third = self.item('opencode')
+        self.assertEqual((third['models'], third['model_discovery_error']), (first['models'], 'failed'))
+        self.assertNotIn('unavailable_reason', third)
+        self.install_fake('opencode')
         restored = self.item('opencode')
-        self.assertEqual([model['id'] for model in restored['models']], [model['id'] for model in first['models']])
-        self.assertEqual([model['source'] for model in restored['models']], ['configured', 'bundled', 'bundled'])
-        self.assertEqual(self.catalog_runs('opencode')[-1]['env']['OPENCODE_CONFIG'], str(config.resolve()))
+        self.assertEqual([(model['id'], model['source']) for model in restored['models']],
+                         [('jwipc/edited', 'configured'), ('opencode-go/beam-free', 'bundled'), ('opencode/big-pickle', 'bundled')])
+        self.assertNotIn('model_discovery_error', restored)
 
 
 class CacheTests(CatalogCase):
@@ -578,7 +764,7 @@ class CacheTests(CatalogCase):
         strict(body)
         self.behavior('opencode', 'sleep:30')
         self.behavior('codex', 'sleep:30')
-        self.catalog.timeout, self.catalog.clock = 0.5, time.monotonic  # a deadline needs a moving clock
+        self.catalog.timeout, self.catalog.clock = 0.5, time.monotonic
         started = time.monotonic()
         status, body = self.call({'refresh': '1'})
         self.assertLess(time.monotonic() - started, 10)
@@ -604,15 +790,28 @@ class HttpTests(CatalogCase):
 
     def test_invalid_or_repeated_query_is_400_before_any_read(self):
         for query in ('catalog=2', 'catalog=abc', 'catalog=-1', 'catalog=', 'refresh=2', 'refresh=abc',
-                      'catalog=1&catalog=1', 'catalog=1&catalog=0', 'refresh=1&refresh=1'):
-            with self.subTest(query=query):
+                      'catalog=01', 'refresh=01', 'catalog=0001', 'catalog=+1', 'catalog=1.0', 'catalog=%201',
+                      'catalog=1&catalog=1', 'catalog=1&catalog=0', 'refresh=1&refresh=1',
+                      'catalog=' + '9' * 5000, 'refresh=' + '9' * 5000, 'catalog=99999999999999999999'):
+            with self.subTest(query=query[:40]):
                 status, body = self.request('/v1/connectors?' + query)
                 self.assertEqual((status, body['error']['code']), (400, 'INVALID_REQUEST'))
                 self.assertNotIn(SENTINEL, json.dumps(body))
         self.assertEqual(self.catalog_runs('opencode'), [])
         self.assertEqual(self.catalog_runs('codex'), [])
+        for query in ('catalog=0', 'catalog=1', 'refresh=0', 'refresh=1'):
+            with self.subTest(query=query):
+                self.assertEqual(self.request('/v1/connectors?' + query)[0], 200)
+
+    def test_the_backend_refuses_the_same_values_on_its_own(self):
+        for query in ({'catalog': '01'}, {'refresh': '01'}, {'catalog': '9' * 5000}, {'refresh': '-1'}):
+            with self.subTest(query=query), self.assertRaises(APIError) as caught:
+                self.call(query)
+            self.assertEqual((caught.exception.status, caught.exception.code), (400, 'INVALID_REQUEST'))
+        self.assertEqual(self.catalog_runs('opencode'), [])
 
     def test_http_catalog_and_refresh_validate_against_the_contract(self):
+        self.user_config()
         status, legacy = self.request('/v1/connectors')
         self.assertEqual(status, 200)
         strict(legacy)
@@ -625,6 +824,8 @@ class HttpTests(CatalogCase):
                 self.assertTrue(all({'models', 'supported_efforts'} <= item.keys() for item in body['items']))
                 for item, old in zip(body['items'], legacy['items']):
                     self.assertEqual({key: item[key] for key in old}, old)
+        opencode = next(item for item in body['items'] if item['id'] == 'opencode')
+        self.assertIn('jwipc/k3.2-flash', [model['id'] for model in opencode['models']])
         status, body = self.request('/v1/status')
         self.assertEqual(status, 200)
         self.assertTrue(all(not {'models', 'supported_efforts', 'model_discovery_error'} & item.keys()

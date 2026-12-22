@@ -1174,6 +1174,8 @@ def get_connectors(backend, params, query, body, headers):
     Discovery runs outside the ledger transaction. Independent CLIs are read side by side, each
     cold read bounded by its own timeout, so the listing never waits the sum of them.
     """
+    if any(query.get(name) not in (None, '0', '1') for name in ('catalog', 'refresh')):
+        raise APIError(400, 'INVALID_REQUEST')  # the transport already refused it; the contract holds here too
     items = connectors_view(backend, include_reason=True)
     refresh = query.get('refresh') == '1'
     if not refresh and query.get('catalog') != '1':

@@ -1,22 +1,23 @@
 """Read-only model catalogs behind GET /v1/connectors?catalog=1.
 
-Discovery never opens a credential and never touches the ledger. OpenCode and Codex each run
-one fixed read-only command in a fresh private directory that replaces HOME and every config
-root. Python only names the user's opencode.jsonc/json by file metadata and lets the CLI read
-that file itself. Raw stdout and stderr stay inside this module: only validated model ids,
-the effort ceilings and a fixed error code leave it.
-
-Each read also records the processes below its CLI while that CLI runs. OpenCode 2.6.6 answers
-`--standalone models` through a `serve --stdio` helper that detaches into a session of its own and
-keeps writing caches under the isolated HOME after the CLI exits; a timeout kills the read's
-process group, and whatever was recorded below the CLI is cleaned up once the read is over.
+Discovery never hands a credential to anyone and never touches the ledger. OpenCode and Codex
+each run one fixed read-only command in a fresh private directory that replaces HOME and every
+config root, without proxy settings and without the user's configuration. The models a user
+configured in OpenCode are added from the key names of their opencode.jsonc/json alone: a
+restricted JSONC reader keeps `provider.<id>.models.<model>` and scans past every value, so an
+inline key or a `{file:...}` reference is never read, kept or reported. Raw stdout and stderr
+stay inside this module: only validated model ids, the effort ceilings and a fixed error code
+leave it. Cleanup signals the read's own process group and nothing else.
 """
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 import os
 import re
 import selectors
+import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import threading
@@ -25,23 +26,24 @@ from pathlib import Path
 
 from ._environment import child_environment
 from ._opencode_supervisor import ISOLATION_ENV, _identity, _Refused, _user_config
-from .claude import ClaudeConnector, _process_key
 from .codex import EFFORTS as CODEX_EFFORTS
 from .service import EFFORTS as CLAUDE_EFFORTS
 from .wiring import OPENCODE_EFFORTS
 
 TTL = 60
-TIMEOUT = 10  # a cold `opencode --standalone models` read takes about 4 s on a real machine
+TIMEOUT = 10  # a cold `opencode --standalone models` read takes about 1.3 s on a real machine
 MAX_OUTPUT = 2 * 1024 * 1024
-FAMILY_INTERVAL = 0.25  # seconds between recordings of the processes below a running CLI
-GRACE = 0.5  # seconds a helper the CLI left behind gets to exit on its own
 MAX_MODELS = 2048
 MAX_ID = 160
+MAX_CONFIG = 512 * 1024  # bytes of the user's opencode.jsonc/json read for key names
+MAX_TOKEN = 6 * MAX_ID  # raw bytes of one JSON key: every character written as a \u escape
 MAX_ENTRIES = 64
 EFFORT_ORDER = ('default', 'low', 'medium', 'high', 'xhigh', 'max')
-BUNDLED_PROVIDERS = frozenset({'opencode', 'opencode-go'})
 ROOTS = ('HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME')
-_ID = re.compile(r'[^\s\x00-\x1f\x7f-\x9f\ufeff]+')
+NETWORK_ENV = frozenset({'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy',
+                         'all_proxy', 'no_proxy', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS'})
+FETCH_DISABLE = {'OPENCODE_DISABLE_MODELS_FETCH': '1'}
+_ID = re.compile(r'[^\s\x00-\x1f\x7f-\x9f\ud800-\udfff\ufeff]+')
 _EFFORT = re.compile(r'[a-z][a-z0-9_-]{0,23}')
 
 
@@ -98,7 +100,32 @@ class Catalog:
 
 
 def _model_id(value):
-    return type(value) is str and 1 <= len(value) <= MAX_ID and _ID.fullmatch(value) is not None
+    """The contract's id: 1..160 characters, no whitespace, control character or lone surrogate,
+    and no leading dash."""
+    return (type(value) is str and 1 <= len(value) <= MAX_ID and not value.startswith('-')
+            and _ID.fullmatch(value) is not None)
+
+
+def _ordered_models(found):
+    return tuple(sorted(found, key=lambda model: model.id))[:MAX_MODELS]
+
+
+def parse_opencode(output):
+    """One bundled model id per line of `opencode --standalone models`."""
+    try:
+        text = output.decode('utf-8')
+    except UnicodeDecodeError:
+        raise _DiscoveryError('invalid_output') from None
+    found = set()
+    for line in text.split('\n'):
+        if line.endswith('\r'):
+            line = line[:-1]
+        if not line:
+            continue
+        if not _model_id(line):
+            raise _DiscoveryError('invalid_output')
+        found.add(Model(line, 'bundled', None))
+    return _ordered_models(found)
 
 
 def _unique_fields(pairs):
@@ -108,33 +135,21 @@ def _unique_fields(pairs):
     return result
 
 
-def parse_opencode(output, *, configured):
-    """One model id per line. The provider before the first slash decides the source."""
-    found = {}
-    for line in output.decode('utf-8').split('\n'):
-        if line.endswith('\r'):
-            line = line[:-1]
-        if not line:
-            continue
-        if not _model_id(line):
-            raise _DiscoveryError('invalid_output')
-        bundled = line.split('/', 1)[0] in BUNDLED_PROVIDERS
-        found.setdefault(line, Model(line, 'bundled' if bundled or not configured else 'configured', None))
-    return tuple(sorted(found.values(), key=lambda model: model.id))[:MAX_MODELS]
-
-
 def parse_codex(output):
     """`codex debug models --bundled`: keep listable entries, intersect their reasoning levels."""
-    data = json.loads(output, object_pairs_hook=_unique_fields)
-    if not isinstance(data, dict) or not isinstance(data.get('models'), list):
-        raise ValueError('no models array')
+    try:
+        data = json.loads(output, object_pairs_hook=_unique_fields)
+        if not isinstance(data, dict) or not isinstance(data.get('models'), list):
+            raise ValueError('no models array')
+    except (ValueError, TypeError, RecursionError):
+        raise _DiscoveryError('invalid_output') from None
     found = {}
     for item in data['models']:
         if not isinstance(item, dict):
-            raise ValueError('invalid entry')
+            raise _DiscoveryError('invalid_output')
         visibility = item.get('visibility')
         if visibility is not None and type(visibility) is not str:
-            raise ValueError('invalid visibility')
+            raise _DiscoveryError('invalid_output')
         if visibility is not None and visibility != 'list':
             continue
         model_id = item.get('slug') if item.get('slug') is not None else item.get('id')
@@ -146,10 +161,245 @@ def parse_codex(output):
         else:
             if not isinstance(levels, list) or not all(
                     isinstance(level, dict) and type(level.get('effort')) is str for level in levels):
-                raise ValueError('invalid reasoning levels')
+                raise _DiscoveryError('invalid_output')
             efforts = _ordered(level['effort'] for level in levels if level['effort'] in CODEX_EFFORTS)
         found.setdefault(model_id, Model(model_id, 'bundled', efforts))
-    return tuple(sorted(found.values(), key=lambda model: model.id))[:MAX_MODELS]
+    return _ordered_models(found.values())
+
+
+class _Jsonc:
+    """A one-pass JSONC reader that keeps only the key names it is asked for.
+
+    A value is scanned past, never stored: a string is located by its quotes and dropped, so
+    neither an inline key nor a `{file:...}` or `{env:...}` reference is ever read or kept.
+    """
+
+    def __init__(self, data):
+        self.data, self.pos = data, 0
+
+    def ws(self):
+        data, end = self.data, len(self.data)
+        while self.pos < end:
+            if data[self.pos] in b' \t\r\n':
+                self.pos += 1
+            elif data.startswith(b'//', self.pos):
+                stop = data.find(b'\n', self.pos)
+                self.pos = end if stop < 0 else stop + 1
+            elif data.startswith(b'/*', self.pos):
+                stop = data.find(b'*/', self.pos + 2)
+                if stop < 0:
+                    raise ValueError('unterminated comment')
+                self.pos = stop + 2
+            else:
+                return
+
+    def take(self, byte):
+        if self.pos < len(self.data) and self.data[self.pos] == byte:
+            self.pos += 1
+            return True
+        return False
+
+    def expect(self, byte):
+        if not self.take(byte):
+            raise ValueError('unexpected character')
+
+    def string(self, limit):
+        """The raw contents of the string at `pos`, or None past `limit` bytes (scanned to its end all the same)."""
+        self.expect(0x22)
+        data, start = self.data, self.pos
+        while self.pos < len(data):
+            byte = data[self.pos]
+            if byte == 0x5C:
+                self.pos += 2
+            elif byte == 0x22:
+                raw = data[start:self.pos]
+                self.pos += 1
+                return raw if len(raw) <= limit else None
+            else:
+                self.pos += 1
+        raise ValueError('unterminated string')
+
+    def key(self, limit=MAX_TOKEN):
+        """A decoded object key, or None for one too long or not decodable; its value is skipped alike."""
+        raw = self.string(limit)
+        if raw is None:
+            return None
+        try:
+            return json.loads(b'"' + raw + b'"')
+        except ValueError:
+            return None
+
+    def skip(self):
+        """Scan past any value without keeping any of it."""
+        self.ws()
+        if self.pos >= len(self.data):
+            raise ValueError('missing value')
+        byte = self.data[self.pos]
+        if byte == 0x22:
+            self.string(0)
+        elif byte in (0x7B, 0x5B):
+            self.pos += 1
+            closing = 0x7D if byte == 0x7B else 0x5D
+            while True:
+                self.ws()
+                if self.take(closing):
+                    return
+                if self.take(0x2C):
+                    continue
+                if byte == 0x7B:
+                    self.string(MAX_CONFIG)
+                    self.ws()
+                    self.expect(0x3A)
+                self.skip()
+        elif byte in b'-0123456789':
+            while self.pos < len(self.data) and self.data[self.pos] in b'+-.eE0123456789':
+                self.pos += 1
+        else:
+            for literal in (b'true', b'false', b'null'):
+                if self.data.startswith(literal, self.pos):
+                    self.pos += len(literal)
+                    return
+            raise ValueError('unexpected value')
+
+
+def _models(reader, provider, found):
+    reader.ws()
+    if not reader.take(0x7B):
+        reader.skip()
+        return
+    while True:
+        reader.ws()
+        if reader.take(0x7D):
+            return
+        model = reader.key()
+        reader.ws()
+        reader.expect(0x3A)
+        reader.skip()
+        if model:
+            candidate = provider + '/' + model
+            if _model_id(candidate):
+                found.add(candidate)
+        reader.ws()
+        if reader.take(0x2C):
+            continue
+        reader.expect(0x7D)
+        return
+
+
+def _provider(reader, provider, found):
+    reader.ws()
+    if not reader.take(0x7B):
+        reader.skip()
+        return
+    while True:
+        reader.ws()
+        if reader.take(0x7D):
+            return
+        # `models` is the only field read; options, apiKey, headers, mcp, plugin, instructions,
+        # command, agent and anything else are skipped without their values being kept.
+        key = reader.key(16)
+        reader.ws()
+        reader.expect(0x3A)
+        if key == 'models':
+            _models(reader, provider, found)
+        else:
+            reader.skip()
+        reader.ws()
+        if reader.take(0x2C):
+            continue
+        reader.expect(0x7D)
+        return
+
+
+def _providers(reader, found):
+    reader.ws()
+    if not reader.take(0x7B):
+        reader.skip()
+        return
+    while True:
+        reader.ws()
+        if reader.take(0x7D):
+            return
+        provider = reader.key()
+        reader.ws()
+        reader.expect(0x3A)
+        if provider:
+            _provider(reader, provider, found)
+        else:
+            reader.skip()
+        reader.ws()
+        if reader.take(0x2C):
+            continue
+        reader.expect(0x7D)
+        return
+
+
+def _model_keys(data):
+    """Key names at provider.<id>.models.<model>, or providers.<id>.models.<model>, of a JSONC document."""
+    reader = _Jsonc(data)
+    reader.ws()
+    reader.expect(0x7B)
+    found = set()
+    while True:
+        reader.ws()
+        if reader.take(0x7D):
+            break
+        key = reader.key(16)  # only two short fixed names navigate; every other field is skipped unread
+        reader.ws()
+        reader.expect(0x3A)
+        if key in ('provider', 'providers'):
+            _providers(reader, found)
+        else:
+            reader.skip()
+        reader.ws()
+        if not reader.take(0x2C):
+            reader.ws()
+            reader.expect(0x7D)
+            break
+    reader.ws()
+    if reader.pos != len(data):
+        raise ValueError('trailing content')  # the whole document was read, or nothing is taken from it
+    return found
+
+
+def configured_models(path):
+    """Ids of the models the user configured, from the key names of `path` alone.
+
+    The document is opened once, through O_NOFOLLOW, as a regular file of at most 512 KiB.
+    Values are never kept and `{file:...}` references are never followed, so an inline key or a
+    referenced secret is neither read nor reported.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0)
+                     | getattr(os, 'O_CLOEXEC', 0))
+    except OSError:
+        raise _DiscoveryError('failed') from None
+    try:
+        info = os.fstat(fd)
+        chunks, total = [], 0
+        if stat.S_ISREG(info.st_mode) and info.st_size <= MAX_CONFIG:
+            while total <= MAX_CONFIG:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                chunks.append(chunk)
+        if not stat.S_ISREG(info.st_mode) or total > MAX_CONFIG:
+            raise _DiscoveryError('failed')
+    finally:
+        os.close(fd)
+    try:
+        return _model_keys(b''.join(chunks))
+    except (ValueError, IndexError, RecursionError):
+        raise _DiscoveryError('failed') from None
+
+
+def _merge(bundled, configured):
+    """The bundled list plus the configured ids; an id in both stays configured."""
+    models = {model.id: model for model in bundled}
+    for model_id in sorted(configured):
+        models[model_id] = Model(model_id, 'configured', None)
+    return tuple(models[key] for key in sorted(models))[:MAX_MODELS]
 
 
 def _read(stream, limit, deadline, clock):
@@ -180,91 +430,43 @@ def _read(stream, limit, deadline, clock):
         stream.close()
 
 
-def _stop(proc):
-    """Kill the process group this call created if it still runs, then reap the child.
+def _kill_group(pgid):
+    """SIGKILL the one process group this read created; a group that already emptied is the end state."""
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        pass
 
-    The child was started in its own session and has not been reaped, so its pid still names
-    that group and nothing else.
+
+def _group_gone(pgid):
+    try:
+        os.killpg(pgid, 0)
+    except OSError:
+        return True
+    return False
+
+
+def _stop(proc):
+    """Kill the process group this call created, then reap the CLI and wait for the group to go.
+
+    The CLI was started in a session of its own, so its pid is the group id and nothing else
+    is in that group. The signal goes out first: while the CLI is unreaped that id cannot belong
+    to anyone else, and a member that outlives it (a child still holding the pipe) is reached
+    all the same. No process outside this group is ever signalled.
     """
-    if proc.poll() is None:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
     if proc.stdout is not None and not proc.stdout.closed:
         proc.stdout.close()
+    _kill_group(proc.pid)
     try:
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
         pass
+    deadline = time.monotonic() + 3
+    while not _group_gone(proc.pid) and time.monotonic() < deadline:
+        time.sleep(0.02)
 
 
-class _Family:
-    """The processes below one read's CLI, recorded while that CLI is still alive.
-
-    `opencode --standalone models` starts `serve --stdio`, which calls setsid and keeps working
-    under the isolated HOME after the CLI exits. Such a helper is in no group or session of ours
-    by then, so each descendant's kernel identity is recorded while it still has a parent in
-    the tree; afterwards only a process with the same pid, start time and uid is a target. A helper
-    that appears and is orphaned between two recordings is never seen, like in turn stops.
-    """
-
-    def __init__(self, root):
-        self.root, self.members, self.done = root, {}, threading.Event()
-
-    def watch(self):
-        while not self.done.is_set():
-            try:
-                self.snapshot()
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-                pass  # a process vanished or the table could not be read just now; the next pass may
-            self.done.wait(FAMILY_INTERVAL)
-
-    def snapshot(self):
-        table = ClaudeConnector._process_table()
-        if not table:
-            return
-        family = {self.root}
-        while True:
-            grown = {pid for pid, entry in table.items() if entry[0] in family} - family
-            if not grown:
-                break
-            family |= grown
-        for pid in family - {self.root} - set(self.members):
-            try:
-                self.members[pid] = _process_key(ClaudeConnector._process_info(pid))
-            except (ProcessLookupError, OSError, ValueError):
-                pass  # already gone: nothing left to clean up
-
-    def alive(self):
-        alive = []
-        for pid, anchor in list(self.members.items()):
-            try:
-                info = ClaudeConnector._process_info(pid)
-            except (ProcessLookupError, OSError, ValueError):
-                continue  # gone, or not verifiable: never a target
-            if _process_key(info) == anchor:
-                alive.append(pid)
-        return alive
-
-    def finish(self, grace):
-        """Give the recorded helpers a moment to exit on their own, then kill the rest and wait."""
-        def settle(deadline):
-            alive = self.alive()
-            while alive and time.monotonic() < deadline:
-                time.sleep(0.05)
-                alive = self.alive()
-            return alive
-
-        for pid in settle(time.monotonic() + grace):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
-        settle(time.monotonic() + 2)
-
-
-def run(argv, *, env, cwd, timeout, limit, clock, grace):
+def run(argv, *, env, cwd, timeout, limit, clock):
     """Run one fixed read-only command; return at most `limit` bytes of stdout. stderr is never read."""
     try:
         proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -273,12 +475,6 @@ def run(argv, *, env, cwd, timeout, limit, clock, grace):
         raise _DiscoveryError('unavailable') from None
     except (OSError, ValueError, subprocess.SubprocessError):
         raise _DiscoveryError('failed') from None
-    family = _Family(proc.pid)
-    try:
-        watcher = threading.Thread(target=family.watch, daemon=True, name='anpai-catalog-family')
-        watcher.start()
-    except RuntimeError:
-        watcher = None  # no thread to record helpers; the read itself still runs
     deadline = clock() + timeout
     try:
         output = _read(proc.stdout, limit, deadline, clock)
@@ -288,21 +484,36 @@ def run(argv, *, env, cwd, timeout, limit, clock, grace):
             raise _DiscoveryError('timeout') from None
     finally:
         _stop(proc)
-        family.done.set()
-        if watcher is not None:
-            watcher.join(timeout=FAMILY_INTERVAL + 5)
-        try:
-            family.finish(grace)
-        except Exception:  # noqa: BLE001 - cleanup never decides the read's outcome
-            pass
     if status:
         raise _DiscoveryError('failed')
     return output
 
 
+@contextmanager
+def _private_directory(prefix):
+    """A fresh 0o700 directory for one read, removed afterwards.
+
+    A straggler's very last write can make the removal race; a few short retries cover it, and a
+    directory that still cannot be removed is left to the system's temporary cleanup rather
+    than failing the read. No process outside the read's own group is signalled for it.
+    """
+    name = tempfile.mkdtemp(prefix=prefix)
+    try:
+        yield Path(name).resolve(strict=True)
+    finally:
+        for attempt in range(6):
+            try:
+                shutil.rmtree(name)
+                break
+            except OSError:
+                time.sleep(0.1 * (attempt + 1))
+
+
 def _isolated(cli, root, **overrides):
-    """The CLI's allowlisted runtime variables, with HOME and every config root inside `root`."""
-    return {**child_environment(cli), **dict.fromkeys(ROOTS, str(root)), **overrides}
+    """The CLI's runtime variables without proxy or certificate settings, with HOME and every
+    config root inside `root`."""
+    runtime = {name: value for name, value in child_environment(cli).items() if name not in NETWORK_ENV}
+    return {**runtime, **dict.fromkeys(ROOTS, str(root)), **overrides}
 
 
 class _OpenCode:
@@ -311,7 +522,7 @@ class _OpenCode:
 
     @staticmethod
     def config(env):
-        """The user's config document by metadata only; the CLI reads it, Python never does."""
+        """The user's config document by metadata only; it is never handed to the CLI."""
         try:
             return _user_config(env)
         except (_Refused, OSError, RuntimeError, TypeError, ValueError):
@@ -319,19 +530,15 @@ class _OpenCode:
 
     @classmethod
     def models(cls, executable, config, options):
-        try:
-            # A fresh private directory is the HOME, every XDG root and the working directory.
-            with tempfile.TemporaryDirectory(prefix='anpai-catalog-opencode-', ignore_cleanup_errors=True) as name:
-                root = Path(name).resolve(strict=True)
-                overrides = {**ISOLATION_ENV}
-                if config is not None:
-                    overrides['OPENCODE_CONFIG'] = str(config[0])
-                output = run((str(executable), *cls.arguments), env=_isolated(cls.cli, root, **overrides),
-                             cwd=root, timeout=options.timeout, limit=options.limit, clock=options.clock,
-                             grace=options.grace)
-            return parse_opencode(output, configured=config is not None)
-        except (ValueError, RecursionError):
-            raise _DiscoveryError('invalid_output') from None
+        # A. The CLI sees an empty HOME and nothing of the user's: no config, no proxy, no fetch.
+        with _private_directory('anpai-catalog-opencode-') as root:
+            output = run((str(executable), *cls.arguments),
+                         env=_isolated(cls.cli, root, **ISOLATION_ENV, **FETCH_DISABLE),
+                         cwd=root, timeout=options.timeout, limit=options.limit, clock=options.clock)
+        bundled = parse_opencode(output)
+        # B. Only key names leave the user's document, read here and by nobody else.
+        configured = configured_models(config[0]) if config is not None else ()
+        return _merge(bundled, configured)
 
 
 class _Codex:
@@ -344,27 +551,24 @@ class _Codex:
 
     @classmethod
     def models(cls, executable, config, options):
-        try:
-            with tempfile.TemporaryDirectory(prefix='anpai-catalog-codex-', ignore_cleanup_errors=True) as name:
-                root = Path(name).resolve(strict=True)
-                output = run((str(executable), *cls.arguments), env=_isolated(cls.cli, root, CODEX_HOME=str(root)),
-                             cwd=root, timeout=options.timeout, limit=options.limit, clock=options.clock,
-                             grace=options.grace)
-            return parse_codex(output)
-        except (ValueError, RecursionError):
-            raise _DiscoveryError('invalid_output') from None
+        with _private_directory('anpai-catalog-codex-') as root:
+            output = run((str(executable), *cls.arguments), env=_isolated(cls.cli, root, CODEX_HOME=str(root)),
+                         cwd=root, timeout=options.timeout, limit=options.limit, clock=options.clock)
+        return parse_codex(output)
 
 
 PROBES = {'opencode': _OpenCode, 'codex': _Codex}
 
 
 def _command(driver):
-    """The absolute executable the connector's own CLIProbe verified; no second resolver."""
+    """The absolute executable the connector's own CLIProbe resolved, with that probe's reason.
+
+    A failed `--version` still names the binary; the reason beside it means no read may run.
+    """
     launch = getattr(getattr(driver, 'probe', None), 'launch_info', None)
     if launch is None:
         return None, 'no version probe'
-    command, reason = launch()[:2]
-    return (command, reason) if command else (None, reason)
+    return launch()[:2]
 
 
 class _Flight:
@@ -383,16 +587,17 @@ class ModelCatalog:
     """Cached catalogs keyed by (cli, binary identity, config metadata identity).
 
     Concurrent requests for one key share a single read. `refresh` skips the cache but still
-    joins a read in flight. A failed read returns the last good models of that key with the
-    error beside them. Nothing here holds the ledger or writes a log.
+    joins a read in flight. A failed read returns the last good models of that key, or else of
+    that connector, with the error beside them. Nothing here holds the ledger or writes a log.
     """
 
-    def __init__(self, *, clock=time.monotonic, ttl=TTL, timeout=TIMEOUT, limit=MAX_OUTPUT, grace=GRACE):
-        self.clock, self.ttl, self.timeout, self.limit, self.grace = clock, ttl, timeout, limit, grace
+    def __init__(self, *, clock=time.monotonic, ttl=TTL, timeout=TIMEOUT, limit=MAX_OUTPUT):
+        self.clock, self.ttl, self.timeout, self.limit = clock, ttl, timeout, limit
         self.lock = threading.Lock()
-        self.cached = {}     # key -> (expires, Catalog)
-        self.last_good = {}  # key -> tuple[Model, ...] from the last successful read
-        self.flights = {}    # key -> _Flight
+        self.cached = {}      # key -> (expires, Catalog)
+        self.last_good = {}   # key -> tuple[Model, ...] from the last successful read of that key
+        self.last_by_cli = {}  # cli -> tuple[Model, ...] from the last successful read of that connector
+        self.flights = {}     # key -> _Flight
 
     def public(self, cli, driver, *, refresh=False):
         return self.get(cli, driver, refresh=refresh).public()
@@ -402,8 +607,8 @@ class ModelCatalog:
         probe = PROBES.get(cli)
         if probe is None:
             return Catalog((), efforts, 'unsupported')
-        command, _ = _command(driver)
-        if command is None:
+        command, reason = _command(driver)
+        if reason or not command:
             return Catalog((), efforts, 'unavailable')
         try:
             binary = _identity(Path(command[0]))
@@ -412,7 +617,11 @@ class ModelCatalog:
         try:
             config = probe.config(child_environment(cli))
         except _DiscoveryError as exc:
-            return Catalog((), efforts, exc.code)
+            # The document cannot be named (an explicit path is gone or not a file): the connector's
+            # last good list is still the best answer, with the reason beside it.
+            with self.lock:
+                previous = self.last_by_cli.get(cli, ())
+            return Catalog(previous, efforts, exc.code)
         key = (cli, binary, config)
         with self.lock:
             cached = self.cached.get(key)
@@ -423,7 +632,7 @@ class ModelCatalog:
             if owner:
                 flight = self.flights[key] = _Flight()
         if not owner:
-            if not flight.done.wait(self.timeout + self.grace + 20):
+            if not flight.done.wait(self.timeout + 10):
                 return Catalog((), efforts, 'timeout')
             return flight.result
         catalog = Catalog((), efforts, 'failed')
@@ -437,7 +646,8 @@ class ModelCatalog:
         return catalog
 
     def _discover(self, cli, probe, executable, key):
-        efforts, previous = EFFORTS[cli], self.last_good.get(key, ())
+        efforts = EFFORTS[cli]
+        previous = self.last_good.get(key) or self.last_by_cli.get(cli, ())
         try:
             models = probe.models(executable, key[2], self)
         except _DiscoveryError as exc:
@@ -446,8 +656,9 @@ class ModelCatalog:
             catalog = Catalog(previous, efforts, 'failed')
         else:
             with self.lock:
-                self.last_good[key] = models
+                self.last_good[key] = self.last_by_cli[cli] = models
                 _prune(self.last_good)
+                _prune(self.last_by_cli)
             catalog = Catalog(models, efforts, None)
         with self.lock:
             self.cached[key] = (self.clock() + self.ttl, catalog)
