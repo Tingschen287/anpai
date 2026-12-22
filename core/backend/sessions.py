@@ -1,4 +1,5 @@
 """Sessions, turns, messages, content and input leases; CLI drivers plug in via Connector."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -1167,6 +1168,25 @@ def connectors_view(backend, *, include_reason=False):
     return items
 
 
+def get_connectors(backend, params, query, body, headers):
+    """The legacy listing is unchanged; catalog=1 or refresh=1 adds the read-only model catalog.
+
+    Discovery runs outside the ledger transaction. Independent CLIs are read side by side, each
+    cold read bounded by its own timeout, so the listing never waits the sum of them.
+    """
+    if any(query.get(name) not in (None, '0', '1') for name in ('catalog', 'refresh')):
+        raise APIError(400, 'INVALID_REQUEST')  # the transport already refused it; the contract holds here too
+    items = connectors_view(backend, include_reason=True)
+    refresh = query.get('refresh') == '1'
+    if not refresh and query.get('catalog') != '1':
+        return 200, {'items': items}
+    catalog, connectors = backend.model_catalog, backend.connectors
+    with ThreadPoolExecutor(max_workers=min(4, max(1, len(items)))) as pool:
+        fields = list(pool.map(lambda item: catalog.public(item['id'], connectors[item['id']], refresh=refresh),
+                               items))
+    return 200, {'items': [{**item, **extra} for item, extra in zip(items, fields)]}
+
+
 def sessions_index(backend, params, query, body, headers):
     caller(headers)
     return listing(backend.store, 'sessions', query,
@@ -1253,7 +1273,7 @@ OPERATIONS = {
                                              'plugins': [pid for pid in backend.m3.host.connections
                                                          if backend.m3.host.status(pid)['state'] == 'running'],
                                              'tripped': backend.quota.global_tripped()}),
-    'get_connectors': lambda backend, *_: (200, {'items': connectors_view(backend, include_reason=True)}),
+    'get_connectors': get_connectors,
     'get_supervisor_capability': supervisor_capability,
     'post_v1_content': post_content,
     'get_v1_content_sha256': get_content,

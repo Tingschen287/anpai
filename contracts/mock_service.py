@@ -70,7 +70,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             for param in operation['parameters']:
                 if param['in'] == 'query':
-                    raw = parse_qs(url.query).get(param['name'], [None])[0]
+                    flag = param['name'] in ('catalog', 'refresh')
+                    raw = parse_qs(url.query, keep_blank_values=flag).get(param['name'], [None])[0]
+                    if flag and raw is not None and raw not in ('0', '1'):
+                        return self.respond(400, error('INVALID_REQUEST'))
                     if raw is not None:
                         validate(param['schema'], int(raw) if param['schema'].get('type') == 'integer' else raw)
                 elif param['in'] == 'header' and param.get('required'):

@@ -79,6 +79,7 @@ class Backend:
     generation) -> owner id for resume, both inside the ledger transaction; without it
     human-only operations stay closed. identities issues ANPAI_SESSION per started session;
     callback holds the common variables a CLI child needs to reach this service.
+    model_catalog caches the read-only model catalogs of GET /v1/connectors?catalog=1.
     """
     local_principal = LOCAL  # decisions.py: the bearer holder answers only with a signed proof
     probe = None  # fault hooks at commit boundaries; set only by core.testing in test mode
@@ -103,6 +104,8 @@ class Backend:
         self.owner_reviews = OwnerReviewLedger(store)
         self.m3 = M3Runtime(self, m3_config or {})
         self.intake, self.quota, self.action_gate = self.m3.intake, self.m3.quota, self.m3.action_gate
+        from core.connectors.catalog import ModelCatalog
+        self.model_catalog = ModelCatalog()
         self.operations, self._startup = {}, []
         loaders = {'decisions': lambda s: s.list_decisions()}
         for module in discover():
