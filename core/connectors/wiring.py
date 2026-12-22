@@ -21,6 +21,10 @@ from .service import CLIProbe, ClaudeCode, start_pump, workspace_directory
 
 
 OPENCODE_EFFORTS = frozenset({'low', 'medium', 'high', 'default'})
+# Long real work must not die on a 5-minute wall clock. Production keeps a one-hour
+# ceiling and only reaps a turn after 15 minutes without any child output.
+PRODUCTION_TURN_TIMEOUT = 3600
+PRODUCTION_IDLE_TIMEOUT = 900
 
 
 def _search_directories(directory):
@@ -236,17 +240,25 @@ def production_connectors(store, workspace, claude_command):
     return {
         'claude-code': ClaudeCode(store, workspace, command=claude_command,
                                  default_triage=default_triage,
-                                 allowed_tools=('Bash(anpai:*)',), check_executable=True),
+                                 allowed_tools=('Bash(anpai:*)',), check_executable=True,
+                                 turn_timeout=PRODUCTION_TURN_TIMEOUT,
+                                 idle_timeout=PRODUCTION_IDLE_TIMEOUT),
         'acp': NativeCLI('acp', 'kimi', ACPConnector(LeaseGate(store.lease_status),
-                        model='kimi-code/kimi-for-coding'), workspace, directory='.kimi-code/bin',
+                        model='kimi-code/kimi-for-coding',
+                        turn_timeout=PRODUCTION_TURN_TIMEOUT,
+                        idle_timeout=PRODUCTION_IDLE_TIMEOUT), workspace, directory='.kimi-code/bin',
                          persist_native=store.bind_native_session),
-        'codex': NativeCLI('codex', 'codex', CodexConnector(LeaseGate(store.lease_status)),
+        'codex': NativeCLI('codex', 'codex', CodexConnector(
+                          LeaseGate(store.lease_status), turn_timeout=PRODUCTION_TURN_TIMEOUT,
+                          idle_timeout=PRODUCTION_IDLE_TIMEOUT),
                           workspace, directory='.local/bin', persist_native=store.bind_native_session),
         'grok': NativeCLI('grok', 'grok', GrokConnector(GrokLeaseGate(store.lease_status),
-                         model='grok-4.7'), workspace, directory='.grok/bin',
+                         model='grok-4.7', turn_timeout=PRODUCTION_TURN_TIMEOUT,
+                         idle_timeout=PRODUCTION_IDLE_TIMEOUT), workspace, directory='.grok/bin',
                           persist_native=store.bind_native_session),
         'opencode': NativeCLI('opencode', 'opencode', ACPConnector(
             LeaseGate(store.lease_status), command=('opencode',), model='jwipc/deepseek-v4.1-flash',
+            turn_timeout=PRODUCTION_TURN_TIMEOUT, idle_timeout=PRODUCTION_IDLE_TIMEOUT,
             resource_namespace='opencode', env_cli='opencode', model_mode='config_option',
             mode_id='build', supported_efforts=OPENCODE_EFFORTS,
             capabilities=dict(resume=True, stream_json=True, interrupt=True, usage=True,
