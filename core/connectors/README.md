@@ -34,6 +34,31 @@ OpenCode 用 `opencode acp` 启动。新建与续接均通过 ACP 确认模型�
 - 本轮回调传入 `ANPAI_BASE_URL`、`ANPAI_SESSION`、`ANPAI_SESSION_AUTH=1`、`ANPAI_PYTHON` 和前置 `bin/` 的 `PATH`。外部事件会话和版本探测没有回调。CLI 用同一个会话值填 HTTP bearer 和 `X-Anpai-Session`，仅可访问服务允许的会话接口。普通执行者可查本会话状态，并按会话 trust 发起或查询自己的决定。审查会话可按原资源权限读取任务、Run 和 Review 历史，并提交 Review。写入决定或 Review 时，锁定版本和当前 Bot 的 trust 都须为 owner。主管按已有能力白名单。窗口令牌文件路径仅供窗口客户端使用。
 - Claude 只支持 `HOME` 下原有的默认登录；启动环境设置 `CLAUDE_CONFIG_DIR`、环境认证、替代认证提供方或自定义网关变量时，启动前以固定错误拒绝，不剥离变量后回退到默认账号。其他 CLI 的白名单同样不含密钥变量。
 
+## 模型目录
+
+`catalog.ModelCatalog` 为 `GET /v1/connectors?catalog=1` 提供只读目录，账本零改动、不建会话、不调模型。首版只实装两家能证明零密钥读取的探测，其余返回空列表和后端已验证的档位上限。
+
+| 连接器 | 探测 | `models` | 连接器级 `supported_efforts` | `model_discovery_error` |
+| --- | --- | --- | --- | --- |
+| `opencode` | 固定命令 `opencode --standalone models`，不传 `--refresh`，不连现有后台服务，不调用 `session/new` | `opencode/`、`opencode-go/` 标 `bundled`；存在用户配置时其余前缀标 `configured` | `default`、`low`、`medium`、`high`（复用 `OPENCODE_EFFORTS`） | 无 |
+| `codex` | 空隔离 `HOME` 下 `codex debug models --bundled` | 只保留 `visibility == "list"` 或未标记的项，投影 `slug`/`id`，全标 `bundled`；模型级档位取上游 `supported_reasoning_levels` 与 `CODEX_EFFORTS` 的交集，`ultra`、`persistent` 不透传 | `low`、`medium`、`high`、`xhigh`、`max` | 无 |
+| `claude-code` | 没有独立只读列表 | 空 | `default`、`low`、`medium`、`high`、`xhigh`、`max` | `unsupported` |
+| `acp`（Kimi）、`grok` | 现有目录命令会读可能含密钥的本机配置，首版不启用 | 空 | `default` | `unsupported` |
+
+「本机已配置」只表示模型出现在无凭据配置里，「CLI 自带」表示随二进制提供；账号能否调用仍取决于登录、订阅、网关和模型本身。
+
+### 隔离边界
+
+- 每次读取新建 `0o700` 临时目录，同时作为 `HOME`、`XDG_CONFIG_HOME`、`XDG_DATA_HOME`、`XDG_CACHE_HOME`、`XDG_STATE_HOME` 和工作目录，Codex 另把 `CODEX_HOME` 指向它。子进程环境只含上文的运行白名单（含代理变量）和 `ISOLATION_ENV`（全部 `OPENCODE_DISABLE_*`）；真实 HOME 下的凭据文件、环境里的密钥变量、`ANPAI_*` 回调变量和 `OPENCODE_CONFIG_CONTENT` 都到不了子进程。
+- OpenCode 只经 `_user_config(env)` 按文件元数据定位用户 `opencode.jsonc`/`opencode.json`（或显式 `OPENCODE_CONFIG`），把路径作为 `OPENCODE_CONFIG` 交给 CLI，Python 不打开该文件。定位失败返回 `failed`，不回退成只列自带模型。
+- 可执行文件复用连接器自己的 `CLIProbe` 解析和版本探测；`--version` 失败或找不到时不做目录读取，返回 `unavailable`。
+- stdout 最多读 2 MiB，条目上限 2048（去重排序后截断），stderr 从不读取。解析异常返回 `invalid_output`，非零退出返回 `failed`。原始输出不进日志、API 报错详情或数据库。
+- 每个连接器冷读超时 10 秒（真机 `opencode --standalone models` 约 4 秒）。超时杀本次拉起的进程组。读取期间另按父子链记录 CLI 下属进程的身份（pid、启动时间、uid），读取结束后宽限 0.5 秒，仍存活的按记录的精确 PID 清理。OpenCode 2.6.6 的 `--standalone models` 会 setsid 一个 `serve --stdio` 助手，CLI 退出后它仍往隔离 HOME 写缓存，靠这一步收干净。两次记录之间出现并被孤儿化的进程看不到，与轮次停稳的盲区相同。
+
+### 缓存与并发
+
+缓存键为 `(cli, 可执行文件指纹, 配置文件元数据指纹)`，内存缓存 60 秒，时钟可注入。同键并发请求合并为一次读取；`refresh=1` 绕过缓存，但仍与并发刷新合并。读取失败且该键曾有成功结果时，返回上次的 `models` 并附本次 `model_discovery_error`，前端据此显示「刷新失败，仍显示上次列表」。多个连接器的读取并发执行，各受自己的超时约束。
+
 ## 接口
 
 ```python
