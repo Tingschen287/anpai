@@ -34,6 +34,23 @@ OpenCode 用 `opencode acp` 启动。新建与续接均通过 ACP 确认模型�
 - 本轮回调传入 `ANPAI_BASE_URL`、`ANPAI_SESSION`、`ANPAI_SESSION_AUTH=1`、`ANPAI_PYTHON` 和前置 `bin/` 的 `PATH`。外部事件会话和版本探测没有回调。CLI 用同一个会话值填 HTTP bearer 和 `X-Anpai-Session`，仅可访问服务允许的会话接口。普通执行者可查本会话状态，并按会话 trust 发起或查询自己的决定。审查会话可按原资源权限读取任务、Run 和 Review 历史，并提交 Review。写入决定或 Review 时，锁定版本和当前 Bot 的 trust 都须为 owner。主管按已有能力白名单。窗口令牌文件路径仅供窗口客户端使用。
 - Claude 只支持 `HOME` 下原有的默认登录；启动环境设置 `CLAUDE_CONFIG_DIR`、环境认证、替代认证提供方或自定义网关变量时，启动前以固定错误拒绝，不剥离变量后回退到默认账号。其他 CLI 的白名单同样不含密钥变量。
 
+## 轮次超时：活跃重置的空闲超时与总墙钟上限
+
+四个连接器（`ClaudeConnector`、`ACPConnector`、`CodexConnector`、`GrokConnector`）把「无输出空闲超时」与「总墙钟上限」拆开：
+
+- `turn_timeout` 是单轮总墙钟上限，生产默认 3600 秒（1 小时）。
+- `idle_timeout` 是无输出空闲超时，生产默认 900 秒（15 分钟）。子进程每收到非空 stdout/stderr 字节，
+  或每解析到一条有效 JSON-RPC / stream 事件（text、tool_call、tool_result、usage、心跳帧等），
+  空闲计时都从该时刻重新开始（`turn.last_activity`）。
+- 超时判定为 `now - last_activity > idle_timeout or now - started > turn_timeout`；失败码沿用原约定：
+  未收到回执记 `receipt_timeout`，已收到回执仍在排空记 `drain_timeout`，随后按根身份核验强杀并回收进程组。
+- 显式传入的 `turn_timeout` 仍严格生效；未显式传 `idle_timeout` 时取 `min(turn_timeout, 900)`，
+  所以传入短 `turn_timeout`（例如单测里的 0.5 秒）的调用方行为与改动前完全一致。
+- `wiring.production_connectors` 显式接线 `turn_timeout=3600, idle_timeout=900`。
+
+持续输出 tool_call / tool_result 的长任务（例如 10 分钟、20 分钟的代码合并加测试）不再在 5 分钟时被误杀；
+真正僵死、连续 15 分钟没有任何输出的任务仍会被安全终止并回收。
+
 ## 接口
 
 ```python

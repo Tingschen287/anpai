@@ -284,7 +284,9 @@ class ProcessLifecycle:
         chunk = os.read(stream.fileno(), 65536)
         if not chunk:
             selector.unregister(stream)
-        elif stream is turn.process.stdout:
+            return
+        turn.last_activity = time.monotonic()  # Any child output resets the idle clock.
+        if stream is turn.process.stdout:
             pending.extend(chunk)
             while (newline := pending.find(b"\n")) != -1:
                 if newline > 1024 * 1024:

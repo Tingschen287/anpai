@@ -35,6 +35,33 @@ EXTERNAL_SYSTEM_PROMPT = (
 )
 
 
+DEFAULT_TURN_TIMEOUT = 3600
+DEFAULT_IDLE_TIMEOUT = 900
+
+
+class IdleTimeout:
+    """Activity-reset idle timeout beside the wall-clock turn cap.
+
+    `turn_timeout` stays the hard wall-clock ceiling for one turn. `idle_timeout`
+    only fires when the child produced no output at all for that long, so a long
+    task that keeps streaming text, tool calls, tool results, usage or heartbeat
+    frames is never killed mid-flight. An explicit `idle_timeout` wins; otherwise
+    it follows `min(turn_timeout, 900)`, so a caller that pins a short
+    `turn_timeout` keeps the previous single-timeout behaviour.
+    """
+
+    @property
+    def idle_timeout(self):
+        explicit = getattr(self, "_idle_timeout", None)
+        return min(self.turn_timeout, DEFAULT_IDLE_TIMEOUT) if explicit is None else explicit
+
+    @idle_timeout.setter
+    def idle_timeout(self, value):
+        if value is not None and value <= 0:
+            raise ValueError("positive idle timeout required")
+        self._idle_timeout = value
+
+
 class ConnectorError(RuntimeError):
     def __init__(self, code, reason=None):
         super().__init__(code)
@@ -253,6 +280,7 @@ class Turn:
     images: object | None = field(default=None, repr=False)
     image_write_started: bool = False
     codex_timing: CodexTiming | None = field(default=None, repr=False)
+    last_activity: float | None = None  # monotonic stamp of the last child output or event
 
     def read(self, timeout=None):
         """One consumer; yields {type,data}. Service adds durable epoch/seq."""
@@ -276,7 +304,7 @@ class Connector(Protocol):
                confirmed=False, stop_verified=False) -> Session: ...
 
 
-class ClaudeConnector:
+class ClaudeConnector(IdleTimeout):
     image_input = True
     external_isolation = "none"  # The service adapter enforces the event workdir and origin.
     external_tools = EXTERNAL_TOOLS
@@ -287,12 +315,13 @@ class ClaudeConnector:
                         service_lease_required=True)
 
     def __init__(self, gate, *, command=("claude",), model=None, allowed_tools=(),
-                 turn_timeout=300, cancel_timeout=10):
+                 turn_timeout=DEFAULT_TURN_TIMEOUT, cancel_timeout=10, idle_timeout=None):
         if turn_timeout <= 0 or cancel_timeout <= 0 or not command:
             raise ValueError("positive timeouts and command required")
         self.gate, self.command, self.model = gate, tuple(command), model
         self.allowed_tools = tuple(allowed_tools)
         self.turn_timeout, self.cancel_timeout = turn_timeout, cancel_timeout
+        self.idle_timeout = idle_timeout
 
     def start(self, session_id, workdir, *, lease_id, generation, principal):
         with self.gate.hold(session_id, lease_id, generation, principal) as resource:
@@ -919,6 +948,7 @@ class ClaudeConnector:
         proc, pending, streamed = turn.process, bytearray(), set()
         sent = 0
         started = time.monotonic()
+        turn.last_activity = started
         failure = None
         cleaned = False
         cleanup_time = 0.0
@@ -960,9 +990,10 @@ class ClaudeConnector:
                                              args=(tuple(detached),), daemon=True).start()
                         break
                     now = time.monotonic()
-                    if now - started > self.turn_timeout or (
+                    if (now - started > self.turn_timeout or
+                            now - turn.last_activity > self.idle_timeout or (
                             turn.cancel_at is not None and
-                            now - turn.cancel_at - cleanup_time > self.cancel_timeout):
+                            now - turn.cancel_at - cleanup_time > self.cancel_timeout)):
                         failure = "receipt_timeout" if not turn.result_seen else "drain_timeout"
                         break
                     for key, _ in selector.select(.05):
@@ -993,6 +1024,7 @@ class ClaudeConnector:
                         if not chunk:
                             selector.unregister(stream)
                             continue
+                        turn.last_activity = time.monotonic()  # Any child output resets the idle clock.
                         if stream is proc.stderr:
                             continue  # Drain but never log raw diagnostics/credentials.
                         pending.extend(chunk)
@@ -1004,6 +1036,7 @@ class ClaudeConnector:
                             if line.strip():
                                 with self.gate.lock:
                                     self._map(turn, json.loads(line), streamed)
+                                turn.last_activity = time.monotonic()
                         if len(pending) > 1024 * 1024:
                             raise ValueError("oversize record")
                 if pending.strip() and not failure:

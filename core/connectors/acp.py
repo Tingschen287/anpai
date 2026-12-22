@@ -20,6 +20,7 @@ from ._native import confirm_native
 from ._opencode_supervisor import restricted_launch
 from ._process import ProcessLifecycle, _process_key
 from .claude import ClaudeConnector, ConnectorError, Session, Turn
+from .claude import DEFAULT_TURN_TIMEOUT
 
 
 LIMIT = 1024 * 1024
@@ -65,7 +66,8 @@ class ACPConnector(ClaudeConnector):
                         service_lease_required=True)
 
     def __init__(self, gate, *, command=("kimi",), model=None,
-                 turn_timeout=300, cancel_timeout=10, resource_namespace="kimi",
+                 turn_timeout=DEFAULT_TURN_TIMEOUT, cancel_timeout=10, idle_timeout=None,
+                 resource_namespace="kimi",
                  env_cli="acp", model_mode="argv", mode_id="default",
                  supported_efforts=frozenset(), capabilities=None):
         if (not command or not isinstance(model, str) or not model or
@@ -76,6 +78,7 @@ class ACPConnector(ClaudeConnector):
             raise ValueError("unsupported ACP model configuration")
         self.gate, self.command, self.model = gate, tuple(command), model
         self.turn_timeout, self.cancel_timeout = turn_timeout, cancel_timeout
+        self.idle_timeout = idle_timeout
         self.resource_namespace, self.env_cli = resource_namespace, env_cli
         self.model_mode, self.mode_id = model_mode, mode_id
         self.supported_efforts = supported_efforts
@@ -496,6 +499,7 @@ class ACPConnector(ClaudeConnector):
     def _run(self, turn, text, model, lease_id, generation, principal):
         proc, pending, failure = turn.process, bytearray(), None
         started, receipt_at, terminated = time.monotonic(), None, False
+        turn.last_activity = started
         try:
             self._request(turn, 1, "initialize", dict(protocolVersion=1, clientCapabilities={},
                           clientInfo=dict(name="anpai", version="1")))
@@ -514,6 +518,7 @@ class ACPConnector(ClaudeConnector):
                     if not chunk:
                         selector.unregister(proc.stdout)
                         return False
+                    turn.last_activity = time.monotonic()  # Any child output resets the idle clock.
                     pending.extend(chunk)
                     while b"\n" in pending:
                         line, _, rest = pending.partition(b"\n")
@@ -523,6 +528,7 @@ class ACPConnector(ClaudeConnector):
                         if line.strip():
                             with self.gate.lock:
                                 self._map(turn, json.loads(line), text, model, lease_id, generation, principal)
+                            turn.last_activity = time.monotonic()
                     if len(pending) > LIMIT:
                         raise ValueError("oversize record")
                     return True
@@ -540,6 +546,7 @@ class ACPConnector(ClaudeConnector):
                                 now - turn.cancel_at > self.cancel_timeout and not turn.cancel_bytes):
                             self._cancel_refused(turn, "CONFLICT")
                         if (now - started > self.turn_timeout or
+                                now - turn.last_activity > self.idle_timeout or
                                 (not turn.result_seen and turn.cancel_at is not None and
                                  now - turn.cancel_at > self.cancel_timeout)):
                             failure = "receipt_timeout"
@@ -589,7 +596,8 @@ class ACPConnector(ClaudeConnector):
                                 # Notifications can arrive after select reports stdin writable.
                                 while (not turn.result_seen and proc.stdout in selector.get_map()
                                        and read_stdout()):
-                                    if time.monotonic() - started > self.turn_timeout:
+                                    if (time.monotonic() - started > self.turn_timeout or
+                                            time.monotonic() - turn.last_activity > self.idle_timeout):
                                         raise ConnectorError("receipt_timeout")
                                 if turn.result_seen:
                                     if turn.outgoing and turn.outgoing[0] is frame:
@@ -615,8 +623,11 @@ class ACPConnector(ClaudeConnector):
                                 turn.outgoing.popleft()
                             continue
                         # Drain stderr without recording credentials.
-                        if not os.read(stream.fileno(), 65536):
+                        chunk = os.read(stream.fileno(), 65536)
+                        if not chunk:
                             selector.unregister(stream)
+                        else:
+                            turn.last_activity = time.monotonic()
                 if pending.strip():
                     raise ValueError("truncated JSON-RPC record")
         except ConnectorError as error:
