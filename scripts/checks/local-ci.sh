@@ -196,7 +196,7 @@ run_smoke() {
 printf '%s\n' 'local-ci fixture 1.0'
 FIXTURE
   chmod +x "$fixtures/cli-fixture"
-  for cli in claude codex grok kimi; do
+  for cli in claude codex grok kimi opencode; do
     ln -s cli-fixture "$fixtures/$cli"
   done
   export PATH="$fixtures:$PATH"
@@ -213,6 +213,7 @@ for cli, directory in (
     ("codex", ".local/bin"),
     ("grok", ".grok/bin"),
     ("kimi", ".kimi-code/bin"),
+    ("opencode", ".opencode/bin"),
 ):
     command = (_command(cli, directory)[0] if cli == "claude"
                else CLIProbe(cli, cli, _search_directories(directory))._find()[0])

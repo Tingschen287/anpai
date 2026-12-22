@@ -33,7 +33,7 @@ BLOCKING = """SELECT t.id, t.state,
 FROM session_turns t JOIN session_input_resources l ON l.session_id=t.session_id
 WHERE l.resource_id=? AND t.state IN ('running','cancel_pending','unknown')"""
 PROCESS_AUDIT = ('@anpai-process', 'INTERNAL', '/turns/process')
-NATIVE_STOP_PROOF = frozenset({'acp', 'codex', 'grok'})
+NATIVE_STOP_PROOF = frozenset({'acp', 'codex', 'grok', 'opencode'})
 FOREVER = '9999-12-31T23:59:59Z'
 INTERRUPT_AUDIT = '@anpai-interrupt'
 TIMING_FIELDS = ('ended_at', 'duration_ms', 'duration_source')
@@ -1038,7 +1038,7 @@ def _native_stop_verified(backend, turn_id, cli):
         return True
     if payload.get('process_group_stopped') is not True or payload.get('cleanup_error') is not None:
         return False
-    if cli != 'acp':
+    if cli not in ('acp', 'opencode'):
         return True
     # Older ACP records only checked the process group. Require the original
     # private session identity recorded by the stricter stop verifier.
@@ -1158,8 +1158,9 @@ def connectors_view(backend, *, include_reason=False):
     for cli, driver in sorted(backend.connectors.items()):
         reason = connector_unavailable(driver, cli)
         capabilities = {} if reason else driver.capabilities
+        public = {key: capabilities.get(key, default) for key, default in CAPABILITIES.items()}
         item = {'id': cli, 'version': getattr(driver, 'version', None),
-                'capabilities': {**CAPABILITIES, **capabilities, 'service_lease_required': True}}
+                'capabilities': {**public, 'service_lease_required': True}}
         if reason and include_reason:
             item['unavailable_reason'] = reason
         items.append(item)

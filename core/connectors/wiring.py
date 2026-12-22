@@ -16,6 +16,9 @@ from .policy import account_home
 from .service import CLIProbe, ClaudeCode, start_pump, workspace_directory
 
 
+OPENCODE_EFFORTS = frozenset({'low', 'medium', 'high', 'default'})
+
+
 def _search_directories(directory):
     return (*os.environ.get('PATH', os.defpath).split(os.pathsep), str(account_home() / directory),
             '/opt/homebrew/bin', '/usr/local/bin')
@@ -53,6 +56,11 @@ class NativeCLI(Connector):
             return 'acp does not support reasoning overrides; use effort "default"'
         if self.cli == 'codex' and effort not in CODEX_EFFORTS:
             return 'codex requires a supported reasoning effort'
+        if self.cli == 'opencode':
+            if effort not in OPENCODE_EFFORTS:
+                return 'opencode requires a supported reasoning effort'
+            if executor.get('reasoning'):
+                return 'opencode does not support reasoning overrides'
         if self.cli == 'grok' and (not effort or effort.startswith('-') or any(ch.isspace() for ch in effort)):
             return 'grok requires a reasoning effort value'
 
@@ -157,7 +165,7 @@ class NativeCLI(Connector):
             if current.drained.is_set():
                 raise InterruptNotDispatched('CONFLICT')
             try:
-                require_delivery = self.cli == 'acp' and getattr(turn, 'require_interrupt_delivery', False)
+                require_delivery = self.cli in ('acp', 'opencode') and getattr(turn, 'require_interrupt_delivery', False)
                 options = {'require_delivery': True} if require_delivery else {}
                 self.driver.interrupt(session, lease_id=turn.handle[0], generation=turn.handle[1],
                                       principal=turn.principal, **options)
@@ -182,4 +190,12 @@ def production_connectors(store, workspace, claude_command):
         'grok': NativeCLI('grok', 'grok', GrokConnector(GrokLeaseGate(store.lease_status),
                          model='grok-4.7'), workspace, directory='.grok/bin',
                           persist_native=store.bind_native_session),
+        'opencode': NativeCLI('opencode', 'opencode', ACPConnector(
+            LeaseGate(store.lease_status), command=('opencode',), model='jwipc/deepseek-v4.1-flash',
+            resource_namespace='opencode', env_cli='opencode', model_mode='config_option',
+            mode_id='build', supported_efforts=OPENCODE_EFFORTS,
+            capabilities=dict(resume=True, stream_json=True, interrupt=True, usage=True,
+                              json_schema=None, sandbox='unknown', native_resume_exclusive=None,
+                              plan_mode_read_only=None, tool_policy=None, service_lease_required=True)),
+            workspace, directory='.opencode/bin', persist_native=store.bind_native_session),
     }

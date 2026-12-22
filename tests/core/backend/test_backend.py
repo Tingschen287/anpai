@@ -814,7 +814,7 @@ class BackendTests(unittest.TestCase):
         return s, receipt, fence, body
 
     def test_native_restart_never_infers_stop_from_root_exit(self):
-        for cli in ('codex', 'grok', 'acp'):
+        for cli in ('codex', 'grok', 'acp', 'opencode'):
             with self.subTest(cli=cli):
                 s, receipt, _, body = self.restart_with_process(False, cli=cli)
                 self.assertEqual(self.state(s, receipt), 'unknown')
@@ -832,11 +832,13 @@ class BackendTests(unittest.TestCase):
         self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_session_resume', body, id=s['id'])
 
     def test_a09_acp_restart_rejects_legacy_group_only_evidence(self):
-        s, receipt, _, body = self.restart_with_process(False, cli='acp', evidence={
-            'pid': 12345, 'process_group_stopped': True, 'cleanup_error': None, 'process_snapshot': [],
-        })
-        self.assertEqual(self.state(s, receipt), 'unknown')
-        self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_session_resume', body, id=s['id'])
+        for cli in ('acp', 'opencode'):
+            with self.subTest(cli=cli):
+                s, receipt, _, body = self.restart_with_process(False, cli=cli, evidence={
+                    'pid': 12345, 'process_group_stopped': True, 'cleanup_error': None, 'process_snapshot': [],
+                })
+                self.assertEqual(self.state(s, receipt), 'unknown')
+                self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_session_resume', body, id=s['id'])
 
     def test_native_restart_resumes_with_resolved_legacy_stop_evidence(self):
         self.store.register_principal('owner', 'human', 'mac_signed')
@@ -936,7 +938,7 @@ class BackendTests(unittest.TestCase):
         inherited_bin = self.dir / 'inherited-bin'
         inherited_bin.mkdir()
         bypassed = self.dir / 'cli-bypassed'
-        for name in ('claude', 'codex', 'grok', 'kimi'):
+        for name in ('claude', 'codex', 'grok', 'kimi', 'opencode'):
             candidate = inherited_bin / name
             candidate.write_text(f'#!/bin/sh\n: > {shlex.quote(str(bypassed))}\necho fixture 1.0\n')
             candidate.chmod(0o700)
@@ -946,7 +948,7 @@ class BackendTests(unittest.TestCase):
         fixtures = self.dir / 'fixtures'
         fixtures.mkdir()
         probed = self.dir / 'cli-fixtures-probed'
-        for name in ('codex', 'grok', 'kimi'):
+        for name in ('codex', 'grok', 'kimi', 'opencode'):
             fixture = fixtures / name
             fixture.write_text(
                 f'#!/bin/sh\n[ "$#" -eq 1 ] && [ "$1" = --version ] || exit 99\n'
@@ -991,7 +993,7 @@ with patch('core.connectors.wiring._search_directories', return_value=(fixtures,
         self.assertEqual(request('GET', '/v1/status')[1]['service'], 'anpai')
         with self.subTest(boundary='CLI'):
             self.assertFalse(bypassed.exists())
-            self.assertCountEqual(probed.read_text().splitlines(), ('codex', 'grok', 'kimi'))
+            self.assertCountEqual(probed.read_text().splitlines(), ('codex', 'grok', 'kimi', 'opencode'))
         with self.subTest(boundary='runtime'):
             self.assertFalse(inherited.exists())
             self.assertTrue((runtime / 'human-proof.sock').exists())

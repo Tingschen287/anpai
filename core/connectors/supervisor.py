@@ -30,7 +30,8 @@ def configuration():
                 or any(not isinstance(ops, list) or not set(ops) <= MAX_OPERATIONS[cap]
                        for cap, ops in capabilities.items())
                 or not isinstance(tools, dict) or not set(tools.values()) <= TOOL_OPERATIONS
-                or not isinstance(connectors, dict) or set(connectors) != {'claude-code', 'codex', 'acp', 'grok'}):
+                or not isinstance(connectors, dict)
+                or set(connectors) != {'claude-code', 'codex', 'acp', 'grok', 'opencode'}):
             raise ValueError
         for item in connectors.values():
             if (not isinstance(item, dict) or set(item) != {'reason', 'mapping'}

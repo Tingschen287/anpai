@@ -327,7 +327,7 @@ class GateTests(Base):
         self.addCleanup(self.service.stop)
         status = self.req('GET', '/v1/status')
         self.assertNotIn('test_mode', status)
-        self.assertEqual([c['id'] for c in status['connectors']], ['acp', 'claude-code', 'codex', 'grok'])
+        self.assertEqual([c['id'] for c in status['connectors']], ['acp', 'claude-code', 'codex', 'grok', 'opencode'])
         listing = self.req('GET', '/v1/connectors')
         schema = API['paths']['/v1/connectors']['get']['responses']['200']['content']['application/json']['schema']
         strict(listing, schema)

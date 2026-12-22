@@ -1,0 +1,282 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from core.connectors import ConnectorError, LeaseGate
+from core.connectors.acp import ACPConnector
+from core.connectors.wiring import OPENCODE_EFFORTS
+
+
+FAKE = r"""
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+
+assert sys.argv[1:] == ["acp"]
+native = "synthetic-native"
+behavior = Path("behavior").read_text() if Path("behavior").exists() else ""
+config = {"model": "before-configure", "effort": "high", "mode": "plan"}
+categories = {"model": "model", "effort": "thought_level", "mode": "mode"}
+if behavior == "no-effort":
+    del config["effort"]
+
+def emit(**event):
+    print(json.dumps(dict(jsonrpc="2.0", **event)), flush=True)
+
+def reply(ident, **result):
+    emit(id=ident, result=result)
+
+def options():
+    return [dict(id=key, category=categories[key], currentValue=value)
+            for key, value in config.items()]
+
+def update(kind, **fields):
+    emit(method="session/update", params=dict(sessionId=native, update=dict(sessionUpdate=kind, **fields)))
+
+def finish_when_released(ident):
+    while not Path("finish").exists():
+        time.sleep(.01)
+    reply(ident, stopReason="end_turn")
+
+for line in sys.stdin:
+    req = json.loads(line)
+    method, params, ident = req.get("method"), req.get("params", {}), req.get("id")
+    if method:
+        with Path("calls.jsonl").open("a") as log:
+            print(json.dumps([method, params if method != "session/prompt" else {}]), file=log)
+    if method == "initialize":
+        assert params["protocolVersion"] == 1
+        reply(ident, protocolVersion=2 if behavior == "bad-version" else 1,
+              agentCapabilities=dict(loadSession=behavior != "no-load",
+                                     promptCapabilities=dict(image=behavior != "no-image")))
+    elif method in ("session/new", "session/load"):
+        assert not params["mcpServers"] and Path(params["cwd"]).resolve() == Path.cwd()
+        if method == "session/load":
+            assert params["sessionId"] == native
+            update("agent_message_chunk", content=dict(type="text", text="old replay"))
+            update("config_option_update", configOptions=options())
+            reply(ident, configOptions=options())
+        else:
+            assert "sessionId" not in params
+            reply(ident, sessionId=native, configOptions=options())
+    elif method == "session/set_config_option":
+        assert params["sessionId"] == native
+        key, value = params["configId"], params["value"]
+        assert key in config
+        if behavior == "rpc-" + key:
+            emit(id=ident, error=dict(code=-32602, message="private fixture diagnostic"))
+            continue
+        config[key] = "unconfirmed" if behavior == "wrong-" + key else value
+        if key == "mode" and Path("hold-mode").exists():
+            Path("native-ready").touch()
+            while not Path("finish").exists():
+                time.sleep(.01)
+        reply(ident, configOptions=options())
+    elif method == "session/prompt":
+        assert params["sessionId"] == native and config["mode"] == "build"
+        Path("delivered").touch()
+        prompt = ident
+        update("agent_message_chunk", content=dict(type="text", text="ready"))
+        if behavior in ("cancel", "wait"):
+            if behavior == "wait":
+                threading.Thread(target=finish_when_released, args=(prompt,), daemon=True).start()
+            continue
+        if behavior in ("abnormal-exit", "no-receipt"):
+            sys.exit(7 if behavior == "abnormal-exit" else 0)
+        update("tool_call", toolCallId="tool", status="pending")
+        if behavior == "permission":
+            emit(id="permission", method="session/request_permission", params=dict(
+                sessionId=native, toolCall=dict(toolCallId="tool"), options=[
+                    dict(kind="allow_once", optionId="allow"), dict(kind="reject_once", optionId="reject")]))
+        elif behavior in ("fs/read_text_file", "terminal/create"):
+            emit(id="client", method=behavior, params={})
+        else:
+            update("tool_call_update", toolCallId="tool", status="failed" if behavior == "tool-failure" else "completed")
+            reply(prompt, stopReason="end_turn", **({"usage": {"inputTokens": 9, "outputTokens": 2}}
+                                                   if behavior == "tokens" else {}))
+            update("usage_update", used=161, size=1048576)
+    elif method == "session/cancel":
+        assert ident is None and params == dict(sessionId=native)
+        Path("cancelled").touch()
+        reply(prompt, stopReason="cancelled")
+    elif ident == "permission":
+        assert req["result"]["outcome"] == dict(outcome="selected", optionId="reject")
+        reply(prompt, stopReason="end_turn")
+    elif ident == "client":
+        assert req["error"]["code"] == -32601
+        reply(prompt, stopReason="end_turn")
+    else:
+        raise AssertionError("unexpected ACP frame")
+"""
+
+
+def opencode_connector(gate, **options):
+    return ACPConnector(gate, command=(sys.executable, "-u", "-c", FAKE), model="test-model",
+                        resource_namespace="opencode", env_cli="opencode", model_mode="config_option",
+                        mode_id="build", supported_efforts=OPENCODE_EFFORTS, **options)
+
+
+class OpenCodeACPTests(unittest.TestCase):
+    lease = dict(lease_id="window", generation=1, principal="owner")
+
+    def setUp(self):
+        self.work = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.sequence = 0
+        self.start_peer()
+
+    def start_peer(self):
+        self.gate = LeaseGate(lambda sid, **_: dict(resource_id=sid, can_write=True))
+        self.cli = opencode_connector(self.gate, turn_timeout=4)
+        self.session = self.cli.start("s", str(self.work), **self.lease)
+
+    def send(self, behavior="", **kwargs):
+        (self.work / "behavior").write_text(behavior)
+        self.sequence += 1
+        turn = self.cli.send(self.session, f"t{self.sequence}", "fixture input", **self.lease, **kwargs)
+
+        def cleanup():
+            if not turn.drained.is_set() and turn.process.poll() is None:
+                turn.process.kill()
+            turn.wait(5)
+
+        self.addCleanup(cleanup)
+        return turn
+
+    def calls(self):
+        return [json.loads(line) for line in (self.work / "calls.jsonl").read_text().splitlines()]
+
+    def test_new_and_load_apply_configuration_in_order(self):
+        self.session.model = "provider/requested-model"
+        for effort in (None, "low", "medium", "high", "default"):
+            with self.subTest(effort=effort):
+                self.session.effort = effort
+                turn = self.send()
+                self.assertEqual(turn.wait(5), "succeeded")
+                target = effort or "default"
+                self.assertEqual(turn.actual_effort, target)
+                events = list(turn.read(timeout=1))
+                self.assertEqual([e["data"]["chunk"] for e in events if e["type"] == "session.output"], ["ready"])
+                calls = self.calls()[-6:]
+                open_method = "session/new" if effort is None else "session/load"
+                self.assertEqual([method for method, _ in calls],
+                                 ["initialize", open_method, *(["session/set_config_option"] * 3), "session/prompt"])
+                self.assertEqual([params for _, params in calls[2:5]], [
+                    dict(sessionId="synthetic-native", configId=key, value=value)
+                    for key, value in (("model", self.session.model), ("effort", target), ("mode", "build"))])
+
+    def test_argv_environment_and_native_namespace(self):
+        parent = {"PATH": os.defpath, "HOME": str(self.work), "LC_CTYPE": "C",
+                  "XDG_CONFIG_HOME": "config", "XDG_DATA_HOME": "data", "XDG_CACHE_HOME": "cache"}
+        self.session.env["SYNTHETIC_UNRELATED"] = "fixture"
+        kimi = ACPConnector(self.gate, model="fixture")
+        kimi._bind("synthetic-native", "kimi-resource")
+        with patch.dict(os.environ, {**parent, "KIMI_CODE_HOME": "kimi-home", "SYNTHETIC_KEY": "fixture"},
+                        clear=True), patch("core.connectors.acp.subprocess.Popen", wraps=subprocess.Popen) as launch:
+            self.assertEqual(self.send().wait(5), "succeeded")
+        self.assertEqual(launch.call_args.args[0], [*self.cli.command, "acp"])
+        self.assertEqual(launch.call_args.kwargs["env"], parent)
+        self.assertEqual(self.gate.native_resources, {
+            ("kimi", "synthetic-native"): "kimi-resource", ("opencode", "synthetic-native"): "s"})
+        with self.assertRaisesRegex(ConnectorError, "CONFLICT"):
+            self.cli._bind("synthetic-native", "another-resource")
+
+    def test_configuration_failures_never_send_a_prompt(self):
+        for key in ("model", "effort", "mode"):
+            for failure, expected in (("wrong", "unknown"), ("rpc", "failed")):
+                with self.subTest(key=key, failure=failure):
+                    self.start_peer()
+                    turn = self.send(f"{failure}-{key}")
+                    self.assertEqual(turn.wait(5), expected)
+                    self.assertTrue(turn.stopped)
+                    self.assertFalse(turn.prompt_sent)
+                    if failure == "rpc":
+                        self.assertEqual(turn.receipt_payload["rpc_code"], -32602)
+                        self.assertNotIn("private fixture diagnostic", str(list(turn.read(timeout=1))))
+        self.assertFalse((self.work / "delivered").exists())
+
+    def test_effort_option_may_be_absent_only_when_defaulted(self):
+        turn = self.send("no-effort")
+        self.assertEqual(turn.wait(5), "succeeded")
+        self.assertIsNone(turn.actual_effort)
+        self.assertEqual([params["configId"] for method, params in self.calls()
+                          if method == "session/set_config_option"], ["model", "mode"])
+        self.session.effort = "medium"
+        self.assertEqual(self.send("no-effort").wait(5), "unknown")
+        self.assertFalse(self.session.turn.prompt_sent)
+
+    def test_version_resume_and_image_guards(self):
+        for behavior, expected in (("bad-version", "unknown"), ("no-load", "failed"),
+                                   ("no-image", "failed"), ("wrong-model", "failed")):
+            with self.subTest(behavior=behavior):
+                self.start_peer()
+                self.session.native_id = "synthetic-native"
+                images = Mock() if behavior in ("no-image", "wrong-model") else None
+                turn = self.send(behavior, images=images)
+                self.assertEqual(turn.wait(5), expected)
+                self.assertFalse(turn.prompt_sent)
+                if images is not None:
+                    images.reject.assert_called_once()
+                    images.blocks.assert_not_called()
+        self.assertFalse((self.work / "delivered").exists())
+
+    def test_prompt_keeps_acp_image_frame_checks(self):
+        images = Mock()
+        images.blocks.return_value = [{"type": "image", "mimeType": "image/png", "data": "fixture"}]
+        self.session.native_id = "synthetic-native"
+        turn = self.send(images=images)
+        self.assertEqual(turn.wait(5), "succeeded")
+        images.blocks.assert_called_once_with("acp", "fixture input")
+        frame = json.loads(images.check_size.call_args.args[0])
+        self.assertEqual(frame["params"]["prompt"], images.blocks.return_value)
+        self.assertGreaterEqual(images.check.call_count, 3)
+
+    def test_cancel_receipt_confirms_process_stop(self):
+        turn = self.send("cancel")
+        self.assertEqual(turn.events.get(timeout=4)["data"]["chunk"], "ready")
+        self.cli.interrupt(self.session, require_delivery=True, **self.lease)
+        self.assertEqual(turn.wait(5), "interrupted")
+        self.assertTrue(turn.stopped)
+        self.assertEqual(turn.stop_kind, "cancel_receipt")
+        self.assertTrue((self.work / "cancelled").exists())
+
+    def test_unconfirmed_outcome_is_unknown(self):
+        for behavior, code in (("abnormal-exit", "abnormal_exit"), ("no-receipt", "missing_receipt"),
+                               ("", "process_cleanup_unconfirmed")):
+            with self.subTest(behavior=behavior):
+                self.start_peer()
+                if not behavior:
+                    self.enterContext(patch.object(self.cli, "_stopped", side_effect=OSError(
+                        "synthetic stop check failure")))
+                turn = self.send(behavior)
+                self.assertEqual(turn.wait(5), "unknown")
+                self.assertEqual(list(turn.read(timeout=1))[-1]["data"]["payload"]["code"], code)
+                self.assertEqual(turn.stopped, bool(behavior))
+
+    def test_permissions_and_tool_failures_settle_failed(self):
+        for behavior in ("permission", "fs/read_text_file", "terminal/create", "tool-failure"):
+            with self.subTest(behavior=behavior):
+                turn = self.send(behavior)
+                self.assertEqual(turn.wait(5), "failed")
+                self.assertEqual(turn.receipt_payload["code"], "tool_execution_failed")
+                if behavior == "tool-failure":
+                    self.assertEqual(turn.receipt_payload["failed_tool_calls"], ["tool"])
+                else:
+                    expected = {"toolCallId": "tool"} if behavior == "permission" else {"method": behavior}
+                    self.assertEqual(turn.receipt_payload["permission_denials"], [expected])
+
+    def test_usage_separates_receipt_tokens_from_late_context(self):
+        for behavior, tokens in (("", (None, None)), ("tokens", (9, 2))):
+            with self.subTest(behavior=behavior):
+                turn = self.send(behavior)
+                self.assertEqual(turn.wait(5), "succeeded")
+                usage = [e["data"]["payload"] for e in turn.read(timeout=1) if e["data"].get("kind") == "usage"]
+                self.assertEqual(usage, [dict(input_tokens=tokens[0], output_tokens=tokens[1],
+                                              context_used=161, context_size=1048576)])

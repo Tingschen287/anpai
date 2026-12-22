@@ -21,7 +21,9 @@ class SupervisorGateTests(unittest.TestCase):
         self.store.create_session('s1', 'lead', 'fake', 'human', '/work')
         self.store.create_session('w1', 'worker', 'fake', 'human', '/work')
         self.driver = SimpleNamespace(supervisor_capabilities=frozenset({'ledger_read_once', 'task'}))
-        self.gate = SupervisorGate(self.store, {'fake': self.driver, 'grok': SimpleNamespace()})
+        self.gate = SupervisorGate(self.store, {
+            'fake': self.driver, 'grok': SimpleNamespace(), 'opencode': SimpleNamespace(),
+        })
         self.store.register_input_resource('r1', 'fake', None)
         self.store.link_session_resource('s1', 'r1')
         self.store.create_turn('t1', 's1')
@@ -72,11 +74,12 @@ class SupervisorGateTests(unittest.TestCase):
     def test_session_creation_requires_an_executable_capability(self):
         lead = self.store.get_bot('lead')
         self.gate.require_session(lead, {'cli': 'fake'})
-        for cli in ('claude-code', 'acp', 'codex', 'grok', 'unregistered'):
+        for cli in ('claude-code', 'acp', 'codex', 'grok', 'opencode', 'unregistered'):
             with self.subTest(cli=cli), self.assertRaises(StoreError) as caught:
                 self.gate.require_session(lead, {'cli': cli})
             self.assertEqual(caught.exception.code, 'FORBIDDEN')
-        self.gate.require_session(self.store.get_bot('worker'), {'cli': 'grok'})
+        for cli in ('grok', 'opencode'):
+            self.gate.require_session(self.store.get_bot('worker'), {'cli': cli})
 
     def test_role_change_keeps_old_supervisor_session_restricted(self):
         lead = self.store.get_bot('lead')

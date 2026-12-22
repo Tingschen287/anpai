@@ -57,6 +57,8 @@ class ConnectorWiringTests(unittest.TestCase):
 
     def install_native_fixture(self, cli, module=None, symbol='FAKE'):
         executable = self.bin / ('kimi' if cli == 'acp' else cli)
+        if cli == 'opencode':
+            module = module or 'test_acp_opencode.py'
         source = Path(__file__).resolve().parents[1] / 'connectors' / (module or f'test_{cli}.py')
         code = source.read_text(encoding='utf-8')
         if cli != 'codex':
@@ -240,12 +242,21 @@ else:
             self.check_timing(cli, cli, 'service', text='{"usage":{"inputTokens":3,"input_tokens":3}}')
 
     def test_a21_service_does_not_settle_unsent_cancel_as_interrupted(self):
-        self.install_native_fixture('acp', 'test_lease_write.py', 'ACP_FAKE')
-        work = self.root / 'acp-turn'
+        for cli in ('acp', 'opencode'):
+            with self.subTest(cli=cli):
+                self.check_unsent_cancel(cli)
+
+    def check_unsent_cancel(self, cli):
+        if cli == 'acp':
+            self.install_native_fixture('acp', 'test_lease_write.py', 'ACP_FAKE')
+        else:
+            self.install_native_fixture('opencode')
+        work = self.root / f'{cli}-turn'
         work.mkdir()
-        sid, tid, headers, handle = self.start_native_turn('acp', work, 'input')
+        (work / 'behavior').write_text('wait')
+        sid, tid, headers, handle = self.start_native_turn(cli, work, 'input')
         self.wait_for(lambda: handle.prompt_sent and (work / 'delivered').exists())
-        gate = self.backend.connectors['acp'].driver.gate
+        gate = self.backend.connectors[cli].driver.gate
         write = gate.write
         lost = threading.Event()
 
@@ -269,23 +280,26 @@ else:
                          [{'kind': 'execution_stopped'}])
 
     def test_a21_service_settles_acp_cancel_receipt_with_stop_evidence(self):
-        self.install_native_fixture('acp')
-        work = self.root / 'acp-cancel'
-        work.mkdir()
-        sid, tid, headers, handle = self.start_native_turn('acp', work, '{"mode":"cancel"}')
-        self.wait_for(lambda: handle.prompt_sent and handle.offset > 0)
-        self.call('post_sessions_id_interrupt', headers=headers, id=sid)
-        self.wait_for(lambda: self.store.get_turn(tid)['state'] == 'interrupted')
-        self.assertEqual(rows(self.store, 'SELECT kind FROM turn_stop_evidence WHERE turn_id=?', tid),
-                         [{'kind': 'cancel_receipt'}])
+        for cli in ('acp', 'opencode'):
+            with self.subTest(cli=cli):
+                self.install_native_fixture(cli)
+                work = self.root / f'{cli}-cancel'
+                work.mkdir()
+                (work / 'behavior').write_text('cancel')
+                sid, tid, headers, handle = self.start_native_turn(cli, work, '{"mode":"cancel"}')
+                self.wait_for(lambda: handle.prompt_sent and handle.offset > 0)
+                self.call('post_sessions_id_interrupt', headers=headers, id=sid)
+                self.wait_for(lambda: self.store.get_turn(tid)['state'] == 'interrupted')
+                self.assertEqual(rows(self.store, 'SELECT kind FROM turn_stop_evidence WHERE turn_id=?', tid),
+                                 [{'kind': 'cancel_receipt'}])
 
     def test_a22_confirmed_native_id_is_durable_before_first_turn_ends(self):
-        for cli in ('acp', 'codex', 'grok'):
+        for cli in ('acp', 'codex', 'grok', 'opencode'):
             with self.subTest(cli=cli):
                 self.install_native_fixture(cli)
                 work = self.root / cli
                 work.mkdir()
-                if cli == 'acp':
+                if cli in ('acp', 'opencode'):
                     (work / 'hold-mode').touch()
                 sid, tid, _, handle = self.start_native_turn(cli, work, '{"mode":"native_only"}')
                 self.wait_for(lambda: (work / 'native-ready').exists() and not handle.session.fresh
@@ -312,9 +326,9 @@ else:
 
     def test_normal_registry_and_external_event_boundary(self):
         items = {item['id']: item for item in self.call('get_connectors')['items']}
-        self.assertEqual(set(items), {'acp', 'claude-code', 'codex', 'grok'})
+        self.assertEqual(set(items), {'acp', 'claude-code', 'codex', 'grok', 'opencode'})
         work = self.backend.m3.work
-        for cli, name in [('acp', 'kimi'), ('codex', 'codex'), ('grok', 'grok')]:
+        for cli, name in [('acp', 'kimi'), ('codex', 'codex'), ('grok', 'grok'), ('opencode', 'opencode')]:
             with self.subTest(cli=cli):
                 self.install(name)
                 bot = {'definition': {'executors': [{'cli': cli}]}}
@@ -600,6 +614,50 @@ else:
                                                   'SAMPLE_TOKEN': 'no', 'HOME': '/ignored'})
                 self.assertEqual(env, {**callback, **{k: parent[k] for k in
                                  (home, 'HTTPS_PROXY', 'https_proxy', 'SSL_CERT_FILE', 'LC_CTYPE')}})
+
+    def test_opencode_probe_and_public_capabilities(self):
+        directory = self.root / '.opencode' / 'bin'
+        directory.mkdir(parents=True)
+        adapter = self.backend.connectors['opencode']
+        for banner, expected in (('opencode v2.6.6', '2.6.6'), ('opencode 2.6.7', '2.6.7'),
+                                 ('opencode v2.6.6-beta', None), ('kimi, version 2.6.6', None)):
+            with self.subTest(banner=banner):
+                self.install('opencode', f'[ "$1" = "--version" ] && printf "%s\\n" "{banner}"')
+                (self.bin / 'opencode').replace(directory / 'opencode')
+                self.assertEqual(adapter.probe.check(), ((str(directory / 'opencode'),), None))
+                self.assertEqual(adapter.version, expected)
+        public = next(item for item in self.call('get_connectors')['items'] if item['id'] == 'opencode')
+        self.assertEqual(public['capabilities'], dict(resume=True, stream_json=True, interrupt=True,
+            json_schema=None, sandbox='unknown', native_resume_exclusive=None, plan_mode_read_only=None,
+            service_lease_required=True))
+        self.assertTrue(adapter.driver.capabilities['usage'])
+        self.assertIsNone(adapter.driver.capabilities['tool_policy'])
+        self.assertEqual(adapter.driver.model, 'jwipc/deepseek-v4.1-flash')
+
+    def test_opencode_executor_accepts_static_effort_and_refuses_overrides(self):
+        self.install('opencode')
+        adapter = self.backend.connectors['opencode']
+        executor = {'cli': 'opencode', 'model': 'fixture'}
+        definition = {**seed.DEFAULT, 'type': 'worker'}
+        for effort in ('low', 'medium', 'high', 'default'):
+            with self.subTest(effort=effort):
+                bot = self.call('post_bots', {**definition, 'executors': [{**executor, 'effort': effort}]})
+                sid = self.call('post_sessions', {'bot_id': bot['id'], 'workdir': '.'})['id']
+                self.assertEqual(adapter.sessions[sid].effort, effort if effort != 'default' else None)
+        for effort in ('xhigh', 'max', '--always-approve'):
+            with self.subTest(effort=effort):
+                self.assert_conflict('post_bots', {**definition, 'executors': [{**executor, 'effort': effort}]},
+                                     'opencode requires a supported reasoning effort')
+        self.assert_conflict('post_bots', {**definition, 'executors': [
+            {**executor, 'effort': 'low', 'reasoning': {'default': '低', 'min': '低', 'max': '高'}}]},
+            'opencode does not support reasoning overrides')
+
+    def test_opencode_environment_keeps_xdg_and_drops_provider_credentials(self):
+        allowed = {'XDG_CONFIG_HOME': '/config', 'XDG_DATA_HOME': '/data', 'XDG_CACHE_HOME': '/cache'}
+        excluded = {'KIMI_CODE_HOME': '/kimi', 'KIMI_API_KEY': 'fixture', 'OPENCODE_API_KEY': 'fixture',
+                    'CODEX_HOME': '/codex', 'GROK_HOME': '/grok', 'ANPAI_SESSION': 'inherited'}
+        with patch.dict(os.environ, {**allowed, **excluded}, clear=True):
+            self.assertEqual(child_environment('opencode'), allowed)
 
     def test_grok_effort_cannot_supply_cli_flags(self):
         definition = {**seed.DEFAULT,
