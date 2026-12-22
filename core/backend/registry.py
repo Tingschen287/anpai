@@ -19,7 +19,7 @@ from core.store.run_resolution import RunResolutionLedger
 from core.store.run_stop import RunStopLedger
 
 from . import gate
-from .events import StoreEvents, rows
+from .events import StoreEvents, atomic, rows
 
 API = json.loads(Path(SPEC).read_text(encoding='utf-8'))
 SCHEMAS = API['components']['schemas']
@@ -255,10 +255,12 @@ class Backend:
             key = header(headers, 'Idempotency-Key')
             if isinstance(key, str) and key and any(credential in key for credential in self.redaction_values()):
                 raise APIError(400, 'INVALID_REQUEST')
+            typed_status = False
             if operation_id == 'post_supervisor_tool':
                 if session is None or not self.supervisor_gate.applies(session, require_matching_role=True):
                     raise APIError(403, 'FORBIDDEN')
                 operation_id, params, body = self._supervisor_tool(body)
+                typed_status = operation_id == 'get_status'
                 query = {}
             if session:
                 try:
@@ -278,7 +280,11 @@ class Backend:
                 if operation_id in HUMAN_ONLY:
                     raise APIError(403, 'HUMAN_PROOF_REQUIRED')
                 raise APIError(501, 'NOT_IMPLEMENTED')
-            return handler(self, params, query, body, headers)
+            status, result = handler(self, params, query, body, headers)
+            if typed_status:
+                # Only the typed status tool reports the caller to itself; GET /v1/status is unchanged.
+                result = self._supervisor_status(session, result)
+            return status, result
         except StoreError as exc:
             code = exc.code if exc.code in STATUS else 'CONFLICT'
             reason = str(exc) if code in ('FORBIDDEN', 'REVIEW_REQUIRED') else None
@@ -301,7 +307,7 @@ class Backend:
     def _supervisor_tool(self, request):
         """Translate typed tools to existing handlers without command execution."""
         if not isinstance(request, dict):
-            raise APIError(400, 'INVALID_REQUEST')
+            raise APIError(400, 'INVALID_REQUEST', '请求体必须是 JSON 对象。')
         operation = self.supervisor_gate.tool_operation(request.get('tool'))
         fields = {'tool'} if operation == 'get_status' else {'tool', 'input'}
         params = {}
@@ -309,11 +315,35 @@ class Backend:
             fields.add('task_id')
             task_id = request.get('task_id')
             if not isinstance(task_id, str) or not task_id or '/' in task_id or '\x00' in task_id:
-                raise APIError(400, 'INVALID_REQUEST')
+                raise APIError(400, 'INVALID_REQUEST', '顶层 task_id 必须是不含斜杠的非空字符串。')
             params['id'] = task_id
         if request.keys() != fields:
-            raise APIError(400, 'INVALID_REQUEST')
+            raise APIError(400, 'INVALID_REQUEST', _tool_shape(request, fields))
         return operation, params, request.get('input')
+
+    def _supervisor_status(self, session, status):
+        """The typed status tool alone carries the caller's own bot_id and the dispatchable roles."""
+        return {**status, 'supervisor_bot_id': session['bot_id'], 'session_id': session['id'],
+                'dispatch_roles': self.dispatch_roles()}
+
+    def dispatch_roles(self):
+        """Role names role dispatch accepts now: the saved table's, or the defaults by Bot type.
+
+        Mirrors _role_policy: without a saved table a Bot's type is a role, a worker also takes
+        code and lookup, a reviewer takes review.
+        """
+        from .dispatch_rules import ROLE
+        from .dispatching import _candidates
+        with atomic(self.store):
+            config = self.dispatch_ledger.rules()
+            if config['revision']:
+                return sorted(config['roles'])
+            bots, _ = _candidates(self, {}, None, role=True)
+        types = {bot['definition']['type'] for bot in bots.values()}
+        roles = {kind for kind in types if isinstance(kind, str) and ROLE.fullmatch(kind)}
+        roles |= {'code', 'lookup'} if 'worker' in types else set()
+        roles |= {'review'} if 'reviewer' in types else set()
+        return sorted(roles)
 
     def once(self, operation_id, params, headers, request, operation):
         """Run operation() in one ledger transaction keyed by principal, method, canonical path
@@ -364,9 +394,116 @@ def listing(store, table, query, load, column='id'):
 
 
 def validate(name, value):
-    """Reject anything outside the OpenAPI component, unknown fields included."""
+    """Reject anything outside the OpenAPI component, unknown fields included.
+
+    The reason names the first failing field and its constraint. It never echoes a submitted
+    value or key: only names and limits owned by the schema appear in the message.
+    """
     if not _valid(SCHEMAS[name], value):
-        raise APIError(400, 'INVALID_REQUEST')
+        raise APIError(400, 'INVALID_REQUEST', _problem(SCHEMAS[name], value) or 'INVALID_REQUEST')
+
+
+def _tool_shape(request, fields):
+    """Why a typed tool request has the wrong keys. Sent key names are caller text, so only the
+    accepted field names are listed."""
+    missing = sorted(fields - request.keys())
+    if missing:
+        return f'{"status 工具" if fields == {"tool"} else "此工具"}缺少字段：{"、".join(missing)}。'
+    return f'含未定义的字段，只允许：{"、".join(sorted(fields))}。'
+
+
+_KIND = {dict: 'object', list: 'array', str: 'string', int: 'integer', float: 'number', bool: 'boolean',
+         type(None): 'null'}
+_CN = {'object': '对象', 'array': '数组', 'string': '字符串', 'integer': '整数', 'number': '数字',
+       'boolean': '布尔值（true 或 false）', 'null': 'null'}
+
+
+def _expected(schema):
+    """What a schema accepts, in words: types, constraints and field names owned by the schema."""
+    if '$ref' in schema:
+        return _expected(SCHEMAS[schema['$ref'].rsplit('/', 1)[1]])
+    if 'const' in schema:
+        return json.dumps(schema['const'], ensure_ascii=False)
+    kind = schema.get('type')
+    if isinstance(kind, list):
+        return ' 或 '.join(_CN.get(item, item) for item in kind)
+    if kind == 'string':
+        return '非空字符串' if schema.get('minLength') == 1 else '字符串'
+    if kind in ('integer', 'number'):
+        low, high = schema.get('minimum'), schema.get('maximum')
+        if low is not None and high is not None:
+            return f'{low} 到 {high} 之间的{_CN[kind]}'
+        if low is not None:
+            return f'不小于 {low} 的{_CN[kind]}'
+        return f'不大于 {high} 的{_CN[kind]}' if high is not None else _CN[kind]
+    if kind == 'array':
+        return f'数组（每项为{_expected(schema["items"])}）' if 'items' in schema else '数组'
+    if 'properties' in schema:
+        return '对象（字段：' + '、'.join(schema['properties']) + '）'
+    if kind:
+        return _CN.get(kind, kind)
+    for key in ('anyOf', 'oneOf'):
+        if key in schema:
+            return ' 或 '.join(_expected(part) for part in schema[key])
+    return '含 ' + '、'.join(schema['required']) + ' 的对象' if 'required' in schema else '有效值'
+
+
+def _problem(schema, value, path=''):
+    """Why `_valid(schema, value)` is false: the first failing field and its constraint.
+
+    Check for check it follows `_valid`. Unknown property names are caller text too, so the
+    reason lists the accepted fields instead of the key that was sent.
+    """
+    if '$ref' in schema:
+        return _problem(SCHEMAS[schema['$ref'].rsplit('/', 1)[1]], value, path)
+    say = ('字段 ' + path + ' ') if path else '请求体'
+    kind = _KIND.get(type(value), type(value).__name__)
+    if 'type' in schema and not _valid({'type': schema['type']}, value):
+        return f'{say}应为{_expected(schema)}，现在是{_CN.get(kind, kind)}。'
+    if 'const' in schema and not _valid({'const': schema['const']}, value):
+        return f'{say}必须是 {json.dumps(schema["const"], ensure_ascii=False)}。'
+    if 'enum' in schema and not _valid({'enum': schema['enum']}, value):
+        return f'{say}取值无效，应为以下之一：{"、".join(json.dumps(e, ensure_ascii=False) for e in schema["enum"])}。'
+    if isinstance(value, str):
+        if len(value) < schema.get('minLength', 0):
+            return f'{say}不能为空。' if schema.get('minLength') == 1 else f'{say}长度不能少于 {schema["minLength"]} 个字符。'
+        if len(value) > schema.get('maxLength', len(value)):
+            return f'{say}不能超过 {schema["maxLength"]} 个字符。'
+        if 'pattern' in schema and not re.search(schema['pattern'], value):
+            return f'{say}格式无效' + (f'，须匹配 {schema["pattern"]}' if len(schema['pattern']) <= 40 else '') + '。'
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and not (
+            schema.get('minimum', value) <= value <= schema.get('maximum', value)):
+        if 'minimum' in schema and value < schema['minimum']:
+            return f'{say}不能小于 {schema["minimum"]}。'
+        return f'{say}不能大于 {schema["maximum"]}。'
+    if isinstance(value, list):
+        if len(value) < schema.get('minItems', 0):
+            return f'{say}至少需要 {schema["minItems"]} 项。'
+        if len(value) > schema.get('maxItems', len(value)):
+            return f'{say}最多 {schema["maxItems"]} 项。'
+        for index, item in enumerate(value):
+            if not _valid(schema.get('items', {}), item):
+                return _problem(schema.get('items', {}), item, f'{path}[{index}]')
+    if isinstance(value, dict):
+        props = schema.get('properties', {})
+        missing = [key for key in schema.get('required', []) if key not in value]
+        if missing:
+            return f'{say}缺少必填字段：{"、".join(missing)}。'
+        if len(value) < schema.get('minProperties', 0):
+            return f'{say}至少需要 {schema["minProperties"]} 个字段。'
+        if schema.get('additionalProperties') is False and value.keys() - props.keys():
+            return f'{say}含未定义的字段，只允许：{"、".join(props) or "空对象"}。'
+        for key, item in value.items():
+            if not _valid(props.get(key, {}), item):
+                return _problem(props.get(key, {}), item, f'{path}.{key}' if path else key)
+    for part in schema.get('allOf', []):
+        if not _valid(part, value):
+            return _problem(part, value, path) or f'{say}不符合约束。'
+    for key in ('anyOf', 'oneOf'):
+        if key in schema and not (any(_valid(s, value) for s in schema[key]) if key == 'anyOf'
+                                  else sum(_valid(s, value) for s in schema[key]) == 1):
+            return f'{say}格式无效，应为{_expected(schema)}。'
+    return None
 
 
 def _valid(schema, value):

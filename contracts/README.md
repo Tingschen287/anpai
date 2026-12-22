@@ -408,6 +408,8 @@ Plugin 可选 `runtime` 为 `{state,reason?}`，状态为 running、disconnected
 
 `POST /v1/supervisor/tools` 接受已授权主管的结构化 `status`、`ask`、`task`、`dispatch`，并交给既有处理器验证身份、所需幂等键和操作权限。主管仍可按权限请求旧式派工 `POST /v1/runs`。按角色派工使用 `POST /v1/tasks/{id}/dispatch`，传 `task_revision`、`role` 和可选的 `override_reason`、`effort_reason`，受理返回 `201 {run}`。CLI 的 `anpai dispatch <任务 ID>` 含 `role` 时用新路径，成功向 stdout 输出内层 Run。服务选候选、验证额度、修订、目录、Brief 和租约，备新 Session 后提交 Run。主管首次输入和执行派工都使用实际 Bot 版本已登记的岗位说明和摘要，读取失败或摘要漂移会拒绝该启动或候选。单个候选配置坏了可以继续选其他合格候选；独立验收门禁照常生效。
 
+主管工具的 `status` 返回 [SupervisorStatus](ms.openapi.json)：`Status` 之外附带 `supervisor_bot_id`（调用主管自己的 32 位 bot_id，建任务时 `owner_bot` 填它）、`session_id` 和 `dispatch_roles`（当前可派的岗位名；取已保存的分工表，未保存时按 Bot 类型推导，worker 另含 `code`、`lookup`，reviewer 含 `review`）。`GET /v1/status` 的两种形状都不变。本地 MCP 适配器按契约列出五个工具的完整 `inputSchema`（`change` 是布尔值、`owner_bot` 是 bot_id、`task_revision` 是整数），参数不符时在本地就报出字段和期望类型。服务端 `400 INVALID_REQUEST` 的 `message` 同样只写字段名和约束（如「字段 change 应为布尔值」），不回显提交的值，也不回显未定义的键名；`owner_bot` 不存在时返回 `404 NOT_FOUND` 并提示传入有效的 bot_id。
+
 窗口用 `GET/PUT /v1/dispatch/rules` 获取或保存分工表。输入为 `{roles,rules}`，返回另带 `revision`，初始为 0。更新带 `Idempotency-Key` 和带引号的 `If-Match`。候选名称引用已登记 Bot，规则按生效日期、文件顺序和原 `prefer/demote/disable` 规则执行。坏设置拒绝保存，已生效版本保留。
 
 可记录的派工前失败返回 `409 CONFLICT`。用错误的 `request_id` 经 `GET /v1/tasks/{id}/dispatch-blocks` 关联 `selection`、`session` 或 `admission` 报告。同键同请求重试复用报告。常见报告原因有 `NO_ELIGIBLE_EXECUTOR`、`QUOTA_UNAVAILABLE`、`CONNECTOR_NOT_CONFIGURED`、`BRIEF_UNAVAILABLE`、`WORKDIR_UNCONFIRMED`、`TASK_REVISION_CONFLICT`、`TASK_RUN_ACTIVE` 和 `WORKDIR_BUSY`。报告含摘要和下一步，当前 `evidence_refs` 为空数组。后台执行失败通过原 Run、Turn 和后台结果查询。
@@ -450,4 +452,4 @@ Graph 节点目录的条目可选返回布尔字段 `rerun_recoverable`。仅当
 
 ### 校验
 
-`python3 -m unittest contracts.test_contracts -v` 同时运行原 187 项和 MS 新增 17 项。可用 `python3 -m unittest contracts.test_ms_contracts -v` 单独运行新增项。A2 冻结提交 `da2bc57f61881070121f5c1196b97a5f33fe4b39` 的契约树为 `f681afb44ab5149442a34ac69fd0b4b42e549ba1`。MS 测试与产品路由、签发输入和账本 DDL 核对。无界面行为由 `tests/acceptance/ms/acceptance.sh` 复验。实际 Mac 窗口停止、租约以及四家真实连接器的主管限权由 owner 实机验证。
+`python3 -m unittest contracts.test_contracts -v` 同时运行原 242 项和 MS 新增 22 项。可用 `python3 -m unittest contracts.test_ms_contracts -v` 单独运行新增项。A2 冻结提交 `da2bc57f61881070121f5c1196b97a5f33fe4b39` 的契约树为 `f681afb44ab5149442a34ac69fd0b4b42e549ba1`。MS 测试与产品路由、签发输入和账本 DDL 核对。无界面行为由 `tests/acceptance/ms/acceptance.sh` 复验。实际 Mac 窗口停止、租约以及四家真实连接器的主管限权由 owner 实机验证。

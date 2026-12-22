@@ -84,6 +84,10 @@ Claude Code 2.1.322 的 `--help` 提供 `--tools`、`--allowedTools`、`--safe-m
 主管人工会话不启用任何内置工具。查找和读取文件等执行工作必须派给小弟。
 本地 stdio MCP 仅提供 `anpai status/ask/task/dispatch/run`，其中 `run` 保留旧派工入口。MCP 适配器把固定操作送到
 `/v1/supervisor/tools` 或旧派工路由，服务继续逐项验证身份、参数和操作权限。会话凭据走子进程环境。
+`tools/list` 按契约给出每个工具的完整 `inputSchema`（`change` 是布尔值、`owner_bot` 是 32 位 bot_id、`task_revision` 是整数）。
+参数不符时适配器在本地就拒绝，`INVALID_REQUEST` 的 `message` 写出字段和期望类型（如 `anpai_task.input.change 应为布尔值`），
+不回显传入的值，也不回显未定义的键名，只列出允许的字段。`status` 的返回附带 `supervisor_bot_id`（主管自己的 bot_id，
+建任务时 `owner_bot` 填它）和 `dispatch_roles`（当前可派的岗位名）。
 
 ### OpenCode ACP
 

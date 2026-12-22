@@ -1,6 +1,7 @@
 """Stdio MCP adapter for the five supported anpai commands. No shell or generic HTTP access."""
 import json
 from pathlib import Path
+import re
 import sys
 
 if __name__ == '__main__':
@@ -9,43 +10,197 @@ if __name__ == '__main__':
 from core.cli.command import CliError, base_endpoint, exchange, idempotency_key, session_value
 
 COMMANDS = {
-    'status': 'anpai status. Query the ledger once this turn.',
-    'ask': ('anpai ask. Submit context, options and recommend in input, then end the turn. '
-            'The answer arrives in a new turn.'),
-    'task': 'anpai task. Create a task with title, owner_bot and change in input.',
-    'dispatch': ('anpai dispatch. Select a worker for the given task_id. '
-                 'Pass task_revision and role in input.'),
-    'run': ('anpai run. Legacy dispatch. Pass task_id, executor, model, effort, session_id, '
-            'bot_version and task_revision in input.'),
+    'status': ('anpai status. 查询服务状态，每轮只能查一次。返回里的 supervisor_bot_id 是你自己的 32 位 bot_id'
+               '（建任务的 owner_bot 填它），dispatch_roles 是当前可派的岗位名。'),
+    'ask': ('anpai ask. 提交一个要人定的问题：input 填 context、options、recommend，然后结束本轮。'
+            '答复会作为新一轮送达。'),
+    'task': ('anpai task. 建任务：input 填 title、owner_bot（你的 32 位 bot_id，取 anpai_status 返回的 '
+             'supervisor_bot_id）和 change（布尔值 true/false）。'),
+    'dispatch': ('anpai dispatch. 按岗位给任务派执行者：顶层 task_id，input 填 task_revision（整数）和 '
+                 'role（anpai_status 返回的 dispatch_roles 之一）。'),
+    'run': ('anpai run. 旧式派工，直接指定执行者。input 填 task_id、executor、model、effort、session_id、'
+            'bot_version、task_revision。'),
 }
 MAX_MESSAGE = 1024 * 1024
+# Mirrors ms.openapi.json Role: the service accepts the same names for role dispatch.
+_ROLE = '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$'
+_REASON = {'type': 'string', 'minLength': 1, 'pattern': '\\S'}
+_GRAPH_REF = {'type': ['object', 'null'],
+              'properties': {'project': {'type': 'string', 'minLength': 1, 'description': '项目 ID'},
+                             'node': {'type': 'string', 'minLength': 1, 'description': '节点 ID'}},
+              'required': ['project', 'node'], 'additionalProperties': False,
+              'description': '可选。Graph 项目与节点；不用时省略或传 null。'}
+INPUTS = {
+    'ask': {
+        'type': 'object',
+        'description': 'DecisionInput。',
+        'properties': {
+            'context': {'type': 'string', 'minLength': 1, 'description': '要问的问题'},
+            'options': {'type': 'array', 'items': {'type': 'string', 'minLength': 1}, 'minItems': 1,
+                        'description': '可选答案，至少一项'},
+            'recommend': {'type': 'string', 'minLength': 1, 'description': '你推荐的答案，必须是 options 之一'},
+            'action': {'type': ['object', 'null'],
+                       'properties': {'target': {'type': 'object',
+                                                 'properties': {'kind': {'type': 'string', 'enum': ['core', 'plugin']},
+                                                                'plugin_id': {'type': 'string', 'minLength': 1}},
+                                                 'required': ['kind'], 'additionalProperties': False},
+                                      'action': {'type': 'string', 'minLength': 1},
+                                      'arguments': {'type': 'object'}},
+                       'required': ['target', 'action', 'arguments'], 'additionalProperties': False,
+                       'description': '可选。答复后要触发的动作；不用时省略或传 null。'},
+            'action_approve_option': {'type': ['string', 'null'], 'minLength': 1,
+                                      'description': '可选。带 action 时必填，且必须是 options 之一；'
+                                                     '没有 action 时为 null。'},
+        },
+        'required': ['context', 'options', 'recommend'],
+        'additionalProperties': False,
+    },
+    'task': {
+        'type': 'object',
+        'description': 'TaskInput。',
+        'properties': {
+            'title': {'type': 'string', 'minLength': 1,
+                      'description': '任务标题；可以写完整的任务要求和验收标准'},
+            'owner_bot': {'type': 'string', 'minLength': 1,
+                          'description': '负责这件活的主管 bot_id（32 位十六进制），不是名字。'
+                                         '填 anpai_status 返回的 supervisor_bot_id'},
+            'change': {'type': 'boolean',
+                       'description': '布尔值：true 表示要改代码或状态，false 表示只读调研'},
+            'line_id': {'type': ['string', 'null'], 'description': '可选。业务线 ID'},
+            'graph_ref': _GRAPH_REF,
+        },
+        'required': ['title', 'owner_bot', 'change'],
+        'additionalProperties': False,
+    },
+    'dispatch': {
+        'type': 'object',
+        'description': 'DispatchInput。',
+        'properties': {
+            'task_revision': {'type': 'integer', 'minimum': 1,
+                              'description': '任务当前修订号，正整数（取自任务或创建回执的 revision）'},
+            'role': {'type': 'string', 'pattern': _ROLE,
+                     'description': '岗位名，须是 anpai_status 返回的 dispatch_roles 之一'},
+            'override_reason': {'type': 'string', 'minLength': 1, 'pattern': '\\S', 'maxLength': 2048,
+                                'description': '可选。覆盖分工表规则的原因，至少一个非空白字符。'},
+            'effort_reason': {'type': 'string', 'minLength': 1, 'pattern': '\\S', 'maxLength': 2048,
+                              'description': '可选。调整思考档位的原因，至少一个非空白字符。'},
+        },
+        'required': ['task_revision', 'role'],
+        'additionalProperties': False,
+    },
+    'run': {
+        'type': 'object',
+        'description': 'RunInput。',
+        'properties': {
+            'task_id': {'type': 'string', 'minLength': 1, 'description': '任务 ID'},
+            'executor': {'type': 'string', 'minLength': 1, 'description': '执行者的 bot_id'},
+            'model': {'type': 'string', 'minLength': 1, 'description': '执行者的模型'},
+            'effort': {'type': 'string', 'minLength': 1, 'description': '执行者的档位'},
+            'session_id': {'type': 'string', 'minLength': 1, 'description': '执行者会话 ID'},
+            'bot_version': {'type': 'integer', 'minimum': 1, 'description': '执行者 Bot 的版本号，正整数'},
+            'task_revision': {'type': 'integer', 'minimum': 1, 'description': '任务当前修订号，正整数'},
+            'override_reason': {'type': 'string', 'minLength': 1, 'pattern': '\\S',
+                                'description': '可选。覆盖分工表规则的原因，至少一个非空白字符。'},
+            'effort_reason': {'type': 'string', 'minLength': 1, 'pattern': '\\S',
+                              'description': '可选。调整思考档位的原因，至少一个非空白字符。'},
+        },
+        'required': ['task_id', 'executor', 'model', 'effort', 'session_id', 'bot_version', 'task_revision'],
+        'additionalProperties': False,
+    },
+}
+# bool before int: bool is an int subclass and must report as its own kind.
+_KINDS = (('boolean', bool), ('integer', int), ('string', str), ('array', list), ('object', dict),
+          ('null', type(None)))
+_NAMES = {'object': '对象', 'array': '数组', 'string': '字符串', 'integer': '整数',
+          'boolean': '布尔值（true 或 false）', 'null': 'null'}
+_HINTS = {'\\S': '至少含一个非空白字符', _ROLE: '以字母或数字开头，只含字母、数字、_ . -，最长 64 位'}
 
 
 def input_schema(name):
-    properties = {}
+    properties, required = {}, []
     if name != 'status':
-        properties['input'] = {'type': 'object'}
+        properties['input'] = INPUTS[name]
+        required.append('input')
     if name == 'dispatch':
-        properties['task_id'] = {'type': 'string'}
-    required = list(properties)
+        properties['task_id'] = {'type': 'string', 'minLength': 1, 'description': '任务 ID'}
+        required.append('task_id')
     if name != 'status':
-        properties['idempotency_key'] = {'type': 'string', 'description': 'Reuse the same key on a retry.'}
+        properties['idempotency_key'] = {'type': 'string', 'description': '可选。重试时沿用同一个键。'}
     return {'type': 'object', 'properties': properties, 'required': required, 'additionalProperties': False}
+
+
+def _types(schema):
+    kind = schema.get('type', 'object')
+    return kind if isinstance(kind, list) else [kind]
+
+
+def _kind(value):
+    for kind, python in _KINDS:
+        if isinstance(value, python):
+            return kind
+    return type(value).__name__
+
+
+def _expected(schema):
+    text = ' 或 '.join(_NAMES[kind] for kind in _types(schema))
+    if 'minimum' in schema:
+        text = f'不小于 {schema["minimum"]} 的' + text
+    if 'maxLength' in schema:
+        text = f'{schema["maxLength"]} 个字符以内的' + text
+    return text
+
+
+def _problem(schema, value, path):
+    """First reason `value` is outside `schema`: the field and its expected type, never the value."""
+    kind = _kind(value)
+    if kind not in _types(schema):
+        return f'{path} 应为{_expected(schema)}，现在是{_NAMES.get(kind, kind)}。'
+    if isinstance(value, str):
+        if len(value) < schema.get('minLength', 0):
+            return f'{path} 不能是空字符串。' if schema.get('minLength') == 1 else f'{path} 太短。'
+        if 'maxLength' in schema and len(value) > schema['maxLength']:
+            return f'{path} 不能超过 {schema["maxLength"]} 个字符。'
+        if 'pattern' in schema and not re.search(schema['pattern'], value):
+            return f'{path} 格式不对：{_HINTS.get(schema["pattern"], "须匹配 " + schema["pattern"])}。'
+    if kind == 'integer' and 'minimum' in schema and value < schema['minimum']:
+        return f'{path} 不能小于 {schema["minimum"]}。'
+    if kind == 'array':
+        if len(value) < schema.get('minItems', 0):
+            return f'{path} 至少要有 {schema["minItems"]} 项。'
+        for index, item in enumerate(value):
+            found = _problem(schema.get('items', {}), item, f'{path}[{index}]')
+            if found:
+                return found
+    if kind == 'object':
+        props = schema.get('properties', {})
+        missing = [key for key in schema.get('required', []) if key not in value]
+        if missing:
+            return f'{path} 缺少必填字段：{"、".join(missing)}。'
+        if schema.get('additionalProperties') is False and value.keys() - props.keys():
+            return f'{path} 含未定义的字段，只允许：{"、".join(props) or "空对象"}。'
+        for key, item in value.items():
+            if key in props:
+                found = _problem(props[key], item, f'{path}.{key}')
+                if found:
+                    return found
+    return None
 
 
 def call_tool(name, arguments):
     if not isinstance(name, str) or name not in COMMANDS:
         raise CliError('FORBIDDEN', '此工具超出主管能力白名单。')
     schema = input_schema(name)
-    if (not isinstance(arguments, dict) or not set(schema['required']) <= arguments.keys()
-            or arguments.keys() - schema['properties'].keys()):
-        raise CliError('INVALID_REQUEST', '工具参数不符合约定。')
+    if not isinstance(arguments, dict):
+        raise CliError('INVALID_REQUEST',
+                       f'anpai_{name} 的参数必须是对象，现在是{_NAMES.get(_kind(arguments), _kind(arguments))}。')
+    # Same gate as before (required keys, no unknown keys, typed fields); now it names the field.
+    problem = _problem(schema, arguments, 'anpai_' + name)
+    if problem:
+        raise CliError('INVALID_REQUEST', problem)
     values = dict(arguments)
     key = values.pop('idempotency_key', None)
     if key is not None and (not isinstance(key, str) or not key):
         raise CliError('INVALID_REQUEST', '幂等键必须是非空字符串。')
-    if name != 'status' and not isinstance(arguments['input'], dict):
-        raise CliError('INVALID_REQUEST', 'input 必须是对象。')
     host, port = base_endpoint(None)
     token = session_value(True)
     path = '/v1/runs' if name == 'run' else '/v1/supervisor/tools'
