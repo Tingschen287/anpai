@@ -22,7 +22,8 @@ from pathlib import Path
 from urllib.parse import quote
 
 from ._environment import child_environment
-from .claude import ConnectorError, LeaseGate, Session, Turn
+from .claude import ConnectorError, IdleTimeout, LeaseGate, Session, Turn
+from .claude import DEFAULT_TURN_TIMEOUT
 from ._process import ProcessLifecycle
 from ._native import confirm_native
 from ._timing import _native, _valid_number
@@ -82,7 +83,7 @@ class _GrokTurn(Turn):
     init_count: int = 0
 
 
-class GrokConnector(ProcessLifecycle):
+class GrokConnector(ProcessLifecycle, IdleTimeout):
     image_input = True
     interrupt_exit_codes = (130, -signal.SIGINT)
     external_isolation = 'none'
@@ -94,7 +95,8 @@ class GrokConnector(ProcessLifecycle):
     # --permission-mode default is deliberately explicit: it stops a user config from
     # silently turning on bypassPermissions. --always-approve/--yolo are never passed.
     def __init__(self, gate, *, model=None, command=("grok",), effort=None,
-                 trust_folder=False, turn_timeout=300, cancel_timeout=10):
+                 trust_folder=False, turn_timeout=DEFAULT_TURN_TIMEOUT, cancel_timeout=10,
+                 idle_timeout=None):
         if not command or not isinstance(model, str) or not model or turn_timeout <= 0 \
                 or cancel_timeout <= 0:
             raise ValueError("command, explicit model and positive timeouts required")
@@ -104,6 +106,7 @@ class GrokConnector(ProcessLifecycle):
         # may grant it; the service must not flip this for an unknown checkout.
         self.trust_folder = bool(trust_folder)
         self.turn_timeout, self.cancel_timeout = turn_timeout, cancel_timeout
+        self.idle_timeout = idle_timeout
         self._pending_prompts = []
         self._version_probe = None
 
@@ -638,6 +641,7 @@ class GrokConnector(ProcessLifecycle):
     def _run(self, turn, prompt):
         proc, pending = turn.process, bytearray()
         started = time.monotonic()
+        turn.last_activity = started
         failure = None
         drain_deadline = None
         next_sample, detached = started + 1.0, set()
@@ -646,6 +650,7 @@ class GrokConnector(ProcessLifecycle):
 
         def map_record(line):
             self._map(turn, json.loads(line, object_pairs_hook=object_hook))
+            turn.last_activity = time.monotonic()  # A decoded stream event is activity too.
 
         try:
             if prompt.read_fd is not None:
@@ -664,7 +669,8 @@ class GrokConnector(ProcessLifecycle):
                     failure = self._cancel_failure(turn, now, drain_deadline)
                     if failure:
                         break
-                    if now - started > self.turn_timeout:
+                    if (now - started > self.turn_timeout or
+                            now - turn.last_activity > self.idle_timeout):
                         failure = "receipt_timeout" if not turn.result_seen else "drain_timeout"
                         break
                     if turn.cancel_at is not None:

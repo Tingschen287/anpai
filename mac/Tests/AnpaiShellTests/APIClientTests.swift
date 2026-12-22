@@ -219,7 +219,7 @@ struct APIClientTests {
             #expect(usage.input_tokens == nil && usage.context_used == 161)
         } else { Issue.record("missing turn identity") }
     }
-    @Test func onlyTheAnswerWriteReportsTheServicesReason() async throws {
+    @Test func onlyAnswerAndSessionMessageWritesReportServicesReason() async throws {
         let token = try tokenFile(); defer { try? FileManager.default.removeItem(at: token) }
         func client(_ status: Int, _ body: String) throws -> APIClient {
             try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token, transport: FixedTransport(status, body))
@@ -240,10 +240,26 @@ struct APIClientTests {
         let receipt = #"{"id":"d1","context":"合成问题","options":["是","否"],"recommend":"是","action":null,"action_approve_option":null,"state":"answered","answer":"是","answered_by":"owner","answered_via":"mac_signed"}"#
         let answered = try await client(201, receipt).answer(decisionID: "d1", body: .init(answer: "是", proof: "p"), key: "d1")
         #expect(answered.state == "answered")
-        // Every other write keeps the code only: a message never leaves APIClient.write.
+        // Only POST to session messages opts into the service reason.
         await #expect(throws: APIClientError.remote(status: 409, code: "CONFLICT")) {
             _ = try await client(409, expired).write(["v1", "decisions", "d1", "answer"],
                                                       body: AnpaiAPI.AnswerInput(answer: "是", proof: "p"), key: "d1", as: AnpaiAPI.Decision.self)
+        }
+        let conflict = #"{"error":{"code":"CONFLICT","message":"岗位说明摘要已变更。请保存新 Bot 版本后重试。","request_id":"secret"},"request_id":"secret"}"#
+        let messages = ["v1", "sessions", "s1", "messages"]
+        let input = AnpaiAPI.MessageInput(mid: "m", thread: "s1", to: "bot", kind: "question", body_ref: nil)
+        do {
+            _ = try await client(409, conflict).write(messages, body: input, key: "send", as: AnpaiAPI.SessionSendReceipt.self)
+            Issue.record("message write should fail")
+        } catch let error as APIClientError {
+            #expect(error == .remoteWithMessage(status: 409, code: "CONFLICT",
+                                                message: "岗位说明摘要已变更。请保存新 Bot 版本后重试。"))
+        } catch { Issue.record("unexpected error") }
+        for method in [APIClient.Method.put, .patch] {
+            await #expect(throws: APIClientError.remote(status: 409, code: "CONFLICT")) {
+                _ = try await client(409, conflict).write(messages, method: method, body: input,
+                    key: "send", version: 1, as: AnpaiAPI.SessionSendReceipt.self)
+            }
         }
     }
     @Test func requiredNullsAndPlainTextSurviveCodable() throws {
@@ -451,6 +467,71 @@ struct APIClientTests {
         #expect(try await client.status().service.isEmpty == false) // HTTP still uses bearer after cookie bootstrap.
     }
 }
+/// The catalog shape and the plain shape, and a service that refuses the catalog query.
+private actor CatalogRefusedTransport: APITransport {
+    private(set) var queries: [String] = []
+    let items: [[String: Any]]
+    init(items: [[String: Any]]) { self.items = items }
+    func socket(for request: URLRequest) async throws -> any APIEventSocket { throw URLError(.notConnectedToInternet) }
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let parts = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
+        queries.append((parts.queryItems ?? []).map { "\($0.name)=\($0.value ?? "")" }.joined(separator: "&"))
+        let refused = request.url!.query?.contains("catalog=1") == true
+        let body: Any = refused
+            ? ["error": ["code": "INVALID_REQUEST", "message": "m", "request_id": "r"]]
+            : ["items": items]
+        return (try JSONSerialization.data(withJSONObject: body),
+                HTTPURLResponse(url: request.url!, statusCode: refused ? 400 : 200, httpVersion: nil, headerFields: nil)!)
+    }
+}
+
+private func plainCapabilities() -> [String: Any] {
+    [
+        "resume": NSNull(), "stream_json": NSNull(), "interrupt": NSNull(), "json_schema": NSNull(),
+        "sandbox": "unknown", "native_resume_exclusive": NSNull(), "plan_mode_read_only": NSNull(),
+        "service_lease_required": true,
+    ]
+}
+
+extension APIClientTests {
+    @Test func catalogItemsCarryModelsEffortsAndErrorsAndLegacyItemsStayPlain() throws {
+        let catalog: [String: Any] = ["items": [[
+            "id": "opencode", "version": NSNull(), "unavailable_reason": NSNull(), "capabilities": plainCapabilities(),
+            "models": [["id": "jwipc/deepseek-v4.1-flash", "source": "configured", "supported_efforts": ["low", "high"]],
+                       ["id": "jwipc/deepseek-v4.1-flash", "source": "bundled"],
+                       ["id": "opencode/gpt-5", "source": "bundled"]],
+            "supported_efforts": ["default", "low", "medium", "high"],
+            "model_discovery_error": "timeout",
+        ]]]
+        let decoded = try JSONDecoder().decode(ConnectorList.self, from: JSONSerialization.data(withJSONObject: catalog))
+        let item = try #require(decoded.items.first)
+        #expect(item.supported_efforts == ["default", "low", "medium", "high"])
+        #expect(item.model_discovery_error == "timeout")
+        // The same id twice keeps the first spelling and its source.
+        #expect(item.catalogModels?.map(\.id) == ["jwipc/deepseek-v4.1-flash", "opencode/gpt-5"])
+        #expect(item.catalogModels?.first?.source == "configured")
+        #expect(item.catalogModels?.first?.supported_efforts == ["low", "high"])
+
+        let legacy: [String: Any] = ["items": [["id": "claude-code", "version": NSNull(),
+                                             "unavailable_reason": NSNull(), "capabilities": plainCapabilities()]]]
+        let plain = try JSONDecoder().decode(ConnectorList.self, from: JSONSerialization.data(withJSONObject: legacy))
+        #expect(plain.items.first?.models == nil)
+        #expect(plain.items.first?.supported_efforts == nil)
+        #expect(plain.items.first?.model_discovery_error == nil)
+        #expect(plain.items.first?.catalogModels == nil)
+    }
+
+    @Test func aServiceThatRefusesTheCatalogQueryFallsBackToThePlainList() async throws {
+        let token = try tokenFile(); defer { try? FileManager.default.removeItem(at: token) }
+        let transport = CatalogRefusedTransport(items: [["id": "codex", "version": NSNull(),
+                                                         "unavailable_reason": NSNull(), "capabilities": plainCapabilities()]])
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token, transport: transport)
+        let items = try await client.connectorsCatalog()
+        #expect(items.map(\.id) == ["codex"])
+        #expect(await transport.queries == ["catalog=1", ""])
+    }
+}
+
 private actor CookieRecorder: APITransport {
     let real = APILocalTransport()
     var websocket: URLRequest?

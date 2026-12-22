@@ -562,6 +562,59 @@ class SchemaTests(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 validate(schema, {'items': [{**present[0], 'unavailable_reason': invalid}]})
 
+    def test_connector_catalog_is_an_opt_in_extension_of_the_legacy_item(self):
+        op = API['paths']['/v1/connectors']['get']
+        schema = op['responses']['200']['content']['application/json']['schema']
+        legacy, extended = schema['properties']['items']['items']['oneOf']
+        self.assertEqual(legacy, {'$ref': '#/components/schemas/Connector'})
+        self.assertEqual(extended['required'], ['id', 'version', 'capabilities', 'models', 'supported_efforts'])
+        self.assertIs(extended['additionalProperties'], False)
+        # The catalog lives only on this route: Status and the embedded schemas keep the plain Connector.
+        self.assertEqual(API['components']['schemas']['Status']['properties']['connectors'], {'type': 'array', 'items': legacy})
+        self.assertNotIn('ConnectorCatalog', API['components']['schemas'])
+        caps = dict(resume=None, stream_json=None, interrupt=None, json_schema=None, sandbox='unknown',
+                    native_resume_exclusive=None, plan_mode_read_only=None, service_lease_required=True)
+        base = dict(id='opencode', version='2.6.6', capabilities=caps)
+        model = dict(id='jwipc/deepseek-v4.1-flash', source='configured')
+        efforts = ['default', 'low', 'medium', 'high']
+        full = {**base, 'models': [model, dict(id='opencode/big-pickle', source='bundled', supported_efforts=['low', 'high'])],
+                'supported_efforts': efforts}
+        for value in ({'items': [base]}, {'items': [full]}, {'items': [{**base, 'unavailable_reason': 'why'}, full]},
+                      {'items': [{**full, 'models': [], 'model_discovery_error': 'unsupported'}]},
+                      {'items': [{**full, 'unavailable_reason': 'why', 'models': [], 'model_discovery_error': 'unavailable'}]},
+                      {'items': [{**full, 'models': [{'id': 'm%d' % n, 'source': 'bundled'} for n in range(2048)]}]}):
+            with self.subTest(value=value):
+                validate(schema, value)
+        for bad in ({'models': 'x'}, {'models': [{'id': 'a b', 'source': 'bundled'}]}, {'models': [{'id': '-a', 'source': 'bundled'}]},
+                    {'models': [{'id': 'a\n', 'source': 'bundled'}]}, {'models': [{'id': '', 'source': 'bundled'}]},
+                    {'models': [{'id': 'a' * 161, 'source': 'bundled'}]}, {'models': [{'id': 'a', 'source': 'other'}]},
+                    {'models': [{'id': 'a'}]}, {'models': [{'id': 'a', 'source': 'bundled', 'name': 'A'}]},
+                    {'models': [{'id': 'a', 'source': 'bundled', 'supported_efforts': ['low', 'low']}]},
+                    {'models': [{'id': 'a', 'source': 'bundled', 'supported_efforts': ['Low']}]},
+                    {'models': [{'id': 'a', 'source': 'bundled', 'supported_efforts': ['l' * 25]}]},
+                    {'models': [{'id': 'm%d' % n, 'source': 'bundled'} for n in range(2049)]},
+                    {'supported_efforts': ['low', 'low']}, {'supported_efforts': ['low', 1]}, {'supported_efforts': 'low'},
+                    {'model_discovery_error': 'oops'}, {'model_discovery_error': None}, {'catalog': 1}):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                validate(schema, {'items': [{**full, **bad}]})
+        for missing in ('models', 'supported_efforts'):
+            with self.subTest(missing=missing), self.assertRaises(ValidationError):
+                validate(schema, {'items': [{k: v for k, v in full.items() if k != missing}]})
+
+    def test_connector_catalog_query_is_an_opt_in_integer_flag(self):
+        params = {p['name']: p['schema'] for p in API['paths']['/v1/connectors']['get']['parameters'] if p['in'] == 'query'}
+        self.assertEqual(list(params), ['catalog', 'refresh'])
+        for name, schema in params.items():
+            self.assertEqual((schema['type'], schema['enum'], schema['default']), ('integer', [0, 1], 0), name)
+            validate(schema, 0)
+            validate(schema, 1)
+            for bad in (2, -1, '1', '01', 1.5, True, None):
+                with self.subTest(name=name, bad=bad), self.assertRaises(ValidationError):
+                    validate(schema, bad)
+        self.assertEqual([p['name'] for p in API['paths']['/v1/connectors']['get']['parameters'] if p.get('required')], [])
+        fixture = next(f for f in FIXTURES if f['path'] == '/v1/connectors')
+        self.assertNotIn('query', fixture)  # the legacy request carries no query at all
+
     def test_resume_requires_bound_human_proof(self):
         request = {'lease_id':'lease-1','generation':1,'confirm':True,'proof':'x'*32}
         validate({'$ref':'#/components/schemas/ResumeInput'}, request)
@@ -1060,6 +1113,17 @@ class HttpTests(unittest.TestCase):
 
     def test_no_human_proof_in_mock(self):
         self.assertEqual(self.request('/v1/decisions/d/answer','POST',{'answer':'fixture','proof':'fake'})[0],403)
+
+    def test_connector_catalog_query_is_validated_before_the_handler(self):
+        for query in ('catalog=2', 'catalog=abc', 'catalog=-1', 'refresh=7', 'catalog=1&refresh=x'):
+            with self.subTest(query=query):
+                status, body = self.request('/v1/connectors?' + query)
+                self.assertEqual((status, body['error']['code']), (400, 'INVALID_REQUEST'))
+        for query in ('catalog=0', 'catalog=1', 'refresh=1', 'catalog=1&refresh=1'):
+            with self.subTest(query=query):
+                status, listing = self.request('/v1/connectors?' + query)
+                self.assertEqual(status, 200)
+                validate({'$ref': '#/components/schemas/Connector'}, listing['items'][0])  # the mock keeps the legacy shape
 
     def test_content_upload_session_history_and_authorized_read(self):
         status, ref = self.request('/v1/content', 'POST', {'text':'hello', 'media_type':'text/plain'})

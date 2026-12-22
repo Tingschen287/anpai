@@ -1,6 +1,7 @@
 """Codex exec adapter; no authentication or ~/.codex configuration access."""
 from core.connectors._environment import child_environment
-from core.connectors.claude import ConnectorError, LeaseGate, Session, Turn
+from core.connectors.claude import ConnectorError, IdleTimeout, LeaseGate, Session, Turn
+from core.connectors.claude import DEFAULT_TURN_TIMEOUT
 from ._native import confirm_native
 from ._timing import CodexTiming
 from ._process import ProcessLifecycle
@@ -29,7 +30,7 @@ BYPASS = ("--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-ho
           "--approve-for-me", "--full-auto", "--yolo")
 
 
-class CodexConnector(ProcessLifecycle):
+class CodexConnector(ProcessLifecycle, IdleTimeout):
     image_input = True
     interrupt_exit_codes = (1, -signal.SIGINT)
     external_isolation = 'none'
@@ -44,7 +45,7 @@ class CodexConnector(ProcessLifecycle):
                         service_lease_required=True)
 
     def __init__(self, gate, *, command=("codex",), model=None, effort=None,
-                 turn_timeout=300, cancel_timeout=10):
+                 turn_timeout=DEFAULT_TURN_TIMEOUT, cancel_timeout=10, idle_timeout=None):
         if turn_timeout <= 0 or cancel_timeout <= 0 or not command:
             raise ValueError("positive timeouts and command required")
         if effort is not None and effort not in EFFORTS:
@@ -52,6 +53,7 @@ class CodexConnector(ProcessLifecycle):
         self.gate, self.command = gate, tuple(command)
         self.model, self.effort = model, effort
         self.turn_timeout, self.cancel_timeout = turn_timeout, cancel_timeout
+        self.idle_timeout = idle_timeout
         self._usage = {}  # native thread id -> cumulative (input, output)
 
     def start(self, session_id, workdir, *, lease_id, generation, principal):
@@ -359,11 +361,13 @@ class CodexConnector(ProcessLifecycle):
     def _run(self, turn, prompt):
         proc, pending, seen = turn.process, bytearray(), {"text": {}, "tools": set(), "denials": []}
         started, failure = time.monotonic(), None
+        turn.last_activity = started
         drain_deadline = None
         next_sample, detached = started + 1.0, set()
 
         def map_record(line):
             self._map(turn, json.loads(line), seen)
+            turn.last_activity = time.monotonic()  # A decoded stream event is activity too.
 
         try:
             with selectors.DefaultSelector() as selector:
@@ -380,7 +384,8 @@ class CodexConnector(ProcessLifecycle):
                     failure = self._cancel_failure(turn, now, drain_deadline)
                     if failure:
                         break
-                    if now - started > self.turn_timeout:
+                    if (now - started > self.turn_timeout or
+                            now - turn.last_activity > self.idle_timeout):
                         failure = "receipt_timeout" if not turn.result_seen else "drain_timeout"
                         break
                     for key, _ in selector.select(.05):

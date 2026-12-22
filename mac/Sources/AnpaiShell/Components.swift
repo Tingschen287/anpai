@@ -423,3 +423,264 @@ public struct ChatSidebarFill: View {
         }
     }
 }
+
+// MARK: - Form controls
+
+/// The sizes every field and floating layer in the app shares.
+public enum FormMetrics {
+    /// One line of a text field.
+    public static let fieldHeight: CGFloat = 36
+    public static let fieldRadius: CGFloat = 9
+    /// The floating layer: 16pt corners, about 360pt wide, 40pt rows.
+    public static let popoverRadius: CGFloat = 16
+    public static let popoverWidth: CGFloat = 360
+    public static let popoverRow: CGFloat = 40
+    /// How tall a floating list may grow before it scrolls inside itself.
+    public static let popoverListHeight: CGFloat = 320
+}
+
+/// The one box every text field sits in: the paper fill, one edge color, the keyboard's 2pt focus ring
+/// and a fixed height, so a single line is 36 points and nothing moves when the focus arrives. The field
+/// keeps its own behaviour (input method, Return, paste, drag); this only draws the frame.
+public struct ChatFieldBox<Content: View>: View {
+    let focused: Bool
+    var minHeight: CGFloat
+    var cornerRadius: CGFloat
+    @ViewBuilder let content: () -> Content
+    @Environment(\.colorScheme) private var scheme
+
+    public init(focused: Bool, minHeight: CGFloat = FormMetrics.fieldHeight,
+                cornerRadius: CGFloat = FormMetrics.fieldRadius,
+                @ViewBuilder content: @escaping () -> Content) {
+        self.focused = focused
+        self.minHeight = minHeight
+        self.cornerRadius = cornerRadius
+        self.content = content
+    }
+
+    public var body: some View {
+        let dark = scheme == .dark
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content()
+            .font(.system(size: Metrics.chatNote))
+            .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
+            .padding(.horizontal, Space.xs)
+            .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .leading)
+            .background(ChatPalette.surface(.paper, dark: dark), in: shape)
+            .overlay {
+                shape.strokeBorder(ChatPalette.edge(dark))
+                    .allowsHitTesting(false).accessibilityHidden(true)
+            }
+            .chatFocusRing(focused)
+    }
+}
+
+/// A field's clear button. It keeps its 20pt place whether or not it shows, so the words never jump.
+public struct ChatFieldClearButton: View {
+    let visible: Bool
+    let help: String
+    let action: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    public init(visible: Bool, help: String, action: @escaping () -> Void) {
+        self.visible = visible
+        self.help = help
+        self.action = action
+    }
+
+    public var body: some View {
+        Button(action: action) {
+            Image(systemName: "xmark.circle.fill")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(ChatPalette.ink(.mute, dark: scheme == .dark))
+                .frame(width: 20, height: 20)
+        }
+        .buttonStyle(ChatButtonStyle(radius: 10))
+        .opacity(visible ? 1 : 0)
+        .disabled(!visible)
+        .accessibilityLabel(help)
+        .animation(Motion.animation(.micro), value: visible)
+    }
+}
+
+/// What a choice's trigger shows: the current value or the placeholder, and the chevron.
+public struct ChoiceCapsuleLabel: View {
+    let text: String
+    let placeholder: String
+    @Environment(\.colorScheme) private var scheme
+
+    public init(text: String, placeholder: String) {
+        self.text = text
+        self.placeholder = placeholder
+    }
+
+    public var body: some View {
+        let dark = scheme == .dark
+        HStack(spacing: Space.xxs) {
+            Text(text.isEmpty ? placeholder : text)
+                .font(.system(size: Metrics.chatNote))
+                .foregroundStyle(text.isEmpty ? ChatPalette.ink(.mute, dark: dark) : ChatPalette.ink(.primary, dark: dark))
+                .lineLimit(1)
+            Spacer(minLength: Space.xxs)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+        }
+        .padding(.horizontal, Space.xs)
+        .frame(maxWidth: .infinity, minHeight: FormMetrics.fieldHeight)
+        .background(ChatPalette.surface(.paper, dark: dark),
+                    in: RoundedRectangle(cornerRadius: FormMetrics.fieldRadius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: FormMetrics.fieldRadius, style: .continuous)
+                .strokeBorder(ChatPalette.edge(dark))
+                .allowsHitTesting(false).accessibilityHidden(true)
+        }
+    }
+}
+
+/// A trigger capsule and the single-choice layer it opens. The system places the layer, so it flips at a
+/// screen edge on its own; the content scrolls inside itself and keeps the card color, opaque even when
+/// the system asks to reduce transparency.
+public struct ChoicePopover<Content: View>: View {
+    let title: String
+    let identifier: String
+    let text: String
+    let placeholder: String
+    @Binding var isOpen: Bool
+    @ViewBuilder let content: () -> Content
+
+    public init(title: String, identifier: String, text: String, placeholder: String,
+                isOpen: Binding<Bool>, @ViewBuilder content: @escaping () -> Content) {
+        self.title = title
+        self.identifier = identifier
+        self.text = text
+        self.placeholder = placeholder
+        _isOpen = isOpen
+        self.content = content
+    }
+
+    public var body: some View {
+        Button { isOpen.toggle() } label: {
+            ChoiceCapsuleLabel(text: text, placeholder: placeholder)
+        }
+        .buttonStyle(ChatButtonStyle(radius: FormMetrics.fieldRadius))
+        .popover(isPresented: $isOpen, arrowEdge: .bottom) {
+            content()
+                .frame(width: FormMetrics.popoverWidth)
+                .choicePopoverSurface()
+        }
+        .accessibilityLabel(title)
+        .accessibilityIdentifier(identifier)
+    }
+}
+
+extension View {
+    /// The floating layer's own surface: the card color and 16pt corners. It is opaque, so nothing shows
+    /// through when the system asks to reduce transparency.
+    public func choicePopoverSurface() -> some View {
+        modifier(ChoicePopoverSurface())
+    }
+}
+
+private struct ChoicePopoverSurface: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        content
+            .background(ChatPalette.surface(.card, dark: scheme == .dark))
+            .clipShape(RoundedRectangle(cornerRadius: FormMetrics.popoverRadius, style: .continuous))
+    }
+}
+
+/// One row of a choice: 40 points tall, the hover fill under the mouse, and a tick on the trailing side
+/// when it is the current value.
+public struct ChoiceRow: View {
+    let title: String
+    var detail: String?
+    let selected: Bool
+    var enabled: Bool
+    let action: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    public init(title: String, detail: String? = nil, selected: Bool, enabled: Bool = true,
+                action: @escaping () -> Void) {
+        self.title = title
+        self.detail = detail
+        self.selected = selected
+        self.enabled = enabled
+        self.action = action
+    }
+
+    public var body: some View {
+        let dark = scheme == .dark
+        Button(action: action) {
+            HStack(spacing: Space.xs) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(title)
+                        .font(.system(size: Metrics.chatNote))
+                        .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
+                        .lineLimit(1)
+                    if let detail {
+                        Text(detail)
+                            .font(.system(size: Metrics.chatCaption))
+                            .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: Space.xs)
+                Image(systemName: "checkmark")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
+                    .opacity(selected ? 1 : 0)
+            }
+            .padding(.horizontal, Space.s)
+            .frame(maxWidth: .infinity, minHeight: FormMetrics.popoverRow, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(ChatRowButtonStyle(selected: selected))
+        .disabled(!enabled)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+}
+
+/// A few options side by side, all visible: the same hover and selection fills as a choice row, with the
+/// chosen one raised on the paper fill.
+public struct ChoiceSegmented<Value: Hashable>: View {
+    let options: [(value: Value, title: String)]
+    @Binding var selection: Value
+    @Environment(\.colorScheme) private var scheme
+
+    public init(options: [(value: Value, title: String)], selection: Binding<Value>) {
+        self.options = options
+        _selection = selection
+    }
+
+    public var body: some View {
+        let dark = scheme == .dark
+        HStack(spacing: 0) {
+            ForEach(options.indices, id: \.self) { index in
+                let option = options[index]
+                let chosen = option.value == selection
+                Button { selection = option.value } label: {
+                    Text(option.title)
+                        .font(.system(size: Metrics.chatNote))
+                        .foregroundStyle(ChatPalette.ink(chosen ? .primary : .secondary, dark: dark))
+                        .frame(maxWidth: .infinity, minHeight: Metrics.chatAction)
+                        .background {
+                            if chosen {
+                                RoundedRectangle(cornerRadius: FormMetrics.fieldRadius - Space.xxs, style: .continuous)
+                                    .fill(ChatPalette.surface(.paper, dark: dark))
+                            }
+                        }
+                }
+                .buttonStyle(ChatButtonStyle(radius: FormMetrics.fieldRadius - Space.xxs))
+                .accessibilityAddTraits(chosen ? [.isSelected] : [])
+            }
+        }
+        .padding(Space.xxs)
+        .background(ChatPalette.surface(.selected, dark: dark),
+                    in: RoundedRectangle(cornerRadius: FormMetrics.fieldRadius, style: .continuous))
+        .animation(Motion.animation(.quick), value: selection)
+    }
+}
+

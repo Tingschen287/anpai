@@ -822,13 +822,30 @@ def _discard_prepared(backend, sid):
             sessions.pop(sid, None)
 
 
+def _role_request_problem(body):
+    """Name the first invalid field of a role dispatch; never echo a submitted value or key."""
+    if not isinstance(body, dict):
+        return '请求体必须是 JSON 对象。'
+    if body.keys() - {'task_revision', 'role', *REASONS}:
+        return '含未定义的字段，只允许：task_revision、role、override_reason、effort_reason。'
+    if 'task_revision' not in body:
+        return '缺少必填字段：task_revision。'
+    if type(body['task_revision']) is not int or not 0 < body['task_revision'] <= 2**63 - 1:
+        return 'task_revision 应为不小于 1 的整数（任务当前的 revision）。'
+    if 'role' not in body:
+        return '缺少必填字段：role。'
+    if not isinstance(body['role'], str) or not dispatch_rules.ROLE.fullmatch(body['role']):
+        return 'role 应为有效岗位名（字母、数字、_ . -，以字母或数字开头，最长 64 位）；可用岗位见 status 的 dispatch_roles。'
+    for key in REASONS:
+        if key in body and (not isinstance(body[key], str) or not 0 < len(body[key].strip()) <= 2048):
+            return f'{key} 应为 1–2048 个字符的非空白字符串。'
+    return None
+
+
 def create_for_role(backend, params, query, body, headers):
-    if (not isinstance(body, dict) or body.keys() - {'task_revision', 'role', *REASONS}
-            or type(body.get('task_revision')) is not int or not 0 < body['task_revision'] <= 2**63 - 1
-            or not isinstance(body.get('role'), str) or not dispatch_rules.ROLE.fullmatch(body['role'])
-            or any(not isinstance(body[key], str) or not 0 < len(body[key].strip()) <= 2048
-                   for key in REASONS if key in body)):
-        raise APIError(400, 'INVALID_REQUEST')
+    problem = _role_request_problem(body)
+    if problem:
+        raise APIError(400, 'INVALID_REQUEST', problem)
     who = identity(backend, headers, write=True)
     if who['session_id'] is None:
         raise APIError(403, 'FORBIDDEN')

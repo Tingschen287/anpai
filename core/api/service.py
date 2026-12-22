@@ -350,7 +350,12 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             value, schema = values[0], param.get('schema', {})
             if schema.get('type') == 'integer':
-                if not re.fullmatch(r'[0-9]+', value):
+                # An enum is matched as the exact text the contract wrote. Anything else must be
+                # a short run of digits, so an enormous number can never reach int() and every
+                # malformed value stays a 400.
+                choices = [str(item) for item in schema.get('enum', [])]
+                valid = value in choices if choices else re.fullmatch(r'[0-9]{1,19}', value) is not None
+                if not valid:
                     raise APIError(400, 'INVALID_REQUEST')
                 number = int(value)
                 if number < schema.get('minimum', 0) or number > schema.get('maximum', number):

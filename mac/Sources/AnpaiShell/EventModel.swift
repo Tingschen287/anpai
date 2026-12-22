@@ -222,7 +222,7 @@ final class EventModel {
     private static func isDefinitiveRetryFailure(_ error: any Error) -> Bool {
         guard let apiError = error as? APIClientError else { return false }
         switch apiError {
-        case .remote(let status, _):
+        case .remote(let status, _), .remoteWithMessage(let status, _, _):
             return (400..<500).contains(status)
         case .invalidEndpoint, .insecureToken, .invalidRequest:
             return true
@@ -444,7 +444,7 @@ final class EventModel {
     static func errorDetail(_ error: any Error) -> ErrorDetail {
         if let apiError = error as? APIClientError {
             switch apiError {
-            case .remote(let status, let code):
+            case .remote(let status, let code), .remoteWithMessage(let status, let code, _):
                 let cleaned = cleanCode(code)
                 let detail = cleaned.isEmpty ? "\(status)" : "\(cleaned) · \(status)"
                 if code == "NOT_IMPLEMENTED" || status == 405 {
