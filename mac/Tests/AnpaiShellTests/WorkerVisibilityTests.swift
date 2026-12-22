@@ -25,8 +25,9 @@ private func session(_ id: String = "s1", bot: String = "bot", state: String = "
         "state": state, "origin": "dispatch", "workdir": "fixture", "started_at": started,
     ])
 }
-private func taskJSON(_ id: String, owner: String, state: String = "running", revision: Int = 1) -> [String: Any] {
-    ["title": "修好登录页", "owner_bot": owner, "change": false, "line_id": NSNull(), "graph_ref": NSNull(),
+private func taskJSON(_ id: String, owner: String, state: String = "running", revision: Int = 1,
+                      title: String = "修好登录页") -> [String: Any] {
+    ["title": title, "owner_bot": owner, "change": false, "line_id": NSNull(), "graph_ref": NSNull(),
      "id": id, "state": state, "evidence": [], "external_ref": NSNull(), "created_by": "bot", "revision": revision]
 }
 private func runJSON(_ id: String, task: String, executor: String, session: String, status: String) -> [String: Any] {
@@ -62,16 +63,19 @@ private struct OfflineTransport: APITransport {
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) { throw URLError(.notConnectedToInternet) }
 }
 
-/// The turn-status reads of one turn. The first `failures` reads are lost; a held read waits for the test.
+/// The turn-status reads of one turn. The first `failures` reads are lost; a held read waits for the
+/// test, and is lost too if the test says so.
 private actor TurnStatusTransport: APITransport {
     private(set) var turnReads = 0
     private var failures = 0
     private var hold = false
+    private var loseHeld = false
     var state = "succeeded"
     let parked = TestLatch()
     private let release = TestLatch()
     func failNext(_ count: Int) { failures = count }
     func holdFollowing() { hold = true }
+    func loseHeldRead() { loseHeld = true }
     func releaseParked() { release.open() }
     func socket(for request: URLRequest) async throws -> any APIEventSocket { throw URLError(.notConnectedToInternet) }
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
@@ -84,6 +88,7 @@ private actor TurnStatusTransport: APITransport {
                 hold = false
                 parked.open()
                 try await release.wait()
+                if loseHeld { throw URLError(.networkConnectionLost) }
             }
             let body = try JSONSerialization.data(withJSONObject: [
                 "id": "t1", "session_id": "s1", "state": state, "started_at": "2026-11-09T00:00:00Z"])
@@ -96,11 +101,18 @@ private actor TurnStatusTransport: APITransport {
     }
 }
 
-/// Serves `GET /v1/tasks/{id}/runs` from what the test staged, and an empty history.
+/// Serves `GET /v1/tasks/{id}/runs` from what the test staged, and an empty history. A held read
+/// waits for the test and answers what was staged when it was asked, as a slow service would.
 private actor RunsTransport: APITransport {
     private var runs: [String: [[String: Any]]] = [:]
     private(set) var runReads: [String] = []
+    private var held: Set<String> = []
+    private var parked = TestLatch()
+    private var gate = TestLatch()
     func stage(_ rows: [[String: Any]], for task: String) { runs[task] = rows }
+    func holdNext(of task: String) { held.insert(task); parked = TestLatch(); gate = TestLatch() }
+    func waitParked() async throws { try await parked.wait() }
+    func releaseParked() { gate.open() }
     func socket(for request: URLRequest) async throws -> any APIEventSocket { throw URLError(.notConnectedToInternet) }
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let url = request.url!
@@ -108,7 +120,13 @@ private actor RunsTransport: APITransport {
         let parts = url.path.split(separator: "/").map(String.init)
         if parts.count == 4, parts[0] == "v1", parts[1] == "tasks", parts[3] == "runs" {
             runReads.append(parts[2])
-            return (try JSONSerialization.data(withJSONObject: ["items": runs[parts[2]] ?? [], "next_after": NSNull()]), ok)
+            let rows = runs[parts[2]] ?? []
+            if held.remove(parts[2]) != nil {
+                let parked = self.parked, gate = self.gate
+                parked.open()
+                try await gate.wait()
+            }
+            return (try JSONSerialization.data(withJSONObject: ["items": rows, "next_after": NSNull()]), ok)
         }
         if url.path.hasSuffix("/messages") {
             return (try JSONSerialization.data(withJSONObject: ["items": [], "next_after": NSNull()]), ok)
@@ -138,6 +156,29 @@ private actor RunsTransport: APITransport {
     return ids
 }
 
+/// The accessibility label of the element with this identifier, drawn windowless.
+@MainActor private func label(_ identifier: String, in host: NSView) -> String? {
+    host.layoutSubtreeIfNeeded()
+    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.04))
+    var found: String?
+    func visit(_ node: AnyObject, _ depth: Int) {
+        guard depth < 50, found == nil else { return }
+        if node.accessibilityIdentifier?() == identifier {
+            found = node.accessibilityLabel?()
+            return
+        }
+        for child in (node.accessibilityChildren?() ?? nil) ?? [] { visit(child as AnyObject, depth + 1) }
+    }
+    visit(host, 0)
+    return found
+}
+
+/// The idle session the stream sends for `s1` of `bot`.
+private func idleSessionJSON() -> [String: Any] {
+    ["id": "s1", "bot_id": "bot", "bot_version": 1, "cli": "codex", "cli_session_id": "native",
+     "state": "idle", "origin": "human", "workdir": "fixture", "started_at": "2026-11-09T00:00:00Z"]
+}
+
 extension ConversationTests {
     // MARK: 「正在重新查这一轮的状态…」 never outlives the turn
 
@@ -148,7 +189,7 @@ extension ConversationTests {
         let (model, token) = try Fixture.model(transport)
         defer { try? FileManager.default.removeItem(at: token) }
         model.bots = [try bot()]
-        model.sessions = [try session()]
+        model.sessions = [try session(state: "busy")]
         model.selectedBotID = "bot"; model.selectedSessionID = "s1"; model.connection = .connected
         model.turns = [.init(id: "t1", sessionID: "s1")]
         await transport.failNext(1)
@@ -187,10 +228,7 @@ extension ConversationTests {
                     "ended_at": "2026-11-09T00:00:30Z", "duration_ms": 30000,
                 ]))
             } else {
-                model.apply(try streamEvent(2, "session.state", [
-                    "id": "s1", "bot_id": "bot", "bot_version": 1, "cli": "codex", "cli_session_id": "native",
-                    "state": "idle", "origin": "human", "workdir": "fixture", "started_at": "2026-11-09T00:00:00Z",
-                ]))
+                model.apply(try streamEvent(2, "session.state", idleSessionJSON()))
             }
             #expect(model.chatFooter == nil)
             await transport.releaseParked()
@@ -226,6 +264,35 @@ extension ConversationTests {
         await transport.releaseParked()
         try await BoundedWait.until("the poll to end") { await model.waitForPolls() }
         #expect(model.chatFooter == nil)
+    }
+
+    /// A read still away when the turn settles or the session comes to rest, and then lost, does
+    /// not put the line back: the loop ends there, with nothing left to ask.
+    @Test func aLostReadAfterTheTurnSettledEndsThePollWithoutTheLine() async throws {
+        for settlesTurn in [false, true] {
+            let transport = TurnStatusTransport()
+            let (model, token) = try Fixture.model(transport)
+            defer { try? FileManager.default.removeItem(at: token) }
+            model.bots = [try bot()]
+            model.sessions = [try session(state: "busy")]
+            model.selectedBotID = "bot"; model.selectedSessionID = "s1"; model.connection = .connected
+            model.turns = [.init(id: "t1", sessionID: "s1")]
+            await transport.failNext(1)
+            await transport.holdFollowing()
+            await transport.loseHeldRead()
+            model.apply(try outputEvent(1))
+            try await transport.parked.wait()
+            #expect(model.chatFooter == ConversationModel.turnStatusNotice)
+            // While the second read is held, the stream settles the turn, or the session comes to rest.
+            if settlesTurn { model.applyTurnState(session: "s1", turn: "t1", state: "succeeded") }
+            else { model.apply(try streamEvent(2, "session.state", idleSessionJSON())) }
+            #expect(model.chatFooter == nil)
+            // The held read is lost after all.
+            await transport.releaseParked()
+            try await BoundedWait.until("the poll to end") { await model.waitForPolls() }
+            #expect(model.chatFooter == nil && model.footerMessage == nil && model.message == nil)
+            #expect(await transport.turnReads == 2)
+        }
     }
 
     // MARK: The roster row of a staff member
@@ -299,6 +366,42 @@ extension ConversationTests {
         #expect(model.workerActivity(for: "w2") == .idle && model.detail(for: reviewer).status == nil)
     }
 
+    /// Only a person's latest session speaks. An older one the service never confirmed does not hold
+    /// the person once a newer one is at rest; a latest one that is busy or unconfirmed still does.
+    @Test func aWorkerRowFollowsItsLatestSessionOnly() async throws {
+        let transport = RunsTransport()
+        let (model, token) = try Fixture.model(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let coder = try bot("w1", type: "worker", executors: [["cli": "codex", "model": "gpt-6.3-astra", "effort": "high"]])
+        model.bots = [try bot("bot", type: "lead"), coder]
+        model.selectedBotID = "bot"; model.connection = .connected
+        let older = "2026-12-22T08:00:00Z", newer = "2026-12-22T09:00:00Z"
+        // An older session left `unknown`, then a newer one at rest.
+        model.sessions = [try session("s1", bot: "w1", state: "unknown", started: older),
+                          try session("s2", bot: "w1", state: "idle", started: newer)]
+        let atRest = model.detail(for: coder)
+        #expect(atRest.line == "Codex · gpt-6.3-astra" && atRest.status == nil)
+        #expect(model.workerActivity(for: "w1") == .idle)
+        // The other way round: the latest session is the one nobody confirmed.
+        model.sessions = [try session("s1", bot: "w1", state: "idle", started: older),
+                          try session("s2", bot: "w1", state: "unknown", started: newer)]
+        #expect(model.detail(for: coder).line == "超时待确认" && model.detail(for: coder).status == "unknown")
+        // The latest session busy without a known run is work; a busy one that is not the latest is not,
+        // until its run is known.
+        model.sessions = [try session("s1", bot: "w1", state: "busy", started: older),
+                          try session("s2", bot: "w1", state: "idle", started: newer)]
+        #expect(model.detail(for: coder).status == nil)
+        model.sessions = [try session("s1", bot: "w1", state: "idle", started: older),
+                          try session("s2", bot: "w1", state: "busy", started: newer)]
+        #expect(model.detail(for: coder).line == "正在干活" && model.detail(for: coder).status == "running")
+        model.sessions = [try session("s1", bot: "w1", state: "busy", started: older),
+                          try session("s2", bot: "w1", state: "idle", started: newer)]
+        await transport.stage([runJSON("r1", task: "t1", executor: "w1", session: "s1", status: "running")], for: "t1")
+        model.apply(try streamEvent(1, "task.updated", taskJSON("t1", owner: "bot")))
+        await model.waitForWorkerRuns()
+        #expect(model.detail(for: coder).line == "正在干活 · 修好登录页" && model.detail(for: coder).status == "running")
+    }
+
     // MARK: The supervisor's live bar
 
     /// Only the open supervisor's own tasks are shown, newest run of each `running` task, running
@@ -369,6 +472,90 @@ extension ConversationTests {
                                     "supervisor-worker-r5", "supervisor-worker-r2", "supervisor-worker-r3"]))
         model.selectedBotID = "w1"
         #expect(identifiers(barHost(model)).isEmpty)
+    }
+
+    /// One person running two of the supervisor's tasks gets two cards and is counted once.
+    @Test func theSummaryCountsEachPersonOnceHoweverManyTasksTheyRun() async throws {
+        let transport = RunsTransport()
+        let (model, token) = try Fixture.model(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        model.bots = [try bot("bot", type: "lead"), try bot("w1", type: "worker"), try bot("w2", type: "worker")]
+        model.selectedBotID = "bot"; model.connection = .connected
+        await transport.stage([runJSON("r1", task: "t1", executor: "w1", session: "s1", status: "running")], for: "t1")
+        await transport.stage([runJSON("r2", task: "t2", executor: "w1", session: "s2", status: "running")], for: "t2")
+        await transport.stage([runJSON("r3", task: "t3", executor: "w2", session: "s3", status: "running")], for: "t3")
+        for (seq, id, title) in [(1, "t1", "修好登录页"), (2, "t2", "补上测试"), (3, "t3", "写接口文档")] {
+            model.apply(try streamEvent(seq, "task.updated", taskJSON(id, owner: "bot", title: title)))
+        }
+        await model.waitForWorkerRuns()
+        let runs = model.supervisorRuns()
+        #expect(runs.count == 3 && runs.map(\.botID).sorted() == ["w1", "w1", "w2"])
+        #expect(SupervisorRun.summary(runs) == "手下动态 · 2 位在干活 · 3 项")
+        #expect(SupervisorRun.summary(runs.filter { $0.botID == "w1" }) == "手下动态 · 1 位在干活 · 2 项")
+        #expect(SupervisorRun.summary(runs.filter { $0.botID == "w2" }) == "手下动态 · 1 位在干活")
+        #expect(SupervisorRun.summary([]) == "手下动态")
+        // Each card is named after its task, so the same person's two read apart.
+        let host = barHost(model)
+        #expect(identifiers(host).isSuperset(of: ["supervisor-worker-r1", "supervisor-worker-r2", "supervisor-worker-r3"]))
+        #expect(label("supervisor-worker-r1", in: host) == "员工w1，运行中，修好登录页")
+        #expect(label("supervisor-worker-r2", in: host) == "员工w1，运行中，补上测试")
+        #expect(label("supervisor-worker-r3", in: host) == "员工w2，运行中，写接口文档")
+    }
+
+    /// A read of a task's runs that began before the stream said a run ended answers the old state;
+    /// the finish it already has is kept, and the run is not turned back to `running`.
+    @Test func aRunsReadThatBeganBeforeAFinishKeepsTheFinishedRun() async throws {
+        let transport = RunsTransport()
+        let (model, token) = try Fixture.model(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        model.bots = [try bot("bot", type: "lead"), try bot("w1", type: "worker")]
+        model.selectedBotID = "bot"; model.connection = .connected
+        await transport.stage([runJSON("r1", task: "t1", executor: "w1", session: "s1", status: "running")], for: "t1")
+        model.apply(try streamEvent(1, "task.updated", taskJSON("t1", owner: "bot")))
+        await model.waitForWorkerRuns()
+        #expect(model.supervisorRuns().map(\.kind) == [.running])
+        // A re-read is asked for and held; while it is away the stream says r1 ended.
+        await transport.holdNext(of: "t1")
+        model.apply(try streamEvent(2, "task.updated", taskJSON("t1", owner: "bot")))
+        try await transport.waitParked()
+        model.apply(try streamEvent(3, "run.finished", runJSON("r1", task: "t1", executor: "w1", session: "s1", status: "done")))
+        #expect(model.supervisorRuns().map(\.kind) == [.done])
+        // The held read answers what was staged when it was asked: r1 still running.
+        await transport.releaseParked()
+        await model.waitForWorkerRuns()
+        #expect(await transport.runReads == ["t1", "t1"])
+        #expect(model.taskRuns["t1"]?.map(\.status) == ["done"])
+        #expect(model.supervisorRuns().map(\.id) == ["r1"] && model.supervisorRuns().first?.kind == .done)
+    }
+
+    /// An update that comes while a task's runs are being read, a new revision or a new run under the
+    /// same one, is followed by one more read once the first ends; the first answer does not stand.
+    @Test func aRunsReadThatBeganBeforeAnUpdateReadsOnceMoreAfterIt() async throws {
+        for bumpsRevision in [false, true] {
+            let transport = RunsTransport()
+            let (model, token) = try Fixture.model(transport)
+            defer { try? FileManager.default.removeItem(at: token) }
+            model.bots = [try bot("bot", type: "lead"), try bot("w1", type: "worker")]
+            model.selectedBotID = "bot"; model.connection = .connected
+            await transport.stage([runJSON("r1", task: "t1", executor: "w1", session: "s1", status: "running")], for: "t1")
+            model.apply(try streamEvent(1, "task.updated", taskJSON("t1", owner: "bot")))
+            await model.waitForWorkerRuns()
+            // A re-read is asked for and held; while it is away the task is updated again and a second
+            // run has started under it.
+            await transport.holdNext(of: "t1")
+            model.apply(try streamEvent(2, "task.updated", taskJSON("t1", owner: "bot")))
+            try await transport.waitParked()
+            await transport.stage([runJSON("r1", task: "t1", executor: "w1", session: "s1", status: "failed"),
+                                   runJSON("r2", task: "t1", executor: "w1", session: "s2", status: "running")], for: "t1")
+            model.apply(try streamEvent(3, "task.updated", taskJSON("t1", owner: "bot", revision: bumpsRevision ? 2 : 1)))
+            await transport.releaseParked()
+            await model.waitForWorkerRuns()
+            // The held read answers one running run from before the update; the follow-up has both.
+            #expect(await transport.runReads == ["t1", "t1", "t1"])
+            #expect(model.taskRuns["t1"]?.map(\.id) == ["r1", "r2"])
+            #expect(model.supervisorRuns().map(\.run.id) == ["r2"] && model.supervisorRuns().first?.kind == .running)
+            #expect(model.workerActivity(for: "w1").runID == "r2")
+        }
     }
 
     /// While the service is away nothing is read, and the runs of a task are read once per revision,

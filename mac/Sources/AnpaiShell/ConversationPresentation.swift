@@ -406,6 +406,8 @@ struct SupervisorRun: Identifiable, Equatable {
     let finishedAt: Date?
 
     var id: String { run.id }
+    /// Who runs it; one person may run several tasks at once.
+    var botID: String { run.executor }
     /// Running first, then what waits for the supervisor, then what just finished.
     var rank: Int {
         switch kind {
@@ -444,12 +446,16 @@ struct SupervisorRun: Identifiable, Equatable {
             : date.formatted(.dateTime.month(.defaultDigits).day()) + " " + clock + " 开始"
     }
 
-    /// The bar's one line: who is busy, what waits, what just finished.
+    /// The bar's one line: who is busy, what waits, what just finished. People are counted once
+    /// however many tasks they run; the tasks are added when there are more of them than people.
     static func summary(_ runs: [SupervisorRun]) -> String {
         func count(_ kind: Kind) -> Int { runs.filter { $0.kind == kind }.count }
         var parts: [String] = []
-        let running = count(.running)
-        if running > 0 { parts.append("\(running) 位在干活") }
+        let running = runs.filter { $0.kind == .running }
+        let people = Set(running.map(\.botID)).count
+        if people > 0 {
+            parts.append(running.count > people ? "\(people) 位在干活 · \(running.count) 项" : "\(people) 位在干活")
+        }
         let unknown = count(.unknown)
         if unknown > 0 { parts.append("\(unknown) 项超时待确认") }
         let failed = count(.failed)

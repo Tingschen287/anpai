@@ -1136,7 +1136,9 @@ final class ConversationModel {
                 calibrationPending = calibrationPending.filter { $0.value.epoch == snapshot.epoch }
                 if decisionCalibrationPending?.epoch != snapshot.epoch { decisionCalibrationPending = nil }
                 // Another service epoch may have finished a run while the stream was away: read the
-                // runs of every task a supervisor still has `running` once more.
+                // runs of every task a supervisor still has `running` once more, a read still in
+                // flight included.
+                runsReread.formUnion(runsReading)
                 runsReadRevision.removeAll()
                 cancelCalibration()
             }
@@ -2434,11 +2436,26 @@ final class ConversationModel {
                         await loadHistory(session); return
                     }
                 } catch {
-                    setNotice(Self.turnStatusNotice, category: .turnStatus, for: draftKey(for: session))
+                    let turnKey = TurnKey(sessionID: session, turnID: turn)
+                    if turnSettled(session, turn) {
+                        // The stream settled this turn, or its session came to rest, while this read was
+                        // away: nothing is left to look up, so the line stays down. The loop ends here
+                        // unless a stop is still waiting on this turn, which the reads go on confirming.
+                        clearTurnStatus(session)
+                        if pendingInterrupts[turnKey] == nil, acceptedInterrupts[turnKey] == nil { return }
+                    } else {
+                        setNotice(Self.turnStatusNotice, category: .turnStatus, for: draftKey(for: session))
+                    }
                 }
                 try? await Task.sleep(for: .seconds(2))
             }
         }
+    }
+    /// Whether nothing is left to look up for this turn: it settled, or its session is at rest.
+    private func turnSettled(_ session: String, _ turn: String) -> Bool {
+        if let state = turns.first(where: { $0.id == turn && $0.sessionID == session })?.state,
+           Self.settledStates.contains(state) { return true }
+        return ["idle", "ended", "unknown"].contains(sessions.first { $0.id == session }?.state ?? "")
     }
 
     // MARK: - Staff's live state
@@ -2448,9 +2465,13 @@ final class ConversationModel {
     private(set) var taskRuns: [String: [AnpaiAPI.Run]] = [:]
     private var runsReadRevision: [String: Int] = [:]
     private var runsReading: Set<String> = []
+    /// Tasks asked for again while a read of them was in flight: read once more when that read ends.
+    private var runsReread: Set<String> = []
     private let workerRunReads = InFlightLoads()
-    /// When a run ended in this window, by run id. The live bar's 「刚完成」 lasts half an hour.
-    private(set) var finishedRuns: [String: Date] = [:]
+    /// A run the stream reported as ended, and when. The live bar's 「刚完成」 lasts half an hour, and
+    /// a read that began before the finish never turns that run back to `running`.
+    private(set) var finishedRuns: [String: FinishedRun] = [:]
+    struct FinishedRun: Equatable { let run: AnpaiAPI.Run; let at: Date }
     static let recentlyFinished: TimeInterval = 30 * 60
 
     private func isSupervisor(_ botID: String) -> Bool {
@@ -2460,10 +2481,12 @@ final class ConversationModel {
         work.tasks.first { $0.id == id }?.state == "running"
     }
 
-    /// What a staff member is doing now. A run still going wins; a busy or starting session without a
-    /// known run counts as work too. Then a run the service could not confirm or that failed while the
-    /// supervisor still has the task `running`, the latest such; a session whose state is `unknown`
-    /// likewise. A supervisor is never a worker here.
+    /// What a staff member is doing now. A run still going wins; the person's latest session being
+    /// busy or starting without a known run counts as work too. Then a run the service could not
+    /// confirm or that failed while the supervisor still has the task `running`, the latest such; a
+    /// latest session whose state is `unknown` likewise. Only the latest session speaks: an older one
+    /// the service never confirmed does not hold the person once a newer one is at rest.
+    /// A supervisor is never a worker here.
     func workerActivity(for botID: String) -> WorkerActivity {
         guard !isSupervisor(botID) else { return .idle }
         let runs = taskRuns.values.joined().filter { $0.executor == botID }
@@ -2475,16 +2498,16 @@ final class ConversationModel {
         if let live = runs.first(where: { ["queued", "running"].contains($0.status) }) {
             return activity(live, phase: .running, attention: nil)
         }
-        let own = sessions.filter { $0.bot_id == botID }
-        if own.contains(where: { ["busy", "starting"].contains($0.state) }) {
+        let latest = sessions.filter { $0.bot_id == botID }.min(by: Self.moreRecent)
+        if let latest, ["busy", "starting"].contains(latest.state) {
             return WorkerActivity(phase: .running, attention: nil, taskID: nil, taskTitle: nil,
                                   runID: nil, sessionID: nil, runStatus: nil)
         }
         let settled = runs.filter { ["unknown", "failed"].contains($0.status) && taskIsRunning($0.task_id) }
-        if let latest = settled.max(by: { (finishedRuns[$0.id] ?? .distantPast) < (finishedRuns[$1.id] ?? .distantPast) }) {
-            return activity(latest, phase: .needsAttention, attention: latest.status == "failed" ? .failed : .unknown)
+        if let latestRun = settled.max(by: { (finishedRuns[$0.id]?.at ?? .distantPast) < (finishedRuns[$1.id]?.at ?? .distantPast) }) {
+            return activity(latestRun, phase: .needsAttention, attention: latestRun.status == "failed" ? .failed : .unknown)
         }
-        if own.contains(where: { $0.state == "unknown" }) {
+        if latest?.state == "unknown" {
             return WorkerActivity(phase: .needsAttention, attention: .unknown, taskID: nil, taskTitle: nil,
                                   runID: nil, sessionID: nil, runStatus: nil)
         }
@@ -2506,11 +2529,11 @@ final class ConversationModel {
             case "unknown": kind = .unknown
             case "failed": kind = .failed
             case "done":
-                guard let ended = finishedRuns[run.id], now.timeIntervalSince(ended) < Self.recentlyFinished else { continue }
+                guard let ended = finishedRuns[run.id]?.at, now.timeIntervalSince(ended) < Self.recentlyFinished else { continue }
                 kind = .done
             default: continue
             }
-            result.append(SupervisorRun(task: task, run: run, kind: kind, finishedAt: kind == .running ? nil : finishedRuns[run.id]))
+            result.append(SupervisorRun(task: task, run: run, kind: kind, finishedAt: kind == .running ? nil : finishedRuns[run.id]?.at))
         }
         return result.sorted {
             $0.rank != $1.rank ? $0.rank < $1.rank
@@ -2533,7 +2556,17 @@ final class ConversationModel {
         }
     }
     private func readRuns(of task: AnpaiAPI.Task) async {
-        defer { runsReading.remove(task.id) }
+        var stored = false
+        defer {
+            runsReading.remove(task.id)
+            if stored {
+                // An update that came while reading (a new run under the same revision), or a revision
+                // that moved, is read once more now that this read no longer holds the task. A failed
+                // read waits for its own update instead of retrying in a loop.
+                if runsReread.remove(task.id) != nil { runsReadRevision[task.id] = nil }
+                if runsReadRevision[task.id] != work.tasks.first(where: { $0.id == task.id })?.revision { refreshWorkerRuns() }
+            }
+        }
         do {
             var after = 0, runs: [AnpaiAPI.Run] = []
             while true {
@@ -2544,26 +2577,30 @@ final class ConversationModel {
                 guard next > after else { throw APIClientError.invalidResponse }
                 after = next
             }
-            // A revision that moved while reading, or a run that finished, is read by the update it came with.
-            guard !Task.isCancelled, work.tasks.first(where: { $0.id == task.id })?.revision == task.revision else { return }
-            taskRuns[task.id] = runs
+            guard !Task.isCancelled else { return }
+            // A finish the stream already carried is newer than a read that began before it.
+            taskRuns[task.id] = runs.map { finishedRuns[$0.id]?.run ?? $0 }
             runsReadRevision[task.id] = task.revision
+            stored = true
         } catch { /* The next task update, snapshot or reconnect reads again. */ }
     }
     /// A task under a supervisor changed. A `running` task may have got a new run under the same
-    /// revision, so its runs are read again; a task that left `running` keeps no runs.
+    /// revision, so its runs are read again (once more after a read still in flight); a task that
+    /// left `running` keeps no runs.
     private func taskChanged(_ task: AnpaiAPI.Task) {
         guard isSupervisor(task.owner_bot) else { return }
-        if task.state == "running" { runsReadRevision[task.id] = nil }
-        else { taskRuns[task.id] = nil; runsReadRevision[task.id] = nil }
+        if task.state == "running" {
+            runsReadRevision[task.id] = nil
+            if runsReading.contains(task.id) { runsReread.insert(task.id) }
+        } else { taskRuns[task.id] = nil; runsReadRevision[task.id] = nil }
         refreshWorkerRuns()
     }
     /// The stream's own record of a run that ended: kept where the runs are known, and timed so the
     /// bar can say it just finished. A task whose runs were never read is read on the next refresh.
     private func recordFinishedRun(_ run: AnpaiAPI.Run) {
         let moment = now()
-        finishedRuns = finishedRuns.filter { moment.timeIntervalSince($0.value) < Self.recentlyFinished }
-        finishedRuns[run.id] = moment
+        finishedRuns = finishedRuns.filter { moment.timeIntervalSince($0.value.at) < Self.recentlyFinished }
+        finishedRuns[run.id] = FinishedRun(run: run, at: moment)
         if var runs = taskRuns[run.task_id] {
             if let i = runs.firstIndex(where: { $0.id == run.id }) { runs[i] = run } else { runs.append(run) }
             taskRuns[run.task_id] = runs

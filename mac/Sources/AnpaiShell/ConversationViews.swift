@@ -1281,7 +1281,7 @@ struct SupervisorWorkersBar: View {
         }
         .buttonStyle(ChatRowButtonStyle())
         .accessibilityIdentifier("supervisor-worker-\(item.run.id)")
-        .accessibilityLabel("\(name)，\(item.status.text)")
+        .accessibilityLabel("\(name)，\(item.status.text)，\(WorkerActivity.shortTitle(title))")
     }
 }
 
