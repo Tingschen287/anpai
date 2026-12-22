@@ -436,6 +436,19 @@ struct ContrastTests {
 
     /// Every surface words are written on: the two grounds, the two fills, and
     /// each ground under a card tint.
+    /// The floating layer writes on the card surface: its accent words (the hand-typed model id, the
+    /// chosen level), every ink and the error hint all clear 4.5 in both appearances.
+    @Test func pickerWordsMeetAAOnTheFloatingLayer() throws {
+        for dark in [false, true] {
+            let card = ChatPalette.surface(.card, dark: dark)
+            #expect(try contrast(ChatPalette.focus(dark), card) >= 4.5, "accent, dark=\(dark)")
+            for ink in ChatPalette.Ink.allCases {
+                #expect(try contrast(ChatPalette.ink(ink, dark: dark), card) >= 4.5, "\(ink), dark=\(dark)")
+            }
+            #expect(try contrast(ShellPalette.blockedText(dark), card) >= 4.5, "hint, dark=\(dark)")
+        }
+    }
+
     private func shellSurfaces(_ dark: Bool) throws -> [(String, Color)] {
         [
             ("background", ShellPalette.background(dark)),

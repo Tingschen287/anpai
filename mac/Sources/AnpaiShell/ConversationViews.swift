@@ -741,6 +741,8 @@ struct ConversationList: View {
     #endif
     @State private var adding = false
     @State private var search = RosterSearch()
+    /// Whether the search field holds the keyboard, for the shared focus ring.
+    @State private var searchFocused = false
     @State private var buttonsRight: CGFloat = 72
     @Environment(\.colorScheme) private var scheme
 
@@ -773,11 +775,13 @@ struct ConversationList: View {
             ZStack(alignment: .leading) {
                 if searchOpen {
                     HStack(spacing: Space.xxs) {
-                        RosterField(query: $search.query, move: { search.move($0, in: roster.ids) },
-                                    submit: { if let id = search.current(roster.ids) { choose(id) } },
-                                    cancel: { search.cancel() })
-                            .frame(height: Metrics.chatAction)
-                            .accessibilityIdentifier("bot-search")
+                        ChatFieldBox(focused: searchFocused, minHeight: Metrics.chatAction) {
+                            RosterField(query: $search.query, isFocused: $searchFocused,
+                                        move: { search.move($0, in: roster.ids) },
+                                        submit: { if let id = search.current(roster.ids) { choose(id) } },
+                                        cancel: { search.cancel() })
+                        }
+                        .accessibilityIdentifier("bot-search")
                         ChatIconButton("xmark", help: "关闭搜索") { search.cancel() }
                     }
                     .transition(Motion.appear)
@@ -995,22 +999,42 @@ struct ConversationList: View {
 /// The field editor owns arrow keys and Return on macOS. Leave marked text to the input method.
 private struct RosterField: NSViewRepresentable {
     @Binding var query: String
+    @Binding var isFocused: Bool
     let move: (Int) -> Void
     let submit: () -> Void
     let cancel: () -> Void
 
     final class Field: NSTextField {
+        var onFocusChange: ((Bool) -> Void)?
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             if let window { window.makeFirstResponder(self) }
+        }
+
+        override func becomeFirstResponder() -> Bool {
+            let taken = super.becomeFirstResponder()
+            onFocusChange?(true)
+            return taken
+        }
+
+        override func resignFirstResponder() -> Bool {
+            let given = super.resignFirstResponder()
+            onFocusChange?(false)
+            return given
         }
     }
 
     func makeNSView(context: Context) -> NSTextField {
         let field = Field()
         field.placeholderString = "搜索员工"
-        field.bezelStyle = .roundedBezel
+        // The shared field box draws the frame, the edge and the focus ring; the field only writes.
+        field.isBezeled = false
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
         field.delegate = context.coordinator
+        field.onFocusChange = { context.coordinator.report($0) }
         field.setAccessibilityIdentifier("bot-search")
         field.setAccessibilityLabel("搜索员工")
         return field
@@ -1026,6 +1050,8 @@ private struct RosterField: NSViewRepresentable {
     final class Coordinator: NSObject, NSTextFieldDelegate {
         var owner: RosterField
         init(_ owner: RosterField) { self.owner = owner }
+
+        func report(_ focused: Bool) { owner.isFocused = focused }
 
         func controlTextDidChange(_ notification: Notification) {
             if let field = notification.object as? NSTextField { owner.query = field.stringValue }
@@ -2117,6 +2143,15 @@ struct ConversationView: View {
             shape.strokeBorder(ChatPalette.composerEdge(focused: editing, dark: dark))
                 .animation(Motion.animation(.micro), value: editing)
                 .allowsHitTesting(false)
+        }
+        .overlay {
+            // The same 2pt keyboard ring the fields use, on the composer's own corners.
+            shape.strokeBorder(ChatPalette.focus(dark), lineWidth: 2)
+                .padding(-2)
+                .opacity(editing ? 1 : 0)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .animation(Motion.animation(.micro), value: editing)
         }
         .shadow(color: .black.opacity(dark ? 0.14 : 0.07), radius: 8, y: 2)
         .accessibilityElement(children: .contain)

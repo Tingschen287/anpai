@@ -467,6 +467,71 @@ struct APIClientTests {
         #expect(try await client.status().service.isEmpty == false) // HTTP still uses bearer after cookie bootstrap.
     }
 }
+/// The catalog shape and the plain shape, and a service that refuses the catalog query.
+private actor CatalogRefusedTransport: APITransport {
+    private(set) var queries: [String] = []
+    let items: [[String: Any]]
+    init(items: [[String: Any]]) { self.items = items }
+    func socket(for request: URLRequest) async throws -> any APIEventSocket { throw URLError(.notConnectedToInternet) }
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let parts = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!
+        queries.append((parts.queryItems ?? []).map { "\($0.name)=\($0.value ?? "")" }.joined(separator: "&"))
+        let refused = request.url!.query?.contains("catalog=1") == true
+        let body: Any = refused
+            ? ["error": ["code": "INVALID_REQUEST", "message": "m", "request_id": "r"]]
+            : ["items": items]
+        return (try JSONSerialization.data(withJSONObject: body),
+                HTTPURLResponse(url: request.url!, statusCode: refused ? 400 : 200, httpVersion: nil, headerFields: nil)!)
+    }
+}
+
+private func plainCapabilities() -> [String: Any] {
+    [
+        "resume": NSNull(), "stream_json": NSNull(), "interrupt": NSNull(), "json_schema": NSNull(),
+        "sandbox": "unknown", "native_resume_exclusive": NSNull(), "plan_mode_read_only": NSNull(),
+        "service_lease_required": true,
+    ]
+}
+
+extension APIClientTests {
+    @Test func catalogItemsCarryModelsEffortsAndErrorsAndLegacyItemsStayPlain() throws {
+        let catalog: [String: Any] = ["items": [[
+            "id": "opencode", "version": NSNull(), "unavailable_reason": NSNull(), "capabilities": plainCapabilities(),
+            "models": [["id": "jwipc/deepseek-v4.1-flash", "source": "configured", "supported_efforts": ["low", "high"]],
+                       ["id": "jwipc/deepseek-v4.1-flash", "source": "bundled"],
+                       ["id": "opencode/gpt-5", "source": "bundled"]],
+            "supported_efforts": ["default", "low", "medium", "high"],
+            "model_discovery_error": "timeout",
+        ]]]
+        let decoded = try JSONDecoder().decode(ConnectorList.self, from: JSONSerialization.data(withJSONObject: catalog))
+        let item = try #require(decoded.items.first)
+        #expect(item.supported_efforts == ["default", "low", "medium", "high"])
+        #expect(item.model_discovery_error == "timeout")
+        // The same id twice keeps the first spelling and its source.
+        #expect(item.catalogModels?.map(\.id) == ["jwipc/deepseek-v4.1-flash", "opencode/gpt-5"])
+        #expect(item.catalogModels?.first?.source == "configured")
+        #expect(item.catalogModels?.first?.supported_efforts == ["low", "high"])
+
+        let legacy: [String: Any] = ["items": [["id": "claude-code", "version": NSNull(),
+                                             "unavailable_reason": NSNull(), "capabilities": plainCapabilities()]]]
+        let plain = try JSONDecoder().decode(ConnectorList.self, from: JSONSerialization.data(withJSONObject: legacy))
+        #expect(plain.items.first?.models == nil)
+        #expect(plain.items.first?.supported_efforts == nil)
+        #expect(plain.items.first?.model_discovery_error == nil)
+        #expect(plain.items.first?.catalogModels == nil)
+    }
+
+    @Test func aServiceThatRefusesTheCatalogQueryFallsBackToThePlainList() async throws {
+        let token = try tokenFile(); defer { try? FileManager.default.removeItem(at: token) }
+        let transport = CatalogRefusedTransport(items: [["id": "codex", "version": NSNull(),
+                                                         "unavailable_reason": NSNull(), "capabilities": plainCapabilities()]])
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token, transport: transport)
+        let items = try await client.connectorsCatalog()
+        #expect(items.map(\.id) == ["codex"])
+        #expect(await transport.queries == ["catalog=1", ""])
+    }
+}
+
 private actor CookieRecorder: APITransport {
     let real = APILocalTransport()
     var websocket: URLRequest?

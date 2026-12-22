@@ -189,11 +189,50 @@ public enum AnpaiAPI {
         public var plugins: [String]
         public var tripped: Bool
     }
+    /// One model a connector's read-only catalog offers. `source` says where it came from:
+    /// `configured` (this machine's credential-free configuration) or `bundled` (shipped with the CLI).
+    /// `supported_efforts` is absent when nothing is known and empty when no level is proven.
+    public struct ConnectorModel: Codable, Sendable, Equatable {
+        public var id: String
+        public var source: String
+        public var supported_efforts: [String]?
+
+        public init(id: String, source: String, supported_efforts: [String]? = nil) {
+            self.id = id
+            self.source = source
+            self.supported_efforts = supported_efforts
+        }
+
+        /// The contract's model id: 1…160 characters, no whitespace, no control characters, no leading dash.
+        public static func isValidID(_ value: String) -> Bool {
+            guard !value.isEmpty, value.count <= 160, !value.hasPrefix("-") else { return false }
+            for scalar in value.unicodeScalars {
+                if scalar.value <= 0x20 || (0x7F...0x9F).contains(scalar.value) || scalar.value == 0xFEFF { return false }
+                if CharacterSet.whitespacesAndNewlines.contains(scalar) { return false }
+            }
+            return true
+        }
+
+        public var isValid: Bool { Self.isValidID(id) && ["configured", "bundled"].contains(source) }
+    }
     public struct Connector: Codable, Sendable, Equatable {
         public var id: String
         @Null public var version: String?
         public var capabilities: ConnectorCapabilities
         public var unavailable_reason: String?
+        /// Only `GET /v1/connectors?catalog=1` adds these three; an older service omits them and the
+        /// plain list decodes exactly as before.
+        public var models: [ConnectorModel]?
+        public var supported_efforts: [String]?
+        public var model_discovery_error: String?
+
+        /// The catalog's own models, keeping the first spelling of each id and dropping what the
+        /// contract does not allow. `nil` means this connector never asked for a catalog.
+        public var catalogModels: [ConnectorModel]? {
+            guard let models else { return nil }
+            var seen = Set<String>()
+            return models.filter { $0.isValid && seen.insert($0.id).inserted }
+        }
     }
     public struct ConnectorCapabilities: Codable, Sendable, Equatable {
         @Null public var resume: Bool?

@@ -67,7 +67,7 @@ public struct SettingsView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
     @State private var section = SettingsSection.appearance
-    @Namespace private var appearanceSelection
+
     @State private var imageFailed = false
     @State private var copiedPath: UUID?
     @State private var workspaceSettings: WorkspaceSettingsModel?
@@ -193,39 +193,17 @@ public struct SettingsView: View {
         .frame(width: 106)
     }
 
-    private func appearanceOption(_ option: AppearancePreference, title: String, dark: Bool) -> some View {
-        let selected = preferences.appearance == option
-        return Button { preferences.appearance = option } label: {
-            Text(title).font(.system(size: Metrics.chatNote))
-                .frame(maxWidth: .infinity, minHeight: Metrics.chatAction)
-                .background {
-                    if selected {
-                        RoundedRectangle(cornerRadius: Metrics.radius - Space.xxs)
-                            .fill(ChatPalette.surface(.paper, dark: dark))
-                            .motionMatched(id: "appearance", in: appearanceSelection)
-                    }
-                }
-        }
-        .buttonStyle(ChatButtonStyle())
-        .accessibilityAddTraits(selected ? [.isSelected] : [])
-    }
 
     @ViewBuilder
     private func appearanceSections(dark: Bool) -> some View {
         let colors = preferences.accent.colors(dark: dark)
         VStack(alignment: .leading, spacing: Space.s) {
             Text("外观").font(.system(size: 13, weight: .semibold))
-            HStack(spacing: 0) {
-                appearanceOption(.system, title: "跟随系统", dark: dark)
-                appearanceOption(.light, title: "浅色", dark: dark)
-                appearanceOption(.dark, title: "深色", dark: dark)
-            }
-            .frame(width: 240)
-            .padding(Space.xxs)
-            .background(ChatPalette.surface(.selected, dark: dark), in: RoundedRectangle(cornerRadius: Metrics.radius))
-            .animation(Motion.animation(.quick), value: preferences.appearance)
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel("外观")
+            ChoiceSegmented(options: [(AppearancePreference.system, "跟随系统"), (.light, "浅色"), (.dark, "深色")],
+                             selection: Binding(get: { preferences.appearance }, set: { preferences.appearance = $0 }))
+                .frame(width: 240)
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("外观")
         }
 
         Toggle("在侧栏显示额度数字", isOn: Binding(

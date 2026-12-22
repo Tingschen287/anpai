@@ -651,6 +651,18 @@ import Testing
         #expect(log.events == ["appear", "change"])
     }
 
+    /// The model and thinking-level layers take their transitions and curves from the table like every
+    /// other view, and with reduced motion the layer only fades.
+    @Test func thePickerLayersTakeTheirMotionFromTheTable() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/AnpaiShell")
+        let editor = try String(contentsOf: sources.appendingPathComponent("BotEditor.swift"), encoding: .utf8)
+        #expect(editor.contains(".transition(Motion.popover)"))
+        #expect(editor.contains(".animation(Motion.animation(.micro), value: shown)"))
+        #expect(try MotionSourceGuard.violations(in: editor).isEmpty)
+        #expect(Motion.describe(.popover, reduced: true) == .passage(.fade))
+    }
+
     // MARK: Helpers
 
     private func host<V: View>(_ view: V) -> NSHostingView<V> {

@@ -81,6 +81,11 @@ public final class APILocalTransport: NSObject, APITransport, URLSessionTaskDele
     }
 }
 
+/// The `{"items": [...]}` page `GET /v1/connectors` answers with, in both the plain and the catalog shape.
+public struct ConnectorList: Decodable, Sendable {
+    public let items: [AnpaiAPI.Connector]
+}
+
 public struct APIClient: Sendable {
     public enum Method: String, Sendable { case post = "POST", put = "PUT", patch = "PATCH" }
     public enum StreamAuthentication: Sendable { case bearer, cookie }
@@ -209,6 +214,23 @@ public struct APIClient: Sendable {
                       as: AnpaiAPI.OwnerReviewPage.self)
     }
     public func status() async throws -> AnpaiAPI.Status { try await get(["v1", "status"], as: AnpaiAPI.Status.self) }
+    /// The connector list, with the read-only model catalog when the service offers it.
+    public func connectors() async throws -> [AnpaiAPI.Connector] {
+        try await get(["v1", "connectors"], as: ConnectorList.self).items
+    }
+    /// `GET /v1/connectors?catalog=1`, plus `&refresh=1` to re-read past the service's own cache.
+    /// A service that does not know the query or the catalog shape answers with an error or the plain
+    /// list, so the editor falls back to `GET /v1/connectors` and keeps every model it already had.
+    /// The catalog never saves, starts a session or calls a model.
+    public func connectorsCatalog(refresh: Bool = false) async throws -> [AnpaiAPI.Connector] {
+        var query = ["catalog": "1"]
+        if refresh { query["refresh"] = "1" }
+        do {
+            return try await get(["v1", "connectors"], query: query, as: ConnectorList.self).items
+        } catch {
+            return try await get(["v1", "connectors"], as: ConnectorList.self).items
+        }
+    }
     public func snapshot() async throws -> AnpaiAPI.Snapshot { try await get(["v1", "snapshot"], as: AnpaiAPI.Snapshot.self) }
     public func actionInvocations(eventID: String, after: Int = 0, limit: Int = 100) async throws -> AnpaiAPI.Page<AnpaiAPI.Action> {
         try await get(["v1", "action-invocations"], query: ["event_id": eventID, "after": String(after), "limit": String(limit)], as: AnpaiAPI.Page<AnpaiAPI.Action>.self)
