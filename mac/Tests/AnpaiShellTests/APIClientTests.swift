@@ -240,21 +240,27 @@ struct APIClientTests {
         let receipt = #"{"id":"d1","context":"合成问题","options":["是","否"],"recommend":"是","action":null,"action_approve_option":null,"state":"answered","answer":"是","answered_by":"owner","answered_via":"mac_signed"}"#
         let answered = try await client(201, receipt).answer(decisionID: "d1", body: .init(answer: "是", proof: "p"), key: "d1")
         #expect(answered.state == "answered")
-        // Every other write keeps the code only; only session messages opt into the service reason.
+        // Only POST to session messages opts into the service reason.
         await #expect(throws: APIClientError.remote(status: 409, code: "CONFLICT")) {
             _ = try await client(409, expired).write(["v1", "decisions", "d1", "answer"],
                                                       body: AnpaiAPI.AnswerInput(answer: "是", proof: "p"), key: "d1", as: AnpaiAPI.Decision.self)
         }
         let conflict = #"{"error":{"code":"CONFLICT","message":"岗位说明摘要已变更。请保存新 Bot 版本后重试。","request_id":"secret"},"request_id":"secret"}"#
+        let messages = ["v1", "sessions", "s1", "messages"]
+        let input = AnpaiAPI.MessageInput(mid: "m", thread: "s1", to: "bot", kind: "question", body_ref: nil)
         do {
-            _ = try await client(409, conflict).write(["v1", "sessions", "s1", "messages"],
-                body: AnpaiAPI.MessageInput(mid: "m", thread: "s1", to: "bot", kind: "question", body_ref: nil),
-                key: "send", as: AnpaiAPI.SessionSendReceipt.self)
+            _ = try await client(409, conflict).write(messages, body: input, key: "send", as: AnpaiAPI.SessionSendReceipt.self)
             Issue.record("message write should fail")
         } catch let error as APIClientError {
             #expect(error == .remoteWithMessage(status: 409, code: "CONFLICT",
                                                 message: "岗位说明摘要已变更。请保存新 Bot 版本后重试。"))
         } catch { Issue.record("unexpected error") }
+        for method in [APIClient.Method.put, .patch] {
+            await #expect(throws: APIClientError.remote(status: 409, code: "CONFLICT")) {
+                _ = try await client(409, conflict).write(messages, method: method, body: input,
+                    key: "send", version: 1, as: AnpaiAPI.SessionSendReceipt.self)
+            }
+        }
     }
     @Test func requiredNullsAndPlainTextSurviveCodable() throws {
         let objects = try JSONSerialization.jsonObject(with: fixture("http.fixtures")) as! [[String: Any]]

@@ -165,7 +165,8 @@ public struct APIClient: Sendable {
         version: Int? = nil, lease: AnpaiAPI.LeaseHandle? = nil,
         reportImageRejection: Bool = false, pictureIndex: Int? = nil, as: T.Type
     ) async throws -> T {
-        let reportsMessage = path.count == 4 && path[0] == "v1" && path[1] == "sessions" && path[3] == "messages"
+        let reportsMessage = method == .post && path.count == 4
+            && path[0] == "v1" && path[1] == "sessions" && path[3] == "messages"
         return try await send(try writeRequest(path, method: method, body: body, key: key, version: version, lease: lease),
                               as: T.self, reportImageRejection: reportImageRejection, pictureIndex: pictureIndex,
                               reportMessage: reportsMessage).0

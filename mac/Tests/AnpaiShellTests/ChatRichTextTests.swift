@@ -138,6 +138,12 @@ import Testing
         }
     }
 
+    @Test func headerOnlyTableRenders() throws {
+        let source = "| **项目** | 结果 |\n| :--- | ---: |"
+        let document = try #require(Rich.parse(source))
+        #expect(document.blocks == [.table([.leading, .trailing], [[[.bold("项目")], [.text("结果")]]])])
+    }
+
     @Test func codeKeepsWhitespaceAndHasNoLinks() throws {
         let code = "  \t**原样** [链接](https://example.org)  "
         let longLine = String(repeating: "x", count: 400)
@@ -158,6 +164,8 @@ import Testing
         #expect(String(visible.characters) == "elsewhere.test (example.org)")
         #expect(visible.runs.compactMap(\.link) == [url])
         #expect(Rich.parse(target)?.blocks == [.paragraph([.link(label: target, url: url, host: "example.org")])])
+        // Ash 2026-12-22 18:10 / 18:24 批准继续容错渲染（「1 对继续迭代」）。
+        // 非法或不完整链接保留字面文本，同行有效格式可继续渲染，危险控制字符仍让整条返回 nil。
         let balanced = "https://example.org/docs(v1)"
         #expect(Rich.parse("[说明](\(balanced))")?.blocks ==
                 [.paragraph([.link(label: "说明", url: URL(string: balanced)!, host: "example.org")])])
@@ -176,8 +184,11 @@ import Testing
             } else {
                 let parsed = try #require(Rich.parse(source))
                 #expect(parsed.blocks == [.paragraph([.text(source)])])
+                #expect(!parsed.blocks.contains(where: self.containsLink))
             }
         }
+        #expect(Rich.parse("**前文** [链接](http://example.org) **后文**")?.blocks ==
+                [.paragraph([.bold("前文"), .text(" "), .text("[链接](http://example.org)"), .text(" "), .bold("后文")])])
     }
 
     @Test func joinedEmojiKeepsTheSurroundingReplyRich() throws {
@@ -199,6 +210,8 @@ import Testing
     }
 
     @Test func hostileOrIncompleteContentCannotCreateControls() throws {
+        // Ash 2026-12-22 18:10 / 18:24 批准继续容错渲染（「1 对继续迭代」）。
+        // 单处非法链接或不完整标记容错为字面文本。非法链接、原始 HTML 和外图仍不得生成链接或执行节点。
         let link = "[链接](https://example.org)"
         for value in ["!" + link, "<script>" + link + "</script>", "<img src='https://example.org/a'>",
                       "**没写完", "`没写完", "[未闭合](https://example.org", "```\n" + link,
@@ -219,6 +232,48 @@ import Testing
         }
         #expect(DisplayText.literal("文\u{0}本\u{202e}\t\n") == "文本\t\n")
         #expect(DisplayText.literal("[已打码]") == "［已打码］")
+    }
+
+    @Test func multilineRawHTMLStaysLiteral() throws {
+        for (opening, closing) in [("<script>", "</script>"), ("<STYLE type='text/css'>", "</style >"),
+                                   ("<iframe", "</iframe>"), ("<svg>", "</svg>"), ("<object>", "</object>"),
+                                   ("<embed>", "</embed>"), ("<!--", "-->"), ("<div>", "</div>")] {
+            let html = "\(opening)\n[点我](https://example.com)\n\(closing)"
+            let document = try #require(Rich.parse(html))
+            #expect(document.blocks == [.paragraph([.text(html)])])
+            #expect(!document.blocks.contains(where: self.containsLink))
+            #expect(Rich.attributed(document.blocks.flatMap { spans(of: $0) }, dark: false).runs.compactMap(\.link).isEmpty)
+            #expect(Rich.parse(html + "\n**后文**")?.blocks ==
+                    [.paragraph([.text(html)]), .paragraph([.bold("后文")])])
+        }
+        let unclosed = "<script>\n[点我](https://example.com) **仍是纯文本**"
+        #expect(Rich.parse(unclosed)?.blocks == [.paragraph([.text(unclosed)])])
+        #expect(Rich.parse(unclosed + "\n\n**后文**")?.blocks ==
+                [.paragraph([.text(unclosed)]), .paragraph([.text("")]), .paragraph([.bold("后文")])])
+        #expect(Rich.parse("- 项目\n" + unclosed)?.blocks ==
+                [.item("•", [.text("项目")]), .paragraph([.text(unclosed)])])
+    }
+
+    @Test func unterminatedDelimitersFinishWithinMillisecondsOnMainActor() throws {
+        let tildes = String(repeating: "~", count: 16 * 1024)
+        let firstLine = "before " + tildes + " **after**"
+        let remainingBytes = 32 * 1024 - firstLine.utf8.count - 1
+        let angles = String(repeating: "<x", count: remainingBytes / 2)
+            + String(repeating: "<", count: remainingBytes % 2)
+        let source = firstLine + "\n" + angles
+        #expect(source.utf8.count == 32 * 1024)
+
+        let start = ContinuousClock.now
+        let parsed = Rich.parse(source)
+        let elapsed = start.duration(to: .now)
+        #expect(elapsed < .milliseconds(250), "32 KiB parse took \(elapsed)")
+        #expect(parsed?.blocks == [.paragraph([.text("before "), .text(tildes), .text(" "), .bold("after")]),
+                                   .paragraph([.text(angles)])])
+    }
+
+    @Test func scanBudgetFallsBackToLiteralBlock() {
+        let repeatedLookahead = "**前文** " + String(repeating: "[", count: 1024) + " **后文**"
+        #expect(Rich.parse(repeatedLookahead)?.blocks == [.paragraph([.text(repeatedLookahead)])])
     }
 
     private func spans(of block: Rich.Block) -> [Rich.Span] {
@@ -272,6 +327,10 @@ import Testing
         #expect(text(comparison.blocks.flatMap { spans(of: $0) }) == "a < b")
         let unclosed = try #require(Rich.parse("未闭合 [foo"))
         #expect(text(unclosed.blocks.flatMap { spans(of: $0) }) == "未闭合 [foo")
+        let followedByBold = try #require(Rich.parse("未闭合 [foo **加粗**"))
+        let inlines = followedByBold.blocks.flatMap { spans(of: $0) }
+        #expect(text(inlines) == "未闭合 [foo 加粗")
+        #expect(inlines.last == .bold("加粗"))
         #expect(Rich.parse("**加粗**：")?.blocks == [.paragraph([.bold("加粗"), .text("：")])])
         #expect(Rich.parse("`代码`：")?.blocks == [.paragraph([.code("代码"), .text("：")])])
         #expect(Rich.parse("**（括号）**、`*x*<y>`。")?.blocks ==
@@ -312,6 +371,10 @@ import Testing
         }
         #expect(Rich.parse("![](https://example.org/a.png)")?.blocks ==
                 [.paragraph([.text("![](https://example.org/a.png)")])])
+        let longImage = "![\(String(repeating: "a", count: 512))](https://example.org/a.png)"
+        #expect(Rich.parse(longImage)?.blocks == [.paragraph([.text(longImage)])])
+        let incompleteImage = "![图片 https://example.org/a.png"
+        #expect(Rich.parse(incompleteImage)?.blocks == [.paragraph([.text(incompleteImage)])])
         #expect(Rich.parse("<script>alert(1)</script>")?.blocks ==
                 [.paragraph([.text("<script>alert(1)</script>")])])
         #expect(Rich.parse("安全\u{202E}文本") == nil)

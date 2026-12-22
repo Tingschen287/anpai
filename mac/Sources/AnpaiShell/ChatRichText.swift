@@ -82,7 +82,7 @@ struct ChatRichText: Equatable {
         return url
     }
 
-    private enum Failure: Error { case unsupported }
+    private enum Failure: Error { case unsupported, scanLimit }
     private struct Parser {
         private struct InlineStyle: OptionSet {
             let rawValue: Int
@@ -92,6 +92,14 @@ struct ChatRichText: Equatable {
         }
 
         var remaining = maxNodes
+        // Lookahead spends the same budget as forward parsing, even when a block falls back.
+        private var scanBudget = maxBytes * 4
+
+        private mutating func scan() throws {
+            guard scanBudget > 0 else { throw Failure.scanLimit }
+            scanBudget -= 1
+        }
+
         mutating func countNode() throws {
             guard remaining > 0 else { throw Failure.unsupported }
             remaining -= 1
@@ -145,9 +153,22 @@ struct ChatRichText: Equatable {
                     i += 1
                     continue
                 }
+                if let closing = htmlClosingMarker(trimmed.drop(while: \.isWhitespace)) {
+                    let start = i
+                    while i < lines.count, !lines[i].allSatisfy(\.isWhitespace) {
+                        let line = lines[i]
+                        i += 1
+                        if line.indices.contains(where: { htmlClose(closing, at: $0, in: line) != nil }) { break }
+                    }
+                    let raw = String(source[lines[start].startIndex..<lines[i - 1].endIndex])
+                    result.append(.paragraph([.text(raw)]))
+                    continue
+                }
                 if tableCandidate(line: line, next: i + 1 < lines.count ? lines[i + 1] : nil) {
                     let start = i
-                    while i < lines.count && lines[i].contains("|") { i += 1 }
+                    i += 1
+                    while i < lines.count, lines[i].contains("|"),
+                          htmlClosingMarker(lines[i].drop(while: \.isWhitespace)) == nil { i += 1 }
                     let group = lines[start..<i]
                     let budget = remaining
                     if let table = try? table(group) {
@@ -171,7 +192,8 @@ struct ChatRichText: Equatable {
                             if nextTrimmed.isEmpty { break }
                             if listMarker(next) != nil { break }
                             if fenceOpening(nextTrimmed) != nil || isDivider(next) || headingLevel(nextTrimmed) != nil
-                                || nextTrimmed.first == ">" || tableCandidate(line: next, next: j + 1 < lines.count ? lines[j + 1] : nil) {
+                                || nextTrimmed.first == ">" || htmlClosingMarker(nextTrimmed.drop(while: \.isWhitespace)) != nil
+                                || tableCandidate(line: next, next: j + 1 < lines.count ? lines[j + 1] : nil) {
                                 break
                             }
                             let continuation = nextTrimmed.drop(while: { $0 == "\t" })
@@ -247,6 +269,35 @@ struct ChatRichText: Equatable {
             return result
         }
 
+        private static let rawHTMLTags: Set<String> = ["script", "style", "iframe", "svg", "object", "embed", "pre", "textarea"]
+        private static let blockHTMLTags: Set<String> = [
+            "address", "article", "aside", "blockquote", "caption", "center", "col", "colgroup", "dd", "details",
+            "dialog", "dir", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2",
+            "h3", "h4", "h5", "h6", "head", "header", "hr", "html", "legend", "li", "link", "main", "menu",
+            "menuitem", "nav", "ol", "optgroup", "option", "p", "param", "search", "section", "summary", "table",
+            "tbody", "td", "tfoot", "th", "thead", "title", "tr", "track", "ul"
+        ]
+
+        private func htmlClosingMarker(_ text: Substring, inline: Bool = false) -> String? {
+            guard text.first == "<" else { return nil }
+            if text.hasPrefix("<!--") { return "-->" }
+            let tag = text.dropFirst().prefix(11).prefix { $0.isASCII && ($0.isLetter || $0.isNumber) }
+            if let next = text[tag.endIndex...].first, !next.isWhitespace && next != "/" && next != ">" { return nil }
+            let name = tag.lowercased()
+            guard Self.rawHTMLTags.contains(name) || (!inline && Self.blockHTMLTags.contains(name)) else { return nil }
+            return "</\(name)"
+        }
+
+        private func htmlClose(_ marker: String, at index: String.Index, in text: Substring) -> String.Index? {
+            guard text[index] == marker.first else { return nil }
+            let end = advance(index, by: marker.count, in: text)
+            guard text[index..<end].lowercased() == marker else { return nil }
+            if marker == "-->" { return end }
+            let suffix = text[end...].drop(while: \.isWhitespace)
+            guard suffix.first == ">" else { return nil }
+            return text.index(after: suffix.startIndex)
+        }
+
         struct FenceOpening { let marker: Character; let count: Int; let info: Substring }
 
         func fenceOpening(_ trimmed: Substring) -> FenceOpening? {
@@ -300,11 +351,11 @@ struct ChatRichText: Equatable {
 
         func tableCandidate(line: Substring, next: Substring?) -> Bool {
             guard let next else { return false }
-            return line.contains("|") && next.contains("|")
+            return line.contains("|") && next.contains("|") && htmlClosingMarker(next.drop(while: \.isWhitespace)) == nil
         }
 
         mutating func table(_ lines: ArraySlice<Substring>) throws -> Block? {
-            guard (3...(maxRows + 2)).contains(lines.count) else { return nil }
+            guard (2...(maxRows + 2)).contains(lines.count) else { return nil }
             var rawRows: [[String]] = []
             for line in lines {
                 var value = Substring(line.trimmingCharacters(in: .whitespaces))
@@ -316,8 +367,7 @@ struct ChatRichText: Equatable {
                       rawRows.isEmpty || cells.count == rawRows[0].count else { return nil }
                 rawRows.append(cells.map { $0.trimmingCharacters(in: .whitespaces) })
             }
-            guard rawRows.count >= 2,
-                  rawRows[0].allSatisfy({ !$0.isEmpty && !isDivider($0) }),
+            guard rawRows[0].allSatisfy({ !$0.isEmpty && !isDivider($0) }),
                   rawRows[1].allSatisfy(isDivider) else { return nil }
             let alignments = rawRows[1].map(alignment)
             rawRows.remove(at: 1)
@@ -430,25 +480,26 @@ struct ChatRichText: Equatable {
             return text[index..<end].elementsEqual(marker)
         }
 
-        private func runLength(of character: Character, at index: String.Index, in text: Substring) -> Int {
+        private mutating func scanRun(of character: Character, at index: String.Index, in text: Substring) throws -> (Int, String.Index) {
             var i = index
             var count = 0
             while i < text.endIndex, text[i] == character {
+                try scan()
                 count += 1
                 i = text.index(after: i)
             }
-            return count
+            return (count, i)
         }
 
-        private func findCodeClose(in text: Substring, from start: String.Index, count: Int) -> String.Index? {
+        private mutating func findCodeClose(in text: Substring, from start: String.Index, count: Int) throws -> String.Index? {
             var i = start
             var steps = 0
             while i < text.endIndex {
                 steps += 1
                 if steps > 8192 { return nil }
+                try scan()
                 if text[i] == "`" {
-                    let run = runLength(of: "`", at: i, in: text)
-                    let after = advance(i, by: run, in: text)
+                    let (run, after) = try scanRun(of: "`", at: i, in: text)
                     if run == count { return after }
                     i = after
                 } else {
@@ -458,12 +509,13 @@ struct ChatRichText: Equatable {
             return nil
         }
 
-        private func findEmphasisClose(marker: String, in text: Substring, from start: String.Index) -> String.Index? {
+        private mutating func findEmphasisClose(marker: String, in text: Substring, from start: String.Index) throws -> String.Index? {
             var i = start
             var steps = 0
             while i < text.endIndex {
                 steps += 1
                 if steps > 8192 { return nil }
+                try scan()
                 let ch = text[i]
                 if ch == "\\" {
                     let next = advance(i, by: 1, in: text)
@@ -471,9 +523,8 @@ struct ChatRichText: Equatable {
                     continue
                 }
                 if ch == "`" {
-                    let run = runLength(of: "`", at: i, in: text)
-                    let after = advance(i, by: run, in: text)
-                    if let close = findCodeClose(in: text, from: after, count: run) {
+                    let (run, after) = try scanRun(of: "`", at: i, in: text)
+                    if let close = try findCodeClose(in: text, from: after, count: run) {
                         i = close
                     } else {
                         i = after
@@ -481,15 +532,13 @@ struct ChatRichText: Equatable {
                     continue
                 }
                 if marker == "~~" && ch == "~" {
-                    let run = runLength(of: "~", at: i, in: text)
-                    let after = advance(i, by: run, in: text)
+                    let (run, after) = try scanRun(of: "~", at: i, in: text)
                     if run >= 2, i > start, !text[text.index(before: i)].isWhitespace { return i }
                     i = after
                     continue
                 }
                 if ch == "*" {
-                    let run = runLength(of: "*", at: i, in: text)
-                    let after = advance(i, by: run, in: text)
+                    let (run, after) = try scanRun(of: "*", at: i, in: text)
                     switch marker {
                     case "***":
                         if run >= 3, i > start, !text[text.index(before: i)].isWhitespace { return i }
@@ -517,13 +566,14 @@ struct ChatRichText: Equatable {
             return nil
         }
 
-        private func linkEnd(in text: Substring, from open: String.Index) -> String.Index? {
+        private mutating func linkEnd(in text: Substring, from open: String.Index) throws -> String.Index? {
             var depth = 1
             var i = text.index(after: open)
             var steps = 0
             while i < text.endIndex {
                 steps += 1
                 if steps > 4096 { return nil }
+                try scan()
                 let ch = text[i]
                 if ch == "(" {
                     depth += 1
@@ -537,13 +587,26 @@ struct ChatRichText: Equatable {
             return nil
         }
 
-        private func imageEnd(in text: Substring, from start: String.Index) -> String.Index? {
-            let open = text.index(after: start)
-            let searchLimit = text.index(open, offsetBy: 513, limitedBy: text.endIndex) ?? text.endIndex
-            guard let close = text[open..<searchLimit].firstIndex(of: "]") else { return nil }
+        private mutating func scanFor(_ closing: Character, before stop: Character? = nil, in text: Substring,
+                                      from start: String.Index, limit: Int) throws -> String.Index? {
+            var i = start
+            for _ in 0..<limit {
+                guard i < text.endIndex else { break }
+                try scan()
+                let ch = text[i]
+                if ch == closing { return i }
+                if ch == stop { break }
+                i = text.index(after: i)
+            }
+            return nil
+        }
+
+        private mutating func imageEnd(in text: Substring, from start: String.Index) throws -> String.Index {
+            let labelStart = advance(start, by: 2, in: text)
+            guard let close = try scanFor("]", in: text, from: labelStart, limit: 513) else { return text.endIndex }
             let after = text.index(after: close)
             guard after < text.endIndex, text[after] == "(" else { return after }
-            guard let end = linkEnd(in: text, from: after) else { return text.endIndex }
+            guard let end = try linkEnd(in: text, from: after) else { return text.endIndex }
             return text.index(after: end)
         }
 
@@ -552,6 +615,7 @@ struct ChatRichText: Equatable {
             var i = text.startIndex
             let escapable = "\\`*_{}[]()#+-.!|~<>"
             while i < text.endIndex {
+                try scan()
                 let ch = text[i]
                 if ch == "\\" {
                     let next = text.index(after: i)
@@ -565,9 +629,8 @@ struct ChatRichText: Equatable {
                     continue
                 }
                 if ch == "`" {
-                    let run = runLength(of: "`", at: i, in: text)
-                    let after = advance(i, by: run, in: text)
-                    if let close = findCodeClose(in: text, from: after, count: run) {
+                    let (run, after) = try scanRun(of: "`", at: i, in: text)
+                    if let close = try findCodeClose(in: text, from: after, count: run) {
                         let valueEnd = text.index(close, offsetBy: -run)
                         try appendCode(String(text[after..<valueEnd]), bold: style.contains(.bold), to: &spans)
                         i = close
@@ -578,48 +641,40 @@ struct ChatRichText: Equatable {
                     continue
                 }
                 if ch == "!", text.index(after: i) < text.endIndex, text[text.index(after: i)] == "[" {
-                    if let end = imageEnd(in: text, from: i) {
-                        try appendText(String(text[i..<end]), style: [], to: &spans)
-                        i = end
-                    } else {
-                        try appendText("!", style: style, to: &spans)
-                        i = text.index(after: i)
-                    }
+                    let end = try imageEnd(in: text, from: i)
+                    try appendText(String(text[i..<end]), style: [], to: &spans)
+                    i = end
                     continue
                 }
                 if ch == "<" {
-                    let searchLimit = text.index(i, offsetBy: 513, limitedBy: text.endIndex) ?? text.endIndex
-                    if let close = text[i..<searchLimit].firstIndex(of: ">") {
-                        let inner = String(text[text.index(after: i)..<close]).trimmingCharacters(in: .whitespaces)
-                        let lower = inner.lowercased()
-                        if lower.hasPrefix("script") || lower.hasPrefix("style") {
-                            let name = lower.hasPrefix("script") ? "script" : "style"
-                            let after = text.index(after: close)
-                            if let range = text[after...].range(of: "</\(name)>", options: .caseInsensitive) {
-                                try appendText(String(text[i..<range.upperBound]), style: style, to: &spans)
-                                i = range.upperBound
-                                continue
+                    let next = text.index(after: i)
+                    var end = next
+                    if let marker = htmlClosingMarker(text[i...], inline: true) {
+                        end = text.endIndex
+                        for candidate in text[next...].indices {
+                            try scan()
+                            if let close = htmlClose(marker, at: candidate, in: text) {
+                                end = close
+                                break
                             }
                         }
-                        try appendText(String(text[i...close]), style: style, to: &spans)
-                        i = text.index(after: close)
-                    } else {
-                        try appendText("<", style: style, to: &spans)
-                        i = text.index(after: i)
+                    } else if let close = try scanFor(">", before: "<", in: text, from: next, limit: 512) {
+                        end = text.index(after: close)
                     }
+                    try appendText(String(text[i..<end]), style: [], to: &spans)
+                    i = end
                     continue
                 }
                 if ch == "[" {
                     let labelStart = text.index(after: i)
-                    let searchLimit = text.index(labelStart, offsetBy: 513, limitedBy: text.endIndex) ?? text.endIndex
-                    guard let close = text[labelStart..<searchLimit].firstIndex(of: "]") else {
-                        try appendText(String(text[i..<text.endIndex]), style: style, to: &spans)
-                        i = text.endIndex
+                    guard let close = try scanFor("]", in: text, from: labelStart, limit: 513) else {
+                        try appendText("[", style: style, to: &spans)
+                        i = labelStart
                         continue
                     }
                     let suffix = text.index(after: close)
                     if suffix < text.endIndex, text[suffix] == "(" {
-                        guard let parenEnd = linkEnd(in: text, from: suffix) else {
+                        guard let parenEnd = try linkEnd(in: text, from: suffix) else {
                             try appendText(String(text[i..<text.endIndex]), style: [], to: &spans)
                             i = text.endIndex
                             continue
@@ -646,8 +701,7 @@ struct ChatRichText: Equatable {
                     continue
                 }
                 if ch == "*" {
-                    let run = runLength(of: "*", at: i, in: text)
-                    let after = advance(i, by: run, in: text)
+                    let (run, after) = try scanRun(of: "*", at: i, in: text)
                     if run > 3 {
                         try appendText(String(text[i..<after]), style: style, to: &spans)
                         i = after
@@ -655,7 +709,7 @@ struct ChatRichText: Equatable {
                     }
                     if run == 3 {
                         if after < text.endIndex, !text[after].isWhitespace, depth < maxDepth,
-                           let close = findEmphasisClose(marker: "***", in: text, from: after) {
+                           let close = try findEmphasisClose(marker: "***", in: text, from: after) {
                             let content = text[after..<close]
                             if !content.allSatisfy(\.isWhitespace) {
                                 var inner: [Span] = []
@@ -671,7 +725,7 @@ struct ChatRichText: Equatable {
                     }
                     if run == 2 {
                         if after < text.endIndex, !text[after].isWhitespace, depth < maxDepth,
-                           let close = findEmphasisClose(marker: "**", in: text, from: after) {
+                           let close = try findEmphasisClose(marker: "**", in: text, from: after) {
                             let content = text[after..<close]
                             if !content.allSatisfy(\.isWhitespace) {
                                 var inner: [Span] = []
@@ -686,7 +740,7 @@ struct ChatRichText: Equatable {
                         continue
                     }
                     if after < text.endIndex, !text[after].isWhitespace, depth < maxDepth,
-                       let close = findEmphasisClose(marker: "*", in: text, from: after) {
+                       let close = try findEmphasisClose(marker: "*", in: text, from: after) {
                         let content = text[after..<close]
                         if !content.allSatisfy(\.isWhitespace) {
                             var inner: [Span] = []
@@ -701,10 +755,9 @@ struct ChatRichText: Equatable {
                     continue
                 }
                 if ch == "~" {
-                    let run = runLength(of: "~", at: i, in: text)
-                    let after = advance(i, by: min(run, 2), in: text)
-                    if run >= 2, after < text.endIndex, !text[after].isWhitespace, depth < maxDepth,
-                       let close = findEmphasisClose(marker: "~~", in: text, from: after) {
+                    let (run, after) = try scanRun(of: "~", at: i, in: text)
+                    if run == 2, after < text.endIndex, !text[after].isWhitespace, depth < maxDepth,
+                       let close = try findEmphasisClose(marker: "~~", in: text, from: after) {
                         let content = text[after..<close]
                         if !content.allSatisfy(\.isWhitespace) {
                             var inner: [Span] = []
@@ -714,7 +767,7 @@ struct ChatRichText: Equatable {
                             continue
                         }
                     }
-                    try appendText(run >= 2 ? "~~" : "~", style: style, to: &spans)
+                    try appendText(String(text[i..<after]), style: style, to: &spans)
                     i = after
                     continue
                 }
@@ -724,10 +777,12 @@ struct ChatRichText: Equatable {
                         var j = advance(i, by: 8, in: text)
                         let stop: Set<Character> = ["，", "。", "！", "？", "、", "；", "）", "】", "<", ">", "："]
                         while j < text.endIndex, !text[j].isWhitespace, !stop.contains(text[j]) {
+                            try scan()
                             j = text.index(after: j)
                         }
                         var end = j
                         while end > i {
+                            try scan()
                             let last = text.index(before: end)
                             if ".,;!?".contains(text[last]) { end = last } else { break }
                         }
@@ -747,6 +802,7 @@ struct ChatRichText: Equatable {
                 var next = text.index(after: i)
                 let specials = "\\`!<[*~"
                 while next < text.endIndex {
+                    try scan()
                     let candidate = text[next]
                     if specials.contains(candidate) { break }
                     if candidate == "h" || candidate == "H" {
