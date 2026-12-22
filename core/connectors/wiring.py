@@ -6,7 +6,10 @@ import uuid
 
 from core.backend import Connector, ConnectorError as Refused
 from core.backend.sessions import InterruptNotDispatched, record_process, rerun_input_guard
+from core.store import StoreError
+from core.store.sqlite import SUPERVISOR_TYPES
 
+from ._opencode_supervisor import OpenCodeSupervisorProbe, supervisor_mcp_servers
 from .acp import ACPConnector
 from .claude import ConnectorError, LeaseGate, Session
 from .codex import CodexConnector, EFFORTS as CODEX_EFFORTS
@@ -37,8 +40,10 @@ class NativeCLI(Connector):
     def version(self):
         return self.probe.version
 
-    def __init__(self, cli, executable, driver, workspace, *, directory, persist_native):
+    def __init__(self, cli, executable, driver, workspace, *, directory, persist_native,
+                 store=None, supervisor_probe=None):
         self.cli, self.driver = cli, driver
+        self.store, self.supervisor_probe = store, supervisor_probe
         self.probe = CLIProbe(cli, executable, _search_directories(directory))
         self.workspace = Path(workspace).resolve()
         self.capabilities = dict(driver.capabilities)
@@ -47,6 +52,36 @@ class NativeCLI(Connector):
 
     def unavailable_reason(self):
         return self.probe.check()[1]
+
+    def _supervisor_launch(self):
+        command, reason, _ = self.probe.launch_info()
+        if reason:
+            return None, reason
+        return self.supervisor_probe.check(command)
+
+    @property
+    def supervisor_capabilities(self):
+        if self.supervisor_probe is not None and self._supervisor_launch()[0] is not None:
+            return self.supervisor_probe.capabilities
+
+    @property
+    def supervisor_capability_reason(self):
+        if self.supervisor_probe is not None:
+            return self._supervisor_launch()[1]
+
+    def _restricted(self, spec):
+        if self.supervisor_probe is None:
+            return False
+        if self.store is None or not spec.get('bot_id'):
+            return True
+        try:
+            # get_bot(id, version) returns the historical hash but today's
+            # definition. Resolve the locked definition exactly as SupervisorGate does.
+            bot = self.store.get_bot(spec['bot_id'])
+            role = self.store._session_bot_definition(spec, bot)['type']
+            return not role or role in SUPERVISOR_TYPES
+        except (StoreError, KeyError, TypeError):
+            return True
 
     def executor_error(self, executor):
         model, effort = executor.get('model', ''), executor.get('effort')
@@ -75,7 +110,7 @@ class NativeCLI(Connector):
         if self.cli == 'acp' or effort == 'default':
             effort = None
         session = Session(spec['id'], str(path), resource, native, fresh=fresh,
-                          model=executor['model'], effort=effort)
+                          model=executor['model'], effort=effort, restricted=self._restricted(spec))
         return session
 
     def start(self, spec, executor):
@@ -103,7 +138,21 @@ class NativeCLI(Connector):
         session = self.sessions.get(turn.session['id'])
         if session is None:
             return turn.finish('failed', {'code': 'SESSION_NOT_STARTED'})
-        session.env = turn.environment()
+        options = {}
+        if session.restricted:
+            plan, reason = self._supervisor_launch()
+            if plan is None or reason:
+                return turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED',
+                                              'cli': self.cli, 'reason': reason})
+            # Keep the callback off the long-lived Session and the outer process.
+            try:
+                options['mcp_servers'] = supervisor_mcp_servers(turn.environment())
+            except ValueError:
+                return turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED', 'cli': self.cli,
+                                              'reason': 'OpenCode 主管回调凭据不完整。'})
+            options['restricted_env'] = plan.env
+        else:
+            session.env = turn.environment()
         gate = self.driver.gate
         with gate.lock:
             gate.closing = turn.backend.closing
@@ -111,10 +160,13 @@ class NativeCLI(Connector):
                 return ClaudeCode._never_started(turn)
             if session.resource_id is None:
                 session.resource_id = gate.status(session.id)['resource_id']
-            command, reason, codex_task_timing = self.probe.launch_info()
-            if reason:
-                return turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED',
-                                              'cli': self.cli, 'reason': reason})
+            if session.restricted:
+                command = plan.command
+            else:
+                command, reason, codex_task_timing = self.probe.launch_info()
+                if reason:
+                    return turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED',
+                                                  'cli': self.cli, 'reason': reason})
             def persist_native(session_id, native_id):
                 # Readers can outlive their pumps. Check shutdown under the
                 # same lock that protects the ledger before reading or writing it.
@@ -134,10 +186,9 @@ class NativeCLI(Connector):
             images = None
             try:
                 if vars(turn).get('images'):
-                    images = ImageInput(turn, session, command)
+                    images = options['images'] = ImageInput(turn, session, command)
                 handle = self.driver.send(session, turn.id, text, lease_id=turn.handle[0],
-                                          generation=turn.handle[1], principal=turn.principal,
-                                          **({'images': images} if images is not None else {}))
+                                          generation=turn.handle[1], principal=turn.principal, **options)
             except (ConnectorError, ValueError) as exc:
                 if vars(turn).get('images'):
                     if images is not None:
@@ -197,5 +248,6 @@ def production_connectors(store, workspace, claude_command):
             capabilities=dict(resume=True, stream_json=True, interrupt=True, usage=True,
                               json_schema=None, sandbox='unknown', native_resume_exclusive=None,
                               plan_mode_read_only=None, tool_policy=None, service_lease_required=True)),
-            workspace, directory='.opencode/bin', persist_native=store.bind_native_session),
+            workspace, directory='.opencode/bin', persist_native=store.bind_native_session,
+            store=store, supervisor_probe=OpenCodeSupervisorProbe()),
     }

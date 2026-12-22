@@ -34,8 +34,13 @@
       "mapping": {"candidate": ["--tools", "--permission-mode", "--allow", "--deny"], "required": "在 shell 之外提供指定工具，并验证其他工具、设置和钩子无法绕过限制"}
     },
     "opencode": {
-      "reason": "OpenCode ACP 尚未证明可以对主管会话关闭执行工具并只启用指定能力。",
-      "mapping": {"current": ["session/set_config_option: mode=build", "mcpServers: []"], "required": "每会话可验证的原生工具禁用和指定能力白名单"}
+      "reason": "OpenCode 主管限权未经核验。CLI 不可用，或 debug config 和 debug agents 未能证明工具白名单。",
+      "mapping": {
+        "current": "build 模式默认拒绝全部工具，仅挂载本地 anpai MCP",
+        "required": ["ISOLATION_ENV", "OPENCODE_CONFIG_CONTENT", "session/new mcpServers", "session/load mcpServers"],
+        "proof": "debug config 排除插件、附加指令和同名 MCP，覆盖禁用全部用户 MCP。debug agents 核验 build 最后一条 deny * 后只放行五个指定的 anpai 工具。",
+        "session_adapter": "acp.py"
+      }
     }
   }
 }

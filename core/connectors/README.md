@@ -85,6 +85,20 @@ Claude Code 2.1.322 的 `--help` 提供 `--tools`、`--allowedTools`、`--safe-m
 本地 stdio MCP 仅提供 `anpai status/ask/task/dispatch/run`，其中 `run` 保留旧派工入口。MCP 适配器把固定操作送到
 `/v1/supervisor/tools` 或旧派工路由，服务继续逐项验证身份、参数和操作权限。会话凭据走子进程环境。
 
+### OpenCode ACP
+
+`OpenCodeSupervisorProbe` 在空临时目录用 `--standalone debug config` 检查配置。发现插件、附加指令或同名 `anpai` MCP 时拒绝启动。
+`ISOLATION_ENV` 禁用项目配置、Claude Code 配置和技能、自动更新及文件监听。`OPENCODE_CONFIG_CONTENT` 禁用全部已发现的用户 MCP，默认拒绝所有工具。
+`--standalone debug agents` 必须确认 `build` 最后一条 `deny *` 后仅放行 `anpai_status`、`anpai_ask`、`anpai_task`、`anpai_dispatch`、`anpai_run`。
+每轮启动前核验并使用同一可执行文件的绝对路径。结果缓存 60 秒，CLI 身份或环境变化会重新核验。仅修改用户配置时，缓存到期前可能仍使用旧结果。
+
+每轮单独启动 `opencode acp`。外层进程不接收回调变量。`session/new` 和 `session/load` 仅通过私有标准输入的 `mcpServers` 把地址、会话凭据和认证标志交给本地适配器。
+核验失败或回调不全时拒发。主管请求仍由 `SupervisorGate` 逐项检查。Kimi ACP、Codex 和 Grok 仍拒绝主管会话。
+
+运行 `ANPAI_LIVE_OPENCODE_SUPERVISOR=1 python3.12 -m unittest tests.core.connectors.test_opencode_supervisor -v` 可验证本机 CLI 的配置和权限，不调用模型。
+
+### Claude Code
+
 启动参数为 `--tools ""`（内置工具集为空）、`--allowedTools`（五个 `mcp__anpai__*` 工具逐项列出）、
 `--permission-mode manual`、`--permission-prompts none`、`--strict-mcp-config`、`--mcp-config`（只加载本地 anpai）、
 `--settings`（关闭 hook、Claude.ai 连接器、自动记忆、Git 工作流上下文及 `@文件` 自动展开）、`--disable-slash-commands`、`--restricted`、`--no-chrome`。
@@ -96,7 +110,7 @@ Claude Code 2.1.322 的 `--help` 提供 `--tools`、`--allowedTools`、`--safe-m
 CLI 升级后若不再认这两项，这两道限制会悄悄失效、启动不会被告警；空工具集仍由每次启动前的 `--help` 证明。这两项靠行为探针测试保证，运行时不核对。
 会话 `system/init` 回报的 `tools` 与主管白名单不完全一致时（多出或少报），只记一条服务日志警告并列出差异工具名和 CLI 版本；完全一致记调试日志，收不到 `system/init` 或没有该字段也记警告「未能核对」，不当成通过。工具名和版本格式不符时只记类型、不写原值。该自检只进日志，不拦启动、不改启动参数、不上界面。
 缺少开关、CLI 不可用、带额外参数的启动覆盖、无法确认或可能覆盖白名单的本机及缓存托管策略均拒绝。
-托管策略检查覆盖启动前可读的本机设置与远端缓存。Kimi ACP、Codex、Grok 和 OpenCode 仍拒绝主管会话。
+托管策略检查覆盖启动前可读的本机设置与远端缓存。
 
 主管能力清单：
 

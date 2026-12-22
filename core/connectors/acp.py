@@ -16,8 +16,9 @@ import time
 
 from ._environment import child_environment
 from ._native import confirm_native
+from ._opencode_supervisor import restricted_launch
 from ._process import ProcessLifecycle, _process_key
-from .claude import ClaudeConnector, ConnectorError, Turn
+from .claude import ClaudeConnector, ConnectorError, Session, Turn
 
 
 LIMIT = 1024 * 1024
@@ -27,6 +28,8 @@ _CONFIG_FIELDS = (("model", "model"), ("effort", "thought_level"), ("mode", "mod
 
 @dataclass
 class _Turn(Turn):
+    session: Session = field(repr=False)  # Session.env may contain callback credentials.
+    mcp_servers: tuple = field(default=(), repr=False)
     outgoing: deque = field(default_factory=deque, repr=False)
     expected: tuple | None = None
     prompted: bool = False
@@ -87,7 +90,22 @@ class ACPConnector(ClaudeConnector):
         if session.native_id:
             self._bind(session.native_id, resource)
 
-    def send(self, session, turn_id, text, *, lease_id, generation, principal, images=None):
+    def send(self, session, turn_id, text, *, lease_id, generation, principal, images=None,
+             restricted_env=None, mcp_servers=None):
+        servers = ()
+        if session.restricted:
+            if self.model_mode != "config_option" or self.mode_id != "build":
+                raise ConnectorError("CONNECTOR_NOT_CONFIGURED")
+            try:
+                overrides, servers = restricted_launch(restricted_env, mcp_servers)
+            except ValueError:
+                raise ConnectorError("CONNECTOR_NOT_CONFIGURED") from None
+            env = child_environment(self.env_cli, None)
+            env.update(overrides)
+        elif restricted_env is not None or mcp_servers is not None:
+            raise ValueError("unexpected supervisor launch options")
+        else:
+            env = child_environment(self.env_cli, session.env)
         if images is not None and session.external:
             raise ConnectorError("EXTERNAL_ISOLATION_UNAVAILABLE")
         if not turn_id or not isinstance(text, str) or (not text and images is None):
@@ -113,7 +131,7 @@ class ACPConnector(ClaudeConnector):
             if images is not None:
                 images.check()
             turn = _Turn(turn_id, session, lease_id=lease_id, generation=generation,
-                         principal=principal, images=images)
+                         principal=principal, images=images, mcp_servers=servers)
             if self.model_mode == "config_option":
                 turn.config_target = (model, session.effort or "default", self.mode_id)
             turn._rerun_input_guard = getattr(session, '_rerun_input_guard', None)
@@ -123,7 +141,7 @@ class ACPConnector(ClaudeConnector):
                 args = ("--model", model, "acp") if self.model_mode == "argv" else ("acp",)
                 turn.process = subprocess.Popen(
                     [*self.command, *args], cwd=session.workdir,
-                    env=child_environment(self.env_cli, session.env), stdin=subprocess.PIPE,
+                    env=env, stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
                 try:
                     turn.root_identity = self._process_info(turn.process.pid)
@@ -409,7 +427,8 @@ class ACPConnector(ClaudeConnector):
                 if not load or (config_option and load is not True):
                     self._receipt(turn, error=dict(code=-32601))
                     return
-            params = dict(cwd=turn.session.workdir, mcpServers=[])
+            params = dict(cwd=turn.session.workdir, mcpServers=list(turn.mcp_servers))
+            turn.mcp_servers = ()
             if turn.session.native_id:
                 params["sessionId"] = turn.session.native_id
             self._request(turn, 2, "session/load" if turn.session.native_id else "session/new", params)
