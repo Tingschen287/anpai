@@ -248,10 +248,19 @@ import Testing
         }
         let unclosed = "<script>\n[点我](https://example.com) **仍是纯文本**"
         #expect(Rich.parse(unclosed)?.blocks == [.paragraph([.text(unclosed)])])
-        #expect(Rich.parse(unclosed + "\n\n**后文**")?.blocks ==
-                [.paragraph([.text(unclosed)]), .paragraph([.text("")]), .paragraph([.bold("后文")])])
+        let unclosedAcrossBlankLine = unclosed + "\n\n**后文**"
+        #expect(Rich.parse(unclosedAcrossBlankLine)?.blocks == [.paragraph([.text(unclosedAcrossBlankLine)])])
         #expect(Rich.parse("- 项目\n" + unclosed)?.blocks ==
                 [.item("•", [.text("项目")]), .paragraph([.text(unclosed)])])
+    }
+
+    @Test func rawHTMLDoesNotStopAtBlankLines() throws {
+        for (opening, closing) in [("<script>", "</script>"), ("<style>", "</style>"), ("<!--", "-->")] {
+            let html = "\(opening)\nfoo\n\n[点我](https://example.com)\n\(closing)"
+            let document = try #require(Rich.parse(html + "\n**后文**"))
+            #expect(document.blocks == [.paragraph([.text(html)]), .paragraph([.bold("后文")])])
+            #expect(!document.blocks.contains(where: self.containsLink))
+        }
     }
 
     @Test func unterminatedDelimitersFinishWithinMillisecondsOnMainActor() throws {
@@ -272,7 +281,8 @@ import Testing
     }
 
     @Test func scanBudgetFallsBackToLiteralBlock() {
-        let repeatedLookahead = "**前文** " + String(repeating: "[", count: 1024) + " **后文**"
+        let openers = (1...40).map { String(repeating: "`", count: $0) }.joined(separator: " ")
+        let repeatedLookahead = "**前文** " + openers + " " + String(repeating: "a", count: 8192)
         #expect(Rich.parse(repeatedLookahead)?.blocks == [.paragraph([.text(repeatedLookahead)])])
     }
 
@@ -336,6 +346,15 @@ import Testing
         #expect(Rich.parse("**（括号）**、`*x*<y>`。")?.blocks ==
                 [.paragraph([.bold("（括号）"), .text("、"), .code("*x*<y>"), .text("。")])])
         #expect(Rich.parse("~~删除~~")?.blocks == [.paragraph([.strike("删除")])])
+    }
+
+    @Test func unmatchedBracketPreservesFollowingBoldAndLink() throws {
+        let url = try #require(URL(string: "https://example.com"))
+        let source = "[未闭合 **加粗** [点我](\(url.absoluteString))"
+        #expect(Rich.parse(source)?.blocks == [
+            .paragraph([.text("["), .text("未闭合 "), .bold("加粗"), .text(" "),
+                        .link(label: "点我", url: url, host: "example.com")])
+        ])
     }
 
     @Test func fencedCodeTableAndNestedEmphasisRenderRich() throws {

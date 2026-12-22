@@ -155,10 +155,19 @@ struct ChatRichText: Equatable {
                 }
                 if let closing = htmlClosingMarker(trimmed.drop(while: \.isWhitespace)) {
                     let start = i
-                    while i < lines.count, !lines[i].allSatisfy(\.isWhitespace) {
-                        let line = lines[i]
-                        i += 1
-                        if line.indices.contains(where: { htmlClose(closing, at: $0, in: line) != nil }) { break }
+                    do {
+                        while i < lines.count {
+                            let line = lines[i]
+                            i += 1
+                            let closed = try line.indices.contains { index in
+                                try scan()
+                                return htmlClose(closing, at: index, in: line) != nil
+                            }
+                            if closed { break }
+                        }
+                    } catch {
+                        // Without a confirmed closer, the rest of the document is still literal.
+                        i = lines.count
                     }
                     let raw = String(source[lines[start].startIndex..<lines[i - 1].endIndex])
                     result.append(.paragraph([.text(raw)]))
@@ -613,6 +622,7 @@ struct ChatRichText: Equatable {
         private mutating func parseInline(_ text: Substring, style: InlineStyle, depth: Int, into spans: inout [Span]) throws {
             guard depth <= maxDepth else { throw Failure.unsupported }
             var i = text.startIndex
+            var adjacentUnclosedBracket: String.Index?
             let escapable = "\\`*_{}[]()#+-.!|~<>"
             while i < text.endIndex {
                 try scan()
@@ -667,7 +677,8 @@ struct ChatRichText: Equatable {
                 }
                 if ch == "[" {
                     let labelStart = text.index(after: i)
-                    guard let close = try scanFor("]", in: text, from: labelStart, limit: 513) else {
+                    guard let close = try scanFor("]", before: "[", in: text, from: labelStart, limit: 513) else {
+                        if labelStart < text.endIndex, text[labelStart] == "[" { adjacentUnclosedBracket = labelStart }
                         try appendText("[", style: style, to: &spans)
                         i = labelStart
                         continue
@@ -684,7 +695,8 @@ struct ChatRichText: Equatable {
                         let after = text.index(after: parenEnd)
                         let rawText = String(text[i..<after])
                         let label = text[labelStart..<close]
-                        if label.isEmpty || label.utf8.count > 512 || label.contains("[") || label.contains("<")
+                        // A contiguous run of opening brackets remains inert.
+                        if i == adjacentUnclosedBracket || label.isEmpty || label.utf8.count > 512 || label.contains("<")
                             || label.contains(where: joinedEmoji) || raw.contains(where: joinedEmoji) {
                             try appendText(rawText, style: [], to: &spans)
                         } else if let url = destination(raw), let host = url.host?.lowercased() {
