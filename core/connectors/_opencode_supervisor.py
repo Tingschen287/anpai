@@ -1,10 +1,13 @@
 """Prove the OpenCode build agent's tool policy without starting a model session."""
 from collections.abc import Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -52,6 +55,71 @@ class _Refused(ValueError):
     """Only fixed diagnostics may leave the probe."""
 
 
+def _identity(path):
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise _Refused('OpenCode 启动文件或配置文件不是普通文件。')
+    return path, info.st_mtime_ns, info.st_size, info.st_dev, info.st_ino, info.st_ctime_ns
+
+
+def _user_config(env):
+    """Select one provider document by metadata only. OpenCode reads it itself."""
+    explicit = os.environ.get('OPENCODE_CONFIG')
+    if explicit:
+        return _identity(Path(explicit).expanduser().resolve(strict=True))
+    base = env.get('XDG_CONFIG_HOME') or Path.home() / '.config'
+    for filename in ('opencode.jsonc', 'opencode.json'):
+        candidate = Path(base) / 'opencode' / filename
+        try:
+            candidate.lstat()
+        except FileNotFoundError:
+            continue
+        return _identity(candidate.resolve(strict=True))
+    return None
+
+
+def _check_directory(root):
+    info = root.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700
+            or info.st_uid != os.getuid() or root.resolve(strict=True) != root):
+        raise _Refused('OpenCode 隔离目录已改变。')
+    # The CLI may create empty directories. Never follow links or ignore read errors.
+    for entry in root.iterdir():
+        if not stat.S_ISDIR(entry.lstat().st_mode) or any(entry.iterdir()):
+            raise _Refused('OpenCode 隔离目录含文件、链接或非空目录。')
+    return info.st_dev, info.st_ino
+
+
+class _IsolatedEnv(Mapping):
+    """Read-only overrides bound to the temporary directory owned by one fresh proof."""
+
+    def __init__(self, overrides, directory, directory_id, key):
+        self._values = MappingProxyType(overrides)
+        self._directory = directory
+        self._directory_id = directory_id
+        self._key = key
+
+    def __getitem__(self, name):
+        return self._values[name]
+
+    def __iter__(self):
+        return iter(self._values)
+
+    def __len__(self):
+        return len(self._values)
+
+    def verify(self, command, env):
+        binary, config, runtime = self._key
+        if (command != (str(binary[0]),) or _identity(binary[0]) != binary
+                or tuple(sorted(env.items())) != runtime or _user_config(env) != config
+                or _check_directory(Path(self['XDG_CONFIG_HOME'])) != self._directory_id):
+            raise _Refused('OpenCode 可执行文件、配置或隔离目录在核验期间已改变。')
+
+    def cleanup(self):
+        # Only remove a directory we created, never a path supplied by a caller.
+        self._directory.cleanup()
+
+
 def _unique_fields(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -59,12 +127,16 @@ def _unique_fields(pairs):
     return result
 
 
-def _server_names(sources):
+def _server_names(sources, root):
     names = set()
     for source in sources:
-        # v2.6.6 also lists directory markers without a configuration document.
-        if (isinstance(source, dict) and source.keys() == {'type', 'path'}
-                and source['type'] == 'directory' and isinstance(source['path'], str) and source['path']):
+        if isinstance(source, dict) and source.get('type') == 'directory':
+            path = source.get('path')
+            if source.keys() != {'type', 'path'} or not isinstance(path, str) or not Path(path).is_absolute():
+                raise _Refused('OpenCode debug config 的目录来源无效。')
+            directory = Path(path).resolve()
+            if directory.parent != root or (directory != root / 'opencode' and not directory.is_dir()):
+                raise _Refused('OpenCode debug config 检出隔离目录以外的配置来源。')
             continue
         if not isinstance(source, dict) or not isinstance(source.get('info'), dict):
             raise _Refused('OpenCode debug config 的配置来源无效。')
@@ -91,26 +163,19 @@ def _config(names):
     return dict(permissions=permissions, mcp=dict(servers=servers))
 
 
-def restricted_launch(env, servers):
+def restricted_launch(env, servers, command, runtime):
     """Validate and snapshot the two overrides before the ACP reader thread starts."""
     try:
-        if not isinstance(env, Mapping) or not isinstance(servers, (tuple, list)):
+        if not isinstance(env, _IsolatedEnv) or not isinstance(servers, (tuple, list)):
             raise ValueError
-        overrides = dict(env)
-        content = overrides.pop('OPENCODE_CONFIG_CONTENT')
-        if overrides != ISOLATION_ENV or not isinstance(content, str):
-            raise ValueError
-        config = json.loads(content, object_pairs_hook=_unique_fields)
-        expected = _config(_server_names([{'info': config}]))
-        if config != expected:
-            raise ValueError
+        env.verify(command, runtime)
         server, = servers
         private = supervisor_mcp_servers({item['name']: item['value'] for item in server['env']})
         if private != [server]:
             raise ValueError
-    except (KeyError, ValueError, TypeError, RecursionError):
+    except (KeyError, ValueError, TypeError, OSError, RuntimeError):
         raise ValueError('OpenCode 主管启动配置无效。') from None
-    return {**overrides, 'OPENCODE_CONFIG_CONTENT': content}, tuple(private)
+    return dict(env), tuple(private)
 
 
 def _verify_build(agents):
@@ -123,20 +188,22 @@ def _verify_build(agents):
     if not isinstance(rules, list) or not all(isinstance(rule, dict) for rule in rules):
         raise _Refused('OpenCode build 权限列表无效。')
     # Only the suffix after the last deny-all can grant access.
+    last = max((i for i, rule in enumerate(rules) if rule == _DENY), default=-1)
+    if last < 0:
+        raise _Refused('OpenCode build 缺少 deny * 规则。')
     allowed = set()
-    for rule in reversed(rules):
-        if rule == _DENY:
-            if allowed != set(_ACTIONS):
-                raise _Refused('OpenCode build 的 deny * 后缺少主管工具授权。')
-            return
+    for rule in rules[last + 1:]:
         if (rule.get('effect') == 'deny' and isinstance(rule.get('action'), str)
                 and isinstance(rule.get('resource'), str)):
+            # Even a resource-specific denial breaks an unrestricted grant.
+            allowed.difference_update(name for name in _ACTIONS if fnmatchcase(name, rule['action']))
             continue
         action = rule.get('action')
         if action not in _ACTIONS or rule != dict(action=action, resource='*', effect='allow'):
             raise _Refused('OpenCode build 存在主管白名单以外的权限。')
         allowed.add(action)
-    raise _Refused('OpenCode build 缺少 deny * 规则。')
+    if allowed != set(_ACTIONS):
+        raise _Refused('OpenCode build 的 deny * 后缺少有效的主管工具授权。')
 
 
 class OpenCodeSupervisorProbe:
@@ -148,12 +215,7 @@ class OpenCodeSupervisorProbe:
         self.lock = threading.Lock()
         self.cached = None
 
-    @staticmethod
-    def _identity(path):
-        info = path.stat()
-        return path, info.st_mtime_ns, info.st_size, info.st_ino, info.st_ctime_ns
-
-    def check(self, command):
+    def check(self, command, *, fresh=False):
         if not command or len(command) != 1:
             return None, 'OpenCode 主管必须使用不带额外参数的 CLI。'
         with self.lock:
@@ -163,27 +225,50 @@ class OpenCodeSupervisorProbe:
                 if not found or not TOOL_SERVER.is_file():
                     return None, '找不到可执行的 OpenCode CLI 或主管工具适配器。'
                 path = Path(found).resolve(strict=True)
-                key = (self._identity(path), tuple(sorted(env.items())))
+                config = _user_config(env)
+                key = (_identity(path), config, tuple(sorted(env.items())))
+            except _Refused as exc:
+                return None, str(exc)
             except (OSError, RuntimeError, TypeError, ValueError):
-                return None, '无法确认 OpenCode 主管启动路径。'
-            if self.cached and self.cached[0] == key and time.monotonic() < self.cached[1]:
+                return None, '无法确认 OpenCode 主管启动路径或配置文件。'
+            if not fresh and self.cached and self.cached[0] == key and time.monotonic() < self.cached[1]:
                 return self.cached[2]
             try:
-                isolated = {**env, **ISOLATION_ENV}
-                sources = self._debug(str(path), 'config', isolated)
-                content = json.dumps(_config(_server_names(sources)), separators=(',', ':'))
-                overrides = {**ISOLATION_ENV, 'OPENCODE_CONFIG_CONTENT': content}
-                agents = self._debug(str(path), 'agents', {**env, **overrides})
-                _verify_build(agents)
-                if self._identity(path) != key[0]:
-                    raise _Refused('OpenCode CLI 在核验期间已改变。')
-                result = _Launch((str(path),), MappingProxyType(overrides)), None
+                result = self._prove(str(path), env, key, fresh), None
             except _Refused as exc:
                 result = None, str(exc)
-            except (OSError, ValueError, subprocess.SubprocessError):
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                 result = None, '无法完成 OpenCode 主管限权核验。'
-            self.cached = key, time.monotonic() + self.ttl, result
+            if not fresh:
+                self.cached = key, time.monotonic() + self.ttl, result
+            elif result[0] is None:
+                self.cached = None
             return result
+
+    def _prove(self, executable, env, key, fresh):
+        with ExitStack() as pending:
+            directory = tempfile.TemporaryDirectory(prefix='anpai-opencode-xdg-')
+            pending.callback(directory.cleanup)
+            root = Path(directory.name).resolve(strict=True)
+            directory_id = _check_directory(root)
+            overrides = {**ISOLATION_ENV, 'XDG_CONFIG_HOME': str(root)}
+            config = key[1]
+            if config is not None:
+                overrides['OPENCODE_CONFIG'] = str(config[0])
+            # Discover server names before constructing the deny-by-default overlay.
+            sources = self._debug(executable, 'config', {**env, **overrides})
+            names = _server_names(sources, root)
+            overrides['OPENCODE_CONFIG_CONTENT'] = json.dumps(_config(names), separators=(',', ':'))
+            isolated = _IsolatedEnv(overrides, directory, directory_id, key)
+            command = (executable,)
+            isolated.verify(command, child_environment('opencode'))
+            _verify_build(self._debug(executable, 'agents', {**env, **isolated}))
+            isolated.verify(command, child_environment('opencode'))
+            if fresh:
+                pending.pop_all()  # The caller now owns the directory until ACP drains.
+                return _Launch(command, isolated)
+            # Status checks never retain a live directory or a reusable launch grant.
+            return _Launch(command, MappingProxyType(overrides))
 
     def _debug(self, executable, kind, env):
         prefix = f'OpenCode debug {kind}'

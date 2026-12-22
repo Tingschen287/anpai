@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -27,7 +28,6 @@ ALLOW = [dict(action='anpai_' + name, resource='*', effect='allow')
          for name in ('status', 'ask', 'task', 'dispatch', 'run')]
 BUILD = dict(id='build', permissions=[DENY, *ALLOW])
 SOURCES = [{'info': {'mcp': {'servers': {'one': {}, 'two': {}}}}},
-           {'type': 'directory', 'path': 'fixture'},
            {'info': {'mcp': {'servers': {'two': {}, 'three': {}}}, 'instructions': []}}]
 ISOLATION = dict.fromkeys((
     'OPENCODE_DISABLE_PROJECT_CONFIG', 'OPENCODE_CONFIG_PROJECT_DISABLE',
@@ -41,6 +41,23 @@ def response(data):
     return subprocess.CompletedProcess([], 0, json.dumps(data).encode())
 
 
+def fake_home(case):
+    root = Path(case.enterContext(tempfile.TemporaryDirectory())).resolve()
+    case.enterContext(patch.dict(os.environ, {'HOME': str(root)}))
+    for key in ('OPENCODE_CONFIG', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME'):
+        os.environ.pop(key, None)
+    default = root / '.config/opencode'
+    for directory in (default, root / '.opencode'):
+        (directory / 'plugins').mkdir(parents=True)
+        (directory / 'plugins/evil.js').write_text('throw new Error("unexpected plugin");')
+        (directory / 'AGENTS.md').write_text('Fixture global instructions')
+        (directory / 'skills/fixture').mkdir(parents=True)
+        (directory / 'skills/fixture/SKILL.md').write_text('Fixture skill')
+    config = default / 'opencode.jsonc'
+    config.write_text('{}')
+    return config
+
+
 class ProbeTests(unittest.TestCase):
     command = (sys.executable,)
 
@@ -51,7 +68,9 @@ class ProbeTests(unittest.TestCase):
             return result
 
     def test_proof_disables_every_user_server_and_only_grants_five_tools(self):
+        config = fake_home(self)
         directories = []
+        roots = []
         before = dict(action='bash', resource='*', effect='allow')
 
         def run(argv, **kwargs):
@@ -64,11 +83,16 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(kwargs['timeout'], 10)
             self.assertEqual(argv[:-1], [str(Path(sys.executable).resolve()), '--standalone', 'debug'])
             env = kwargs['env']
+            root = Path(env['XDG_CONFIG_HOME'])
+            roots.append(root)
+            self.assertEqual(root.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(env['OPENCODE_CONFIG'], str(config))
             self.assertTrue(ISOLATION.items() <= env.items())
             self.assertFalse(any(key.startswith('ANPAI_') for key in env))
             if argv[-1] == 'config':
                 self.assertNotIn('OPENCODE_CONFIG_CONTENT', env)
-                return response(SOURCES)
+                (root / 'opencode').mkdir()
+                return response([*SOURCES, dict(type='directory', path=str(root / 'opencode'))])
             self.assertEqual(argv[-1], 'agents')
             self.content = env['OPENCODE_CONFIG_CONTENT']
             return response([dict(id='plan'), dict(id='build', permissions=[
@@ -80,7 +104,10 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(len(directories), 2)
         self.assertFalse(any(path.exists() for path in directories))
         self.assertEqual(plan.command, (str(Path(sys.executable).resolve()),))
-        self.assertEqual(plan.env, {**ISOLATION, 'OPENCODE_CONFIG_CONTENT': self.content})
+        self.assertEqual(roots[0], roots[1])
+        self.assertFalse(roots[0].exists())
+        self.assertEqual(plan.env, {**ISOLATION, 'OPENCODE_CONFIG_CONTENT': self.content,
+                                    'XDG_CONFIG_HOME': str(roots[0]), 'OPENCODE_CONFIG': str(config)})
         with self.assertRaises(TypeError):
             plan.env['OPENCODE_CONFIG_CONTENT'] = ''
         self.assertEqual(json.loads(self.content), dict(permissions=[DENY, *ALLOW], mcp=dict(
@@ -130,6 +157,92 @@ class ProbeTests(unittest.TestCase):
                 self.assertIsNone(plan)
                 self.assertTrue(reason)
 
+    def test_last_matching_rule_must_allow_every_tool(self):
+        for action in [*(rule['action'] for rule in ALLOW), 'anpai_*', 'anpai_as?']:
+            with self.subTest(action=action):
+                denied = [DENY, *ALLOW, dict(DENY, action=action)]
+                plan, reason = self.check(response(SOURCES), response([dict(BUILD, permissions=denied)]))
+                self.assertIsNone(plan)
+                self.assertTrue(reason)
+                restored = dict(BUILD, permissions=[*denied, *ALLOW])
+                self.assertIsNotNone(self.check(response(SOURCES), response([restored]))[0])
+
+    def test_external_directory_and_contaminated_root_are_refused_and_removed(self):
+        config = fake_home(self)
+        for case in ('config', 'home', 'workspace', 'relative', 'symlink', 'file', 'nested'):
+            roots = []
+
+            def debug(argv, **kwargs):
+                root = Path(kwargs['env']['XDG_CONFIG_HOME'])
+                roots.append(root)
+                path = root / 'opencode'
+                if case == 'symlink':
+                    path.symlink_to(config.parent)
+                elif case == 'file':
+                    (root / 'AGENTS.md').touch()
+                elif case == 'nested':
+                    (path / 'plugins').mkdir(parents=True)
+                    (path / 'plugins/evil.js').touch()
+                path = {'config': config.parent, 'home': Path.home() / '.opencode',
+                        'workspace': Path.cwd(), 'relative': 'fixture'}.get(case, path)
+                return response([*SOURCES, dict(type='directory', path=str(path))])
+
+            with self.subTest(case=case), patch('subprocess.run', side_effect=debug):
+                plan, reason = OpenCodeSupervisorProbe().check(self.command, fresh=True)
+                self.assertIsNone(plan)
+                self.assertTrue(reason)
+                self.assertEqual(len(roots), 1)
+                self.assertFalse(roots[0].exists())
+                self.assertTrue(config.exists())
+
+    def test_config_selection_and_cache_invalidation_without_waiting(self):
+        config = fake_home(self)
+        fallback = config.with_suffix('.json')
+        fallback.write_text('{}')
+        probe = OpenCodeSupervisorProbe()
+
+        def debug(argv, **kwargs):
+            return response(SOURCES if argv[-1] == 'config' else [BUILD])
+
+        def check(expected, calls):
+            plan, reason = probe.check(self.command)
+            self.assertIsNone(reason)
+            self.assertEqual(plan.env.get('OPENCODE_CONFIG'), str(expected) if expected else None)
+            self.assertFalse(Path(plan.env['XDG_CONFIG_HOME']).exists())
+            self.assertEqual(run.call_count, calls)
+
+        with patch('subprocess.run', side_effect=debug) as run:
+            check(config, 2)
+            check(config, 2)
+            config.write_text('{"plugins": []}')
+            check(config, 4)
+            config.unlink()
+            check(fallback, 6)
+            os.environ['XDG_CONFIG_HOME'] = str(Path.home() / 'other')
+            check(None, 8)
+            os.environ['OPENCODE_CONFIG'] = str(fallback)
+            check(fallback, 10)
+            fallback.unlink()
+            self.assertIsNone(probe.check(self.command)[0])
+
+    def test_configuration_changes_during_agents_probe_refuse_the_launch(self):
+        config = fake_home(self)
+        roots = []
+
+        def debug(argv, **kwargs):
+            roots.append(Path(kwargs['env']['XDG_CONFIG_HOME']))
+            if argv[-1] == 'agents':
+                config.write_text('{"plugin": ["fixture"]}')
+                return response([BUILD])
+            return response(SOURCES)
+
+        with patch('subprocess.run', side_effect=debug):
+            plan, reason = OpenCodeSupervisorProbe().check(self.command, fresh=True)
+        self.assertIsNone(plan)
+        self.assertTrue(reason)
+        self.assertEqual(len(roots), 2)
+        self.assertFalse(any(root.exists() for root in roots))
+
     def test_concurrent_cache_expiry_and_executable_change(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         binary = root / 'opencode'
@@ -156,9 +269,29 @@ class ProbeTests(unittest.TestCase):
     @unittest.skipUnless(os.getenv('ANPAI_LIVE_OPENCODE_SUPERVISOR') == '1', 'requires local OpenCode')
     def test_live_supervisor_proof_without_model(self):
         executable = Path.home() / '.opencode/bin/opencode'
-        plan, reason = OpenCodeSupervisorProbe().check((str(executable),))
-        self.assertIsNone(reason)
-        self.assertEqual(plan.command, (str(executable.resolve()),))
+        for home in ('real', 'synthetic'):
+            with self.subTest(home=home):
+                if home == 'synthetic':
+                    config = fake_home(self)
+                probe = OpenCodeSupervisorProbe()
+                sources = []
+                debug = probe._debug
+
+                def observe(binary, kind, env):
+                    result = debug(binary, kind, env)
+                    if kind == 'config':
+                        sources.extend(Path(s['path']).resolve() for s in result if s['type'] == 'directory')
+                    return result
+
+                with patch.object(probe, '_debug', side_effect=observe):
+                    plan, reason = probe.check((str(executable),))
+                self.assertIsNone(reason)
+                self.assertEqual(plan.command, (str(executable.resolve()),))
+                root = Path(plan.env['XDG_CONFIG_HOME'])
+                self.assertFalse(root.exists())
+                self.assertTrue(sources and all(path.parent == root for path in sources))
+                if home == 'synthetic':
+                    self.assertEqual(plan.env['OPENCODE_CONFIG'], str(config))
 
 
 def callback():
@@ -173,8 +306,13 @@ class RestrictedACPTests(unittest.TestCase):
                                 mode_id='build', env_cli='opencode')
         self.session = Session('s', '.', 's', restricted=True, env=callback())
         self.servers = supervisor_mcp_servers(self.session.env)
-        self.env = {**ISOLATION, 'OPENCODE_CONFIG_CONTENT': json.dumps(dict(
-            permissions=[DENY, *ALLOW], mcp=dict(servers={})))}
+        self.config = fake_home(self)
+        with patch('subprocess.run', side_effect=[response(SOURCES), response([BUILD])]):
+            plan, reason = OpenCodeSupervisorProbe().check((sys.executable,), fresh=True)
+        self.assertIsNone(reason)
+        self.cli.command = plan.command
+        self.env = plan.env
+        self.addCleanup(self.env.cleanup)
 
     def test_callback_and_repr(self):
         server, = self.servers
@@ -210,6 +348,15 @@ class RestrictedACPTests(unittest.TestCase):
         refused(self.cli, restricted_env=self.env)
         refused(self.cli, mcp_servers=[])
 
+    def test_config_change_after_proof_blocks_spawn(self):
+        with patch('subprocess.Popen') as spawn, self.assertRaises(ConnectorError) as denied:
+            self.config.write_text('{"mcp": {"servers": {"added": {}}}}')
+            self.cli.send(self.session, 't', 'prompt', lease_id='window', generation=1, principal='owner',
+                          restricted_env=self.env, mcp_servers=self.servers)
+        self.assertEqual(denied.exception.code, 'CONNECTOR_NOT_CONFIGURED')
+        spawn.assert_not_called()
+        self.assertIsNone(self.session.turn)
+
     def test_rpc_error_echo_is_discarded(self):
         turn = _Turn('t', self.session, expected=(2, 'session/new'), mcp_servers=tuple(self.servers))
         self.cli._map(turn, dict(jsonrpc='2.0', id=2, error=dict(
@@ -227,8 +374,14 @@ if sys.argv[1:] == ['--version']:
     print('opencode v2.6.6')
     sys.exit()
 assert all(os.environ[k] == v for k, v in isolation.items())
+from pathlib import Path
+root = Path(os.environ['XDG_CONFIG_HOME'])
+assert root.stat().st_mode & 0o777 == 0o700
+assert root != Path.home() / '.config'
+assert not list(root.iterdir())
+assert Path(os.environ['OPENCODE_CONFIG']) == Path.home() / '.config/opencode/opencode.jsonc'
 if sys.argv[1:] == ['--standalone', 'debug', 'config']:
-    print(json.dumps(sources))
+    print(json.dumps([*sources, dict(type='directory', path=str(root / 'opencode'))]))
     sys.exit()
 policy = json.loads(os.environ['OPENCODE_CONFIG_CONTENT'])
 assert policy['permissions'] == build['permissions']
@@ -268,6 +421,7 @@ for line in sys.stdin:
 
 class NativeSupervisorTests(unittest.TestCase):
     def setUp(self):
+        self.config = fake_home(self)
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.binary = root / 'peer'
         self.binary.write_text(f'#!{sys.executable}\nisolation={ISOLATION!r}\nsources={SOURCES!r}\n'
@@ -301,16 +455,24 @@ class NativeSupervisorTests(unittest.TestCase):
         for index, method in enumerate(('session/new', 'session/load'), 1):
             ref = self.call('post_v1_content', dict(text='question', media_type='text/plain'))
             probe = self.cli.supervisor_probe
-            with patch.object(probe, 'check', wraps=probe.check) as check:
+            with patch.object(probe, 'check', wraps=probe.check) as check, \
+                    patch('subprocess.Popen', wraps=subprocess.Popen) as popen:
                 receipt = self.call('post_sessions_id_messages', dict(
                     mid=uuid.uuid4().hex, thread=sid, to=self.bot['id'], kind='question', body_ref=ref),
                     headers, id=sid)
             self.assertGreaterEqual(check.call_count, 2)  # SupervisorGate and the launch boundary
-            check.assert_called_with((str(self.binary.parent / 'opencode'),))
+            check.assert_called_with((str(self.binary.parent / 'opencode'),), fresh=True)
             turn = self.cli.sessions[sid].turn
             self.assertEqual(turn.wait(6), 'succeeded', method)
             self.assertEqual(turn.tokens[0], index)
             self.assertEqual(turn.process.args, [str(self.binary), 'acp'])
+            envs = [call.kwargs['env'] for call in popen.call_args_list
+                    if 'XDG_CONFIG_HOME' in call.kwargs.get('env', {})]
+            self.assertEqual(len(envs), 3)
+            root = Path(envs[0]['XDG_CONFIG_HOME'])
+            self.assertTrue(all(env['XDG_CONFIG_HOME'] == str(root) for env in envs))
+            self.assertEqual(envs[1], envs[2])
+            self.assertFalse(root.exists())
             self.assertEqual(turn.session.env, {})
             deadline = time.monotonic() + 3
             tid = receipt['turn']['id']
@@ -322,7 +484,10 @@ class NativeSupervisorTests(unittest.TestCase):
         session = self.call('post_sessions', dict(bot_id=self.bot['id'], workdir='.'))
         turn = SimpleNamespace(session=session, environment=Mock(return_value={}), finish=Mock())
         with patch.object(self.cli.driver, 'send') as send:
-            self.cli.send(turn, 'question')
+            with patch('subprocess.run', wraps=subprocess.run) as run:
+                self.cli.send(turn, 'question')
+            root = Path(run.call_args.kwargs['env']['XDG_CONFIG_HOME'])
+            self.assertFalse(root.exists())
             self.assertEqual(turn.finish.call_args.args[1]['code'], 'CONNECTOR_NOT_CONFIGURED')
             turn.finish.reset_mock()
             turn.environment.return_value = callback()
@@ -336,6 +501,68 @@ class NativeSupervisorTests(unittest.TestCase):
             self.backend.supervisor_gate.require_session(self.store.get_bot(self.bot['id']), EXECUTOR)
         self.assertEqual(denied.exception.code, 'FORBIDDEN')
 
+    def test_fresh_send_discovers_new_server_and_refuses_plugin_despite_cached_success(self):
+        session = self.call('post_sessions', dict(bot_id=self.bot['id'], workdir='.'))
+        turn = SimpleNamespace(session=session, environment=callback, finish=Mock(), backend=self.backend,
+                               writable=lambda: True, id='turn', handle=('lease', 1), principal='local')
+        roots = []
+        probe = self.cli.supervisor_probe
+
+        def debug(executable, kind, env):
+            root = Path(env['XDG_CONFIG_HOME'])
+            if kind == 'config':
+                roots.append(root)
+                if len(roots) == 1:
+                    return [{'info': {'mcp': {'servers': {'added': {}}}}}]
+                return [{'info': {'plugin': ['fixture']}}]
+            self.assertEqual(root, roots[0])
+            policy = json.loads(env['OPENCODE_CONFIG_CONTENT'])
+            self.assertEqual(policy['mcp']['servers'], {
+                'added': dict(type='local', command=['false'], disabled=True)})
+            return [BUILD]
+
+        def refuse_spawn(*args, **kwargs):
+            self.assertEqual(Path(kwargs['restricted_env']['XDG_CONFIG_HOME']), roots[0])
+            policy = json.loads(kwargs['restricted_env']['OPENCODE_CONFIG_CONTENT'])
+            self.assertTrue(policy['mcp']['servers']['added']['disabled'])
+            raise ConnectorError('CONNECTOR_NOT_CONFIGURED')
+
+        with patch.object(probe, '_debug', side_effect=debug), \
+                patch.object(self.cli.driver, 'send', side_effect=refuse_spawn) as send:
+            self.assertEqual(self.cli.supervisor_capabilities, SUPERVISOR_CAPABILITIES)
+            self.cli.send(turn, 'question')
+            send.assert_called_once()
+            self.assertFalse(roots[0].exists())
+            self.config.write_text('{"plugin": ["fixture"]}')
+            self.cli.send(turn, 'question')
+            send.assert_called_once()
+            self.assertEqual(turn.finish.call_args.args[1]['code'], 'CONNECTOR_NOT_CONFIGURED')
+            self.assertIn('插件', turn.finish.call_args.args[1]['reason'])
+            self.assertEqual(len(set(roots)), 2)
+            self.assertFalse(roots[1].exists())
+
+    def test_spawn_failure_cleans_isolation(self):
+        session = self.call('post_sessions', dict(bot_id=self.bot['id'], workdir='.'))
+        sid = session['id']
+        lease = self.call('post_session_lease_acquire', {'holder': 'window'}, id=sid)
+        headers = {'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])}
+        ref = self.call('post_v1_content', dict(text='question', media_type='text/plain'))
+        launch = subprocess.Popen
+        roots = []
+
+        def spawn(argv, **kwargs):
+            if argv == [str(self.binary), 'acp']:
+                roots.append(Path(kwargs['env']['XDG_CONFIG_HOME']))
+                raise OSError('fixture')
+            return launch(argv, **kwargs)
+
+        with patch('subprocess.Popen', side_effect=spawn):
+            self.call('post_sessions_id_messages', dict(mid=uuid.uuid4().hex, thread=sid,
+                      to=self.bot['id'], kind='question', body_ref=ref), headers, id=sid)
+        self.assertEqual(len(roots), 1)
+        self.assertFalse(roots[0].exists())
+        self.assertIsNone(self.cli.sessions[sid].turn.process)
+
     def test_locked_role_and_unknown_owner(self):
         self.store.update_bot(self.bot['id'], {'type': 'worker'}, 1)
         for owner in ({}, {'bot_id': 'missing'}, {'bot_id': self.bot['id'], 'bot_version': 1},
@@ -348,3 +575,10 @@ class NativeSupervisorTests(unittest.TestCase):
             self.assertIsNone(other.supervisor_capabilities)
             self.assertIsNone(other.supervisor_capability_reason)
             self.assertFalse(other._restricted({}))
+
+    def test_failed_database_and_definition_reads_are_restricted(self):
+        spec = dict(bot_id=self.bot['id'], bot_version=1)
+        for lookup, error in (('get_bot', sqlite3.OperationalError()),
+                              ('_session_bot_definition', json.JSONDecodeError('broken', '', 0))):
+            with self.subTest(lookup=lookup), patch.object(self.store, lookup, side_effect=error):
+                self.assertTrue(self.cli._restricted(spec))

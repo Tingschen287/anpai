@@ -1,4 +1,5 @@
 """Register native stdio drivers behind the normal service's connector interface."""
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import shutil
@@ -6,7 +7,7 @@ import uuid
 
 from core.backend import Connector, ConnectorError as Refused
 from core.backend.sessions import InterruptNotDispatched, record_process, rerun_input_guard
-from core.store import StoreError
+from core.store import StoreError, sqlite as store_sqlite
 from core.store.sqlite import SUPERVISOR_TYPES
 
 from ._opencode_supervisor import OpenCodeSupervisorProbe, supervisor_mcp_servers
@@ -53,11 +54,11 @@ class NativeCLI(Connector):
     def unavailable_reason(self):
         return self.probe.check()[1]
 
-    def _supervisor_launch(self):
+    def _supervisor_launch(self, *, fresh=False):
         command, reason, _ = self.probe.launch_info()
         if reason:
             return None, reason
-        return self.supervisor_probe.check(command)
+        return self.supervisor_probe.check(command, fresh=fresh)
 
     @property
     def supervisor_capabilities(self):
@@ -80,7 +81,7 @@ class NativeCLI(Connector):
             bot = self.store.get_bot(spec['bot_id'])
             role = self.store._session_bot_definition(spec, bot)['type']
             return not role or role in SUPERVISOR_TYPES
-        except (StoreError, KeyError, TypeError):
+        except (StoreError, store_sqlite.sqlite3.Error, ValueError, KeyError, TypeError):
             return True
 
     def executor_error(self, executor):
@@ -138,23 +139,24 @@ class NativeCLI(Connector):
         session = self.sessions.get(turn.session['id'])
         if session is None:
             return turn.finish('failed', {'code': 'SESSION_NOT_STARTED'})
-        options = {}
-        if session.restricted:
-            plan, reason = self._supervisor_launch()
-            if plan is None or reason:
-                return turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED',
-                                              'cli': self.cli, 'reason': reason})
-            # Keep the callback off the long-lived Session and the outer process.
-            try:
-                options['mcp_servers'] = supervisor_mcp_servers(turn.environment())
-            except ValueError:
-                return turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED', 'cli': self.cli,
-                                              'reason': 'OpenCode 主管回调凭据不完整。'})
-            options['restricted_env'] = plan.env
-        else:
-            session.env = turn.environment()
         gate = self.driver.gate
-        with gate.lock:
+        with gate.lock, ExitStack() as pending:
+            options = {}
+            if session.restricted:
+                plan, reason = self._supervisor_launch(fresh=True)
+                if plan is None or reason:
+                    return turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED',
+                                                  'cli': self.cli, 'reason': reason})
+                pending.callback(plan.env.cleanup)
+                # Keep the callback off the long-lived Session and the outer process.
+                try:
+                    options['mcp_servers'] = supervisor_mcp_servers(turn.environment())
+                except ValueError:
+                    return turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED', 'cli': self.cli,
+                                                  'reason': 'OpenCode 主管回调凭据不完整。'})
+                options['restricted_env'] = plan.env
+            else:
+                session.env = turn.environment()
             gate.closing = turn.backend.closing
             if not turn.writable():
                 return ClaudeCode._never_started(turn)
@@ -189,6 +191,8 @@ class NativeCLI(Connector):
                     images = options['images'] = ImageInput(turn, session, command)
                 handle = self.driver.send(session, turn.id, text, lease_id=turn.handle[0],
                                           generation=turn.handle[1], principal=turn.principal, **options)
+                if session.restricted and handle.process is not None:
+                    pending.pop_all()  # The ACP reader owns cleanup until the process drains.
             except (ConnectorError, ValueError) as exc:
                 if vars(turn).get('images'):
                     if images is not None:

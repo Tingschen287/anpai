@@ -6,6 +6,7 @@ The service supplies a shared LeaseGate and owns identity, redaction and storage
 """
 from dataclasses import dataclass, field
 from collections import deque
+from collections.abc import Callable
 import json
 import os
 import selectors
@@ -30,6 +31,7 @@ _CONFIG_FIELDS = (("model", "model"), ("effort", "thought_level"), ("mode", "mod
 class _Turn(Turn):
     session: Session = field(repr=False)  # Session.env may contain callback credentials.
     mcp_servers: tuple = field(default=(), repr=False)
+    cleanup_isolation: Callable[[], None] | None = field(default=None, repr=False)
     outgoing: deque = field(default_factory=deque, repr=False)
     expected: tuple | None = None
     prompted: bool = False
@@ -96,12 +98,6 @@ class ACPConnector(ClaudeConnector):
         if session.restricted:
             if self.model_mode != "config_option" or self.mode_id != "build":
                 raise ConnectorError("CONNECTOR_NOT_CONFIGURED")
-            try:
-                overrides, servers = restricted_launch(restricted_env, mcp_servers)
-            except ValueError:
-                raise ConnectorError("CONNECTOR_NOT_CONFIGURED") from None
-            env = child_environment(self.env_cli, None)
-            env.update(overrides)
         elif restricted_env is not None or mcp_servers is not None:
             raise ValueError("unexpected supervisor launch options")
         else:
@@ -130,6 +126,14 @@ class ACPConnector(ClaudeConnector):
                 raise ConnectorError("CONFLICT")
             if images is not None:
                 images.check()
+            if session.restricted:
+                # Recheck the exact proof after lease and input checks, just before spawn.
+                env = child_environment(self.env_cli, None)
+                try:
+                    overrides, servers = restricted_launch(restricted_env, mcp_servers, self.command, env)
+                except ValueError:
+                    raise ConnectorError("CONNECTOR_NOT_CONFIGURED") from None
+                env.update(overrides)
             turn = _Turn(turn_id, session, lease_id=lease_id, generation=generation,
                          principal=principal, images=images, mcp_servers=servers)
             if self.model_mode == "config_option":
@@ -154,6 +158,8 @@ class ACPConnector(ClaudeConnector):
                 turn.drained.set()
                 turn.events.put(None)
                 return turn
+            if session.restricted:
+                turn.cleanup_isolation = restricted_env.cleanup
             threading.Thread(target=self._run, args=(turn, text, model, lease_id, generation, principal),
                              daemon=True).start()
             return turn
@@ -673,8 +679,13 @@ class ACPConnector(ClaudeConnector):
                 with self.gate.lock:
                     self._unknown(turn, "process_cleanup_unconfirmed")
             finally:
-                turn.drained.set()
-                turn.events.put(None)
+                try:
+                    if turn.cleanup_isolation is not None:
+                        turn.cleanup_isolation()
+                        turn.cleanup_isolation = None
+                finally:
+                    turn.drained.set()
+                    turn.events.put(None)
 
 
 KimiConnector = ACPConnector
