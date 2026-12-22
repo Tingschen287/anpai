@@ -87,9 +87,9 @@ Claude Code 2.1.322 的 `--help` 提供 `--tools`、`--allowedTools`、`--safe-m
 
 ### OpenCode ACP
 
-`OpenCodeSupervisorProbe` 在空临时目录用 `--standalone debug config` 检查配置。发现插件、附加指令或同名 `anpai` MCP 时拒绝启动。
+`OpenCodeSupervisorProbe` 在空临时目录用 `--standalone debug config` 检查配置。发现插件、附加指令、用户自定义命令（`command`/`commands`）、用户自定义代理（`agent`/`agents`）或同名 `anpai` MCP 时拒绝启动。`debug config` 的目录来源只接受核验新建的空隔离目录，外部配置目录（可能带 `commands/`）一律拒绝。
 `ISOLATION_ENV` 禁用项目配置、Claude Code 配置和技能、自动更新及文件监听。`OPENCODE_CONFIG_CONTENT` 禁用全部已发现的用户 MCP，默认拒绝所有工具。
-`--standalone debug agents` 必须确认 `build` 最后一条 `deny *` 后仅放行 `anpai_status`、`anpai_ask`、`anpai_task`、`anpai_dispatch`、`anpai_run`。
+`--standalone debug agents` 必须确认 `build` 不带自定义 `system`/`prompt`，且最后一条 `deny *` 后仅放行 `anpai_status`、`anpai_ask`、`anpai_task`、`anpai_dispatch`、`anpai_run`。
 每轮启动前核验并使用同一可执行文件的绝对路径。结果缓存 60 秒，CLI 身份或环境变化会重新核验。仅修改用户配置时，缓存到期前可能仍使用旧结果。
 
 每轮单独启动 `opencode acp`。外层进程不接收回调变量。`session/new` 和 `session/load` 仅通过私有标准输入的 `mcpServers` 把地址、会话凭据和认证标志交给本地适配器。

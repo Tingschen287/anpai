@@ -142,6 +142,49 @@ class ProbeTests(unittest.TestCase):
                 self.assertTrue(reason)
                 self.assertNotIn('private', reason)
 
+    def test_user_commands_and_agents_in_any_source_refuse_the_proof(self):
+        cases = ({'command': {'deploy': {'template': 'private'}}}, {'commands': ['deploy']},
+                 {'commands': 'private'}, {'command': 1},
+                 {'agent': {'build': {'system': 'private'}}},
+                 {'agents': {'build': {'prompt': 'private'}}},
+                 {'agents': 'private'}, {'agent': ['private']})
+        for case in cases:
+            with self.subTest(case=case):
+                plan, reason = self.check(response([*SOURCES, {'info': case}]))
+                self.assertIsNone(plan)
+                self.assertTrue(reason.endswith('无法隔离主管。'))
+                self.assertNotIn('private', reason)
+        for info in ({'command': []}, {'commands': {}}, {'agent': None}, {'agents': ''}):
+            with self.subTest(empty=info):
+                plan, reason = self.check(response([*SOURCES, {'info': info}]), response([BUILD]))
+                self.assertIsNone(reason)
+                self.assertIsNotNone(plan)
+
+    def test_external_config_directory_cannot_contribute_commands(self):
+        config = fake_home(self)
+        (config.parent / 'commands').mkdir()
+        (config.parent / 'commands/deploy.md').write_text('Fixture command')
+        with patch('subprocess.run', side_effect=[
+                response([*SOURCES, dict(type='directory', path=str(config.parent))])]) as run:
+            plan, reason = OpenCodeSupervisorProbe().check(self.command, fresh=True)
+        self.assertIsNone(plan)
+        self.assertEqual(run.call_count, 1)
+        self.assertIn('隔离目录以外', reason)
+
+    def test_build_agent_custom_system_or_prompt_refuses_the_proof(self):
+        for field in ('system', 'prompt'):
+            for value in ('private', ['private'], {'private': 1}, 1):
+                with self.subTest(field=field, value=value):
+                    agents = [dict(id='plan'), dict(BUILD, **{field: value})]
+                    plan, reason = self.check(response(SOURCES), response(agents))
+                    self.assertIsNone(plan)
+                    self.assertIn('自定义系统提示', reason)
+                    self.assertNotIn('private', reason)
+            with self.subTest(field=field, empty=True):
+                plan, reason = self.check(response(SOURCES), response([dict(BUILD, **{field: ''})]))
+                self.assertIsNone(reason)
+                self.assertIsNotNone(plan)
+
     def test_invalid_build_or_unsafe_suffix(self):
         invalid = [[], [dict(id='plan')], [BUILD, BUILD], [None], [dict(id='build')]]
         for rules in (ALLOW, [DENY, *ALLOW, DENY], [DENY, *ALLOW, None],
@@ -540,6 +583,57 @@ class NativeSupervisorTests(unittest.TestCase):
             self.assertIn('插件', turn.finish.call_args.args[1]['reason'])
             self.assertEqual(len(set(roots)), 2)
             self.assertFalse(roots[1].exists())
+
+    def test_user_command_or_agent_definition_blocks_the_supervisor_turn(self):
+        probe = self.cli.supervisor_probe
+        cases = ({'command': {'deploy': {}}}, {'commands': ['deploy']},
+                 {'agent': {'build': {'system': 'private'}}},
+                 {'agents': {'build': {'prompt': 'private'}}})
+        for case in cases:
+            with self.subTest(case=case):
+                session = self.call('post_sessions', dict(bot_id=self.bot['id'], workdir='.'))
+                turn = SimpleNamespace(session=session, environment=callback, finish=Mock(),
+                                       backend=self.backend, writable=lambda: True, id='turn',
+                                       handle=('lease', 1), principal='local')
+                seen = []
+
+                def debug(executable, kind, env):
+                    seen.append(kind)
+                    return [{'info': case}] if kind == 'config' else [BUILD]
+
+                with patch.object(probe, '_debug', side_effect=debug), \
+                        patch.object(self.cli.driver, 'send') as send:
+                    self.cli.send(turn, 'question')
+                send.assert_not_called()
+                self.assertEqual(seen, ['config'])
+                failure = turn.finish.call_args.args[1]
+                self.assertEqual(failure['code'], 'CONNECTOR_NOT_CONFIGURED')
+                self.assertIn('无法隔离主管', failure['reason'])
+                self.assertNotIn('private', failure['reason'])
+
+    def test_build_agent_prompt_blocks_the_supervisor_turn(self):
+        session = self.call('post_sessions', dict(bot_id=self.bot['id'], workdir='.'))
+        turn = SimpleNamespace(session=session, environment=callback, finish=Mock(),
+                               backend=self.backend, writable=lambda: True, id='turn',
+                               handle=('lease', 1), principal='local')
+        probe = self.cli.supervisor_probe
+        seen = []
+
+        def debug(executable, kind, env):
+            seen.append(kind)
+            if kind == 'config':
+                return [{'info': {'mcp': {'servers': {}}}}]
+            return [dict(BUILD, system='private')]
+
+        with patch.object(probe, '_debug', side_effect=debug), \
+                patch.object(self.cli.driver, 'send') as send:
+            self.cli.send(turn, 'question')
+        send.assert_not_called()
+        self.assertEqual(seen, ['config', 'agents'])
+        failure = turn.finish.call_args.args[1]
+        self.assertEqual(failure['code'], 'CONNECTOR_NOT_CONFIGURED')
+        self.assertIn('自定义系统提示', failure['reason'])
+        self.assertNotIn('private', failure['reason'])
 
     def test_spawn_failure_cleans_isolation(self):
         session = self.call('post_sessions', dict(bot_id=self.bot['id'], workdir='.'))

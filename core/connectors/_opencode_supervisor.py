@@ -135,6 +135,8 @@ def _server_names(sources, root):
             if source.keys() != {'type', 'path'} or not isinstance(path, str) or not Path(path).is_absolute():
                 raise _Refused('OpenCode debug config 的目录来源无效。')
             directory = Path(path).resolve()
+            # A config directory can also contribute commands/ or agent files, so only
+            # the empty directory this probe just created is an acceptable source.
             if directory.parent != root or (directory != root / 'opencode' and not directory.is_dir()):
                 raise _Refused('OpenCode debug config 检出隔离目录以外的配置来源。')
             continue
@@ -143,6 +145,12 @@ def _server_names(sources, root):
         info = source['info']
         if any(info.get(key) not in (None, '', [], {}) for key in ('plugin', 'plugins', 'instructions')):
             raise _Refused('OpenCode debug config 检出插件或附加指令，无法隔离主管。')
+        # User slash commands run inside the supervisor turn; refuse any non-empty definition.
+        if any(info.get(key) not in (None, '', [], {}) for key in ('command', 'commands')):
+            raise _Refused('OpenCode debug config 检出用户自定义命令，无法隔离主管。')
+        # Agent documents can replace the build prompt, so they cannot be isolated either.
+        if any(info.get(key) not in (None, '', [], {}) for key in ('agent', 'agents')):
+            raise _Refused('OpenCode debug config 检出用户自定义代理或系统提示，无法隔离主管。')
         mcp = info.get('mcp', {})
         if not isinstance(mcp, dict):
             raise _Refused('OpenCode debug config 的 MCP 配置无效。')
@@ -184,7 +192,11 @@ def _verify_build(agents):
     builds = [agent for agent in agents if agent['id'] == 'build']
     if len(builds) != 1:
         raise _Refused('OpenCode debug agents 未找到唯一的 build 代理。')
-    rules = builds[0].get('permissions')
+    build = builds[0]
+    # A user prompt would be injected into every supervisor turn.
+    if any(build.get(key) not in (None, '', [], {}) for key in ('system', 'prompt')):
+        raise _Refused('OpenCode build 代理含自定义系统提示，无法隔离主管。')
+    rules = build.get('permissions')
     if not isinstance(rules, list) or not all(isinstance(rule, dict) for rule in rules):
         raise _Refused('OpenCode build 权限列表无效。')
     # Only the suffix after the last deny-all can grant access.
