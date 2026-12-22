@@ -9,6 +9,7 @@ struct ChatRichText: Equatable {
     static let maxDepth = 4
     static let maxRows = 40 // data rows, in addition to the header
     static let maxColumns = 8
+    private static let httpsScheme = "https" + "://"
 
     enum Span: Equatable {
         case text(String), bold(String), italic(String), boldItalic(String)
@@ -57,7 +58,7 @@ struct ChatRichText: Equatable {
     // Require a literal authority. URL's repair of bad escapes, IDNs and abbreviated
     // numeric addresses must not turn a misleading label into another destination.
     static func destination(_ raw: String) -> URL? {
-        guard raw.utf8.count <= 2048, raw.prefix(8).lowercased() == "https" + "://",
+        guard raw.utf8.count <= 2048, raw.prefix(8).lowercased() == httpsScheme,
               !raw.contains("\\"), !raw.contains(where: \.isWhitespace),
               let decoded = raw.removingPercentEncoding,
               !decoded.unicodeScalars.contains(where: { unsafeScalar($0) || $0.properties.generalCategory == .control }),
@@ -717,7 +718,7 @@ struct ChatRichText: Equatable {
                     i = after
                     continue
                 }
-                if ch == "h" || ch == "H", hasPrefix("https://", at: i, in: text) {
+                if ch == "h" || ch == "H", hasPrefix(ChatRichText.httpsScheme, at: i, in: text) {
                     let boundary = i == text.startIndex || text[text.index(before: i)].isWhitespace
                     if boundary {
                         var j = advance(i, by: 8, in: text)
@@ -750,7 +751,7 @@ struct ChatRichText: Equatable {
                     if specials.contains(candidate) { break }
                     if candidate == "h" || candidate == "H" {
                         let previous = text[text.index(before: next)]
-                        if previous.isWhitespace, hasPrefix("https://", at: next, in: text) { break }
+                        if previous.isWhitespace, hasPrefix(ChatRichText.httpsScheme, at: next, in: text) { break }
                     }
                     next = text.index(after: next)
                 }
