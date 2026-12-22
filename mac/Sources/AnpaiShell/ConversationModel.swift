@@ -209,6 +209,7 @@ final class ConversationModel {
         let text: String
         var phase: Phase
         var failure: String? = nil
+        var failureDetail: String? = nil
         var imageRefs: [AnpaiAPI.ImageRef]? = nil
         var line: String? {
             switch phase {
@@ -956,8 +957,48 @@ final class ConversationModel {
     }
     private func rejected(_ status: Int) -> Bool { (400..<500).contains(status) || status == 501 }
     private func rejected(_ error: APIClientError) -> Bool {
-        if case .remote(let status, _) = error { return rejected(status) }
+        if let status = error.remoteStatus { return rejected(status) }
         return false
+    }
+    /// A compact, cleaned reason for a failed send: the service's own displayable text when
+    /// it sent one, otherwise a friendly Chinese explanation. Never includes raw bodies,
+    /// headers, tokens or stack traces.
+    static func sendFailureDetail(_ error: any Error) -> String {
+        if let api = error as? APIClientError {
+            if case .remoteWithMessage(_, let code, let message) = api,
+               let cleaned = cleanedServiceMessage(message, code: code) {
+                return cleaned
+            }
+            if let status = api.remoteStatus {
+                switch status {
+                case 409: return "对话状态或 Bot 版本变了，请按提示处理后重试，或开一个新对话"
+                case 400, 422: return "服务没接受这条消息，请检查内容后再试"
+                case 401, 403: return "没有权限发这条消息，请检查权限后再试"
+                case 404: return "找不到这个对话了，请返回列表重新选择"
+                case 429: return "发得太频繁了，稍后再试"
+                case 500...: return "本机服务出错了，稍后再试"
+                default: return "服务拒绝了这条消息，请稍后再试"
+                }
+            }
+            switch api {
+            case .invalidEndpoint, .insecureToken: return "连不上本机服务，请稍后再试"
+            case .invalidRequest: return "这次请求没发出去，请再试一次"
+            case .invalidResponse: return "本机服务回的内容看不懂，请稍后再试"
+            case .streamAlreadyRunning, .unverifiedStreamStart: return "连接出了点问题，请稍后再试"
+            default: return "没送到，请稍后再试"
+            }
+        }
+        if error is URLError { return "连不上本机服务，请检查网络后再试" }
+        if error is DecodingError { return "本机服务回的内容看不懂，请稍后再试" }
+        return "发送出错了，请稍后再试"
+    }
+    private static func cleanedServiceMessage(_ raw: String?, code: String) -> String? {
+        guard let raw else { return nil }
+        let clean = DisplayText.clean(raw)
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, clean != code else { return nil }
+        return String(clean.prefix(240))
     }
     /// Why the service refused an answer: its own words when it gives a reason beyond the code
     /// (a late answer is told 决定已过期), the fixed texts otherwise.
@@ -1482,12 +1523,18 @@ final class ConversationModel {
         setNotice("还没确认对话已打开", category: .start, for: pending.conversationKey)
     }
     private func setEchoPhase(_ mid: String, _ phase: Echo.Phase) {
-        if let i = echoes.firstIndex(where: { $0.id == mid }) { echoes[i].phase = phase }
+        if let i = echoes.firstIndex(where: { $0.id == mid }) {
+            echoes[i].phase = phase
+            if phase != .failed { echoes[i].failureDetail = nil }
+        }
     }
-    private func failEcho(_ mid: String) {
+    private func failEcho(_ mid: String, detail: String? = nil) {
         guard let echo = echoes.first(where: { $0.id == mid }) else { return }
         if journal[echo.sessionID]?.first == mid { journal[echo.sessionID] = nil }
         setEchoPhase(mid, .failed)
+        if let i = echoes.firstIndex(where: { $0.id == mid }) {
+            echoes[i].failureDetail = detail
+        }
         setNotice("没送到", category: .send, for: DraftKey(botID: echo.botID, sessionID: echo.sessionID))
     }
     private func readAllPages<Value: Decodable & Sendable>(_ path: [String], as: Value.Type) async throws -> [Value] {
@@ -1838,7 +1885,9 @@ final class ConversationModel {
             if originals[mid] != nil {
                 let reason = leaseStatus ?? (connection != .connected ? "连不上本机服务，请稍后再试" : "这段对话暂时发不了消息")
                 await restoreRefusedPictures(mid, key: conversationKey, clearedVersion: clearedVersion, reason: reason)
-            } else { failEcho(mid) }
+            } else {
+                failEcho(mid, detail: connection != .connected ? "连不上本机服务，请稍后再试" : "这段对话暂时发不了消息")
+            }
             endBusy(conversationKey)
             return false
         }
@@ -1870,13 +1919,15 @@ final class ConversationModel {
             // No message request exists yet, so even a lost chunk response is safe to start over.
             if originals[mid] != nil {
                 let reason: String
-                switch error {
-                case APIClientError.remote(_, "IMAGE_REJECTED"): reason = "第 1 张图片未通过检查，请重新添加"
-                case APIClientError.remote(429, _): reason = "待发图片太多，稍后再试"
-                default: reason = "图片没传完，请重新发送"
+                if let api = error as? APIClientError, api.remoteCode == "IMAGE_REJECTED" {
+                    reason = "第 1 张图片未通过检查，请重新添加"
+                } else if let api = error as? APIClientError, api.remoteStatus == 429 {
+                    reason = "待发图片太多，稍后再试"
+                } else {
+                    reason = "图片没传完，请重新发送"
                 }
                 await restoreRefusedPictures(mid, key: conversationKey, clearedVersion: clearedVersion, reason: reason)
-            } else { failEcho(mid) }
+            } else { failEcho(mid, detail: Self.sendFailureDetail(error)) }
         }
         endBusy(conversationKey)
         if let turn = delivered { await loadHistory(sessionID); poll(sessionID, turn) }
@@ -1917,7 +1968,7 @@ final class ConversationModel {
             // An earlier attempt may have arrived: only the same request may follow it.
             if retry { markSendUnconfirmed(pending); return nil }
             pendingSends.removeValue(forKey: pending.sessionID)
-            failEcho(pending.input.mid)
+            failEcho(pending.input.mid, detail: connection != .connected ? "连不上本机服务，请稍后再试" : "这段对话暂时发不了消息")
             return nil
         }
         do {
@@ -1953,7 +2004,7 @@ final class ConversationModel {
             return nil
         } catch let error as APIClientError {
             if rejected(error) {
-                if pending.input.images != nil, case .remote(_, let code) = error {
+                if pending.input.images != nil, let code = error.remoteCode {
                     if retry {
                         // Refusal of a replay cannot disprove an earlier successful write.
                         return await reconcileUnknownSend(pending)
@@ -1967,7 +2018,7 @@ final class ConversationModel {
                 }
                 pendingSends.removeValue(forKey: pending.sessionID)
                 await checkLease(pending.sessionID)
-                failEcho(pending.input.mid)
+                failEcho(pending.input.mid, detail: Self.sendFailureDetail(error))
                 return nil
             }
             return await reconcileUnknownSend(pending)

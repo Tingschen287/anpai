@@ -48,7 +48,8 @@ enum PluginServiceErrorText {
 
     static func reason(_ error: any Error) -> String {
         switch error {
-        case APIClientError.remote(let status, let code): return reason(status: status, code: code)
+        case APIClientError.remote(let status, let code), APIClientError.remoteWithMessage(let status, let code, _):
+            return reason(status: status, code: code)
         case APIClientError.invalidResponse: return "本机服务回的内容看不懂"
         case APIClientError.invalidRequest: return "这次请求没发出去"
         case APIClientError.invalidEndpoint, APIClientError.insecureToken: return "连不上本机服务"

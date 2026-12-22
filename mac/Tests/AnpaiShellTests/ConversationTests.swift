@@ -175,9 +175,17 @@ private actor ConversationTransport: APITransport {
     var dropInterrupt = false
     var failInterruptChecks = false
     var rejectMessage = false
+    var messageRejection: (status: Int, body: String)?
     var echoSent = false
     var sentRows: [[String: Any]] = []
     func rejectNextMessage() { rejectMessage = true }
+    func rejectNextMessageWithServiceMessage(status: Int, code: String, message: String) {
+        let error: [String: Any] = ["code": code, "message": message,
+                                    "request_id": "internal-request-id-123",
+                                    "debug": "secret-stack-trace", "token": "leak-me"]
+        let body = try? JSONSerialization.data(withJSONObject: ["error": error, "request_id": "fixture"])
+        messageRejection = (status, body.flatMap { String(data: $0, encoding: .utf8) } ?? "{}")
+    }
     var answerAnotherMessage = false
     func answerWithAnotherMessage() { answerAnotherMessage = true }
     func storeSentMessages() { echoSent = true }
@@ -560,6 +568,11 @@ private actor ConversationTransport: APITransport {
         case ("/v1/sessions/s1/lease/acquire", true), ("/v1/sessions/s2/lease/acquire", true): object = lease
         case ("/v1/content", true): object = ref("a")
         case ("/v1/sessions/s1/messages", true), ("/v1/sessions/s2/messages", true):
+            if let rejection = messageRejection {
+                messageRejection = nil
+                let body = Data(rejection.body.utf8)
+                return (body, HTTPURLResponse(url: request.url!, statusCode: rejection.status, httpVersion: nil, headerFields: nil)!)
+            }
             let input = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
             var result = input; result["from"] = "human"; result["trust"] = "owner"; result["hop"] = 0
             if rejectMessage { rejectMessage = false; throw APIClientError.remote(status: 409, code: "CONFLICT") }
@@ -985,6 +998,31 @@ private enum BackoffIssueScope {
         try #require(writes.count == 2)
         #expect(writes[0].value(forHTTPHeaderField: "Idempotency-Key") != writes[1].value(forHTTPHeaderField: "Idempotency-Key"))
         #expect(!model.currentEchoes.contains { $0.id == failed.id } && model.message == nil)
+    }
+    @Test func aRefusedSendShowsTheServicesReasonWithoutLeakingInternalFields() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.rejectNextMessageWithServiceMessage(status: 409, code: "CONFLICT",
+                                                            message: "岗位说明摘要已变更。请保存新 Bot 版本后重试。")
+        model.draft = "被冲突拦住的一句话"
+        await model.send()
+        let failed = try #require(model.currentEchoes.first)
+        #expect(failed.phase == .failed && failed.line == "没送到" && failed.text == "被冲突拦住的一句话")
+        let detail = try #require(failed.failureDetail)
+        #expect(detail == "岗位说明摘要已变更。请保存新 Bot 版本后重试。")
+        #expect(!detail.contains("internal-request-id-123"))
+        #expect(!detail.contains("secret-stack-trace"))
+        #expect(!detail.contains("leak-me"))
+        #expect(model.message == "没送到" && model.footerMessage == nil && model.draft.isEmpty)
+    }
+    @Test func sendFailureDetailUsesFriendlyTextForNetworkAndPlainHTTPErrors() {
+        let network = ConversationModel.sendFailureDetail(URLError(.timedOut))
+        #expect(network.contains("连不上本机服务"))
+        let forbidden = ConversationModel.sendFailureDetail(APIClientError.remote(status: 403, code: "FORBIDDEN"))
+        #expect(forbidden.contains("没有权限"))
+        let badRequest = ConversationModel.sendFailureDetail(APIClientError.remote(status: 400, code: "INVALID_REQUEST"))
+        #expect(badRequest.contains("服务没接受"))
+        let conflict = ConversationModel.sendFailureDetail(APIClientError.remote(status: 409, code: "CONFLICT"))
+        #expect(conflict.contains("状态或 Bot 版本"))
     }
     @Test func anUnconfirmedSendIsShownOnItsEchoAndRetriedWithTheSameRequest() async throws {
         let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }

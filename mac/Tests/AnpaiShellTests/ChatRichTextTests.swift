@@ -116,16 +116,17 @@ import Testing
         #expect(parsed.blocks == [
             .heading(2, [.text("标题")]), .paragraph([.bold("结论"), .text("：对照")]),
             .item("•", [.text("空格")]), .item("2.", [.text("备注 "), .code("remarks")]),
-            .quote(1, [.text("原话")]), .paragraph([.text("~~原样~~")]),
+            .quote(1, [.text("原话")]), .paragraph([.strike("原样")]),
             .paragraph([.text("")]), .paragraph([.text("保留")])
         ])
         #expect(Rich.attributed([.bold("结论")], dark: false).inlinePresentationIntent == .stronglyEmphasized)
+        #expect(Rich.attributed([.italic("斜")], dark: false).inlinePresentationIntent == .emphasized)
     }
 
     @Test func pipeTablesAndWholeBlockFallback() throws {
         let good = "| 样表 | 结果 |\n|:---|---:|\n|**宽表**| `通过` |"
         let rows: [[[Rich.Span]]] = [[[.text("样表")], [.text("结果")]], [[.bold("宽表")], [.code("通过")]]]
-        #expect(Rich.parse(good)?.blocks == [.table(rows)])
+        #expect(Rich.parse(good)?.blocks == [.table([.leading, .trailing], rows)])
         #expect(Rich.parse("a | b\n--- | ---\nx | y")?.blocks.count == 1)
         let wide = Array(repeating: "列", count: Rich.maxColumns + 1).joined(separator: "|")
         let separator = Array(repeating: "---", count: Rich.maxColumns + 1).joined(separator: "|")
@@ -142,7 +143,7 @@ import Testing
         let longLine = String(repeating: "x", count: 400)
         let body = code + "\r\n\r\n" + longLine + "\r\n"
         let source = "`" + code + "`\n```swift\r\n" + body + "```"
-        #expect(Rich.parse(source)?.blocks == [.paragraph([.code(code)]), .code(body)])
+        #expect(Rich.parse(source)?.blocks == [.paragraph([.code(code)]), .fencedCode(language: "swift", text: body)])
         let run = Rich.attributed([.code(code)], dark: true)
         #expect(String(run.characters) == code && run.runs.compactMap(\.link).isEmpty)
         #expect(run.font != nil)
@@ -160,14 +161,22 @@ import Testing
         let balanced = "https://example.org/docs(v1)"
         #expect(Rich.parse("[说明](\(balanced))")?.blocks ==
                 [.paragraph([.link(label: "说明", url: URL(string: balanced)!, host: "example.org")])])
-        #expect(Rich.parse("[说明](https://example.org/docs(v1)") == nil)
-        #expect(Rich.parse("[说明](https://example.org/((((x))))/a)") == nil)
+        #expect(Rich.parse("[说明](https://example.org/docs(v1)")?.blocks ==
+                [.paragraph([.text("[说明](https://example.org/docs(v1)")])])
+        #expect(Rich.parse("[说明](https://example.org/((((x))))/a)")?.blocks ==
+                [.paragraph([.text("[说明](https://example.org/((((x))))/a)")])])
         for bad in ["https://example.org/%0A", "https://example.org/%E2%80%AE", "http://example.org", "file:///a", "javascript:alert(1)", "//example.org", "/tmp/a",
                     "https://", "https://@example.org", "https://name@example.org", "https:///x", "https://a..b",
                     "https://.test", "https://-a.test", "https://a_b.test", "https://a.test:99999", "https://a%2eb",
                     "https://127.1", "https://bad\\@example.org", "https://a.test\u{202E}"] {
             #expect(Rich.destination(bad) == nil)
-            #expect(Rich.parse("[链接](\(bad))") == nil)
+            let source = "[链接](\(bad))"
+            if bad.unicodeScalars.contains(where: { Rich.unsafeScalar($0) }) {
+                #expect(Rich.parse(source) == nil)
+            } else {
+                let parsed = try #require(Rich.parse(source))
+                #expect(parsed.blocks == [.paragraph([.text(source)])])
+            }
         }
     }
 
@@ -189,17 +198,127 @@ import Testing
         #expect(Rich.destination("https://example.org/%E2%80%8D") == nil)
     }
 
-    @Test func hostileOrIncompleteContentCannotCreateControls() {
+    @Test func hostileOrIncompleteContentCannotCreateControls() throws {
         let link = "[链接](https://example.org)"
         for value in ["!" + link, "<script>" + link + "</script>", "<img src='https://example.org/a'>",
-                      "\r" + link, "\u{1b}[31m" + link, "\u{202e}" + link, "\u{0}" + link, "**没写完", "`没写完",
-                      "[未闭合](https://example.org", "```\n" + link, String(repeating: ">", count: Rich.maxDepth + 1) + link,
-                      String(repeating: "[", count: 64) + link, String(repeating: "x", count: Rich.maxBytes + 1),
+                      "**没写完", "`没写完", "[未闭合](https://example.org", "```\n" + link,
+                      String(repeating: ">", count: Rich.maxDepth + 1) + link,
+                      String(repeating: "[", count: 64) + link,
                       String(repeating: "**a** ", count: Rich.maxNodes / 2 + 1)] {
+            let document = try #require(Rich.parse(value))
+            #expect(!document.blocks.contains(where: self.containsLink))
+        }
+        let overgrown = try #require(Rich.parse(String(repeating: "**a** ", count: Rich.maxNodes / 2 + 1) + "\n**后文**"))
+        #expect(overgrown.blocks.count == 2)
+        #expect(overgrown.blocks.last == .paragraph([.bold("后文")]))
+        #expect(Rich.parse("![链接](https://example.org)")?.blocks ==
+                [.paragraph([.text("![链接](https://example.org)")])])
+        for value in ["\r" + link, "\u{1b}[31m" + link, "\u{202e}" + link, "\u{0}" + link,
+                      String(repeating: "x", count: Rich.maxBytes + 1)] {
             #expect(Rich.parse(value) == nil)
         }
         #expect(DisplayText.literal("文\u{0}本\u{202e}\t\n") == "文本\t\n")
         #expect(DisplayText.literal("[已打码]") == "［已打码］")
+    }
+
+    private func spans(of block: Rich.Block) -> [Rich.Span] {
+        switch block {
+        case .paragraph(let value), .heading(_, let value), .item(_, let value),
+             .indentedItem(_, _, let value), .quote(_, let value):
+            return value
+        case .table(_, let rows):
+            return rows.flatMap { $0.flatMap { $0 } }
+        case .fencedCode, .divider:
+            return []
+        }
+    }
+
+    private func containsLink(_ block: Rich.Block) -> Bool {
+        spans(of: block).contains { span in
+            if case .link = span { return true }
+            return false
+        }
+    }
+
+    private func text(_ spans: [Rich.Span]) -> String {
+        spans.map { span in
+            switch span {
+            case .text(let value), .bold(let value), .italic(let value), .boldItalic(let value),
+                 .strike(let value), .boldStrike(let value), .code(let value), .boldCode(let value):
+                return value
+            case .link(let label, _, _):
+                return label
+            }
+        }.joined()
+    }
+
+    @Test func realReplyWithBoldContainingInlineCodeStaysRich() throws {
+        let source = "2. **升级分支 `dispatch-arch-upgrade` 合 main**: 全量失败集与 main 的 7 条历史失败逐条相同。"
+        let document = try #require(Rich.parse(source))
+        #expect(document.blocks == [
+            .item("2.", [
+                .bold("升级分支 "), .boldCode("dispatch-arch-upgrade"), .bold(" 合 main"),
+                .text(": 全量失败集与 main 的 7 条历史失败逐条相同。")
+            ])
+        ])
+        let rendered = document.blocks.flatMap { spans(of: $0) }
+        #expect(text(rendered) == "升级分支 dispatch-arch-upgrade 合 main: 全量失败集与 main 的 7 条历史失败逐条相同。")
+        #expect(!text(rendered).contains("**") && !text(rendered).contains("`"))
+    }
+
+    @Test func tolerantInlineSyntaxAndChinesePunctuation() throws {
+        #expect(Rich.parse("<placeholder>")?.blocks == [.paragraph([.text("<placeholder>")])])
+        let comparison = try #require(Rich.parse("a < b"))
+        #expect(text(comparison.blocks.flatMap { spans(of: $0) }) == "a < b")
+        let unclosed = try #require(Rich.parse("未闭合 [foo"))
+        #expect(text(unclosed.blocks.flatMap { spans(of: $0) }) == "未闭合 [foo")
+        #expect(Rich.parse("**加粗**：")?.blocks == [.paragraph([.bold("加粗"), .text("：")])])
+        #expect(Rich.parse("`代码`：")?.blocks == [.paragraph([.code("代码"), .text("：")])])
+        #expect(Rich.parse("**（括号）**、`*x*<y>`。")?.blocks ==
+                [.paragraph([.bold("（括号）"), .text("、"), .code("*x*<y>"), .text("。")])])
+        #expect(Rich.parse("~~删除~~")?.blocks == [.paragraph([.strike("删除")])])
+    }
+
+    @Test func fencedCodeTableAndNestedEmphasisRenderRich() throws {
+        let fenced = try #require(Rich.parse("~~~python\nprint('<x>')\n~~~"))
+        #expect(fenced.blocks == [.fencedCode(language: "python", text: "print('<x>')\n")])
+        let tableSource = "| 项 | 值 |\n|:---:|:---:|\n| **粗** 与 `code` | [文档](https://example.org/docs) |"
+        let target = try #require(URL(string: "https://example.org/docs"))
+        let rows: [[[Rich.Span]]] = [
+            [[.text("项")], [.text("值")]],
+            [[.bold("粗"), .text(" 与 "), .code("code")],
+             [.link(label: "文档", url: target, host: "example.org")]]
+        ]
+        #expect(Rich.parse(tableSource)?.blocks == [.table([.center, .center], rows)])
+        #expect(Rich.parse("**粗体 *斜体* 粗体**")?.blocks ==
+                [.paragraph([.bold("粗体 "), .boldItalic("斜体"), .bold(" 粗体")])])
+        #expect(Rich.parse("*斜体 **粗体** 斜体*")?.blocks ==
+                [.paragraph([.italic("斜体 "), .boldItalic("粗体"), .italic(" 斜体")])])
+        #expect(Rich.parse("***粗斜***")?.blocks == [.paragraph([.boldItalic("粗斜")])])
+        let indented = try #require(Rich.parse("- 顶层\n  - 子项\n    续行"))
+        #expect(indented.blocks == [
+            .item("•", [.text("顶层")]),
+            .indentedItem(1, "•", [.text("子项"), .text("\n"), .text("续行")])
+        ])
+    }
+
+    @Test func securityRedlinesStayClosed() throws {
+        for source in ["[x](javascript:alert(1))", "[x](file:///etc/passwd)", "[x](http://example.org/a)",
+                       "[x](https://user@example.org/a)", "http://example.org/a", "file:///tmp/a",
+                       "![img](https://example.org/a.png)", "<script>alert(1)</script>",
+                       "<img src='https://example.org/a'>"] {
+            let document = try #require(Rich.parse(source))
+            #expect(!document.blocks.contains(where: self.containsLink))
+        }
+        #expect(Rich.parse("![](https://example.org/a.png)")?.blocks ==
+                [.paragraph([.text("![](https://example.org/a.png)")])])
+        #expect(Rich.parse("<script>alert(1)</script>")?.blocks ==
+                [.paragraph([.text("<script>alert(1)</script>")])])
+        #expect(Rich.parse("安全\u{202E}文本") == nil)
+        #expect(Rich.parse("安全\u{2066}文本") == nil)
+        #expect(Rich.destination("https://example.org/\u{202E}") == nil)
+        let valid = try #require(Rich.parse("看 [文档](https://example.org/a) 和 ~~旧~~"))
+        #expect(valid.blocks.contains(where: self.containsLink))
     }
 
     @Test func boundedScrollAndCopyStayInsideReplyAndPlainPathsDoNotDetectLinks() throws {
