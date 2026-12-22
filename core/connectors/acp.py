@@ -479,6 +479,29 @@ class ACPConnector(ClaudeConnector):
                     os.set_blocking(stream.fileno(), False)
                 for stream in (proc.stdout, proc.stderr):
                     selector.register(stream, selectors.EVENT_READ)
+
+                def read_stdout():
+                    nonlocal pending
+                    try:
+                        chunk = os.read(proc.stdout.fileno(), 65536)
+                    except BlockingIOError:
+                        return False
+                    if not chunk:
+                        selector.unregister(proc.stdout)
+                        return False
+                    pending.extend(chunk)
+                    while b"\n" in pending:
+                        line, _, rest = pending.partition(b"\n")
+                        pending = bytearray(rest)
+                        if len(line) > LIMIT:
+                            raise ValueError("oversize record")
+                        if line.strip():
+                            with self.gate.lock:
+                                self._map(turn, json.loads(line), text, model, lease_id, generation, principal)
+                    if len(pending) > LIMIT:
+                        raise ValueError("oversize record")
+                    return True
+
                 while selector.get_map() or proc.poll() is None:
                     now = time.monotonic()
                     with self.gate.lock:
@@ -518,23 +541,39 @@ class ACPConnector(ClaudeConnector):
                         except ProcessLookupError:
                             pass
                     ready = selector.select(.02)
-                    # Drain queued output and finish partial records before dispatching a prompt.
-                    pending_update = self.model_mode == "config_option" and (
-                        bool(pending) or any(key.fileobj is proc.stdout for key, _ in ready))
+                    if self.model_mode == "config_option":
+                        ready.sort(key=lambda event: event[0].fileobj is not proc.stdout)
                     for key, _ in ready:
                         stream = key.fileobj
+                        if stream is proc.stdout:
+                            read_stdout()
+                            continue
                         if stream is proc.stdin:
                             if not turn.outgoing:
-                                continue  # A natural receipt discarded an unsent cancel.
-                            data, handle, check_running = turn.outgoing[0]
-                            if check_running and pending_update:
-                                continue
+                                continue  # Reading stdout can discard a queued frame.
+                            frame = turn.outgoing[0]
+                            data, handle, check_running = frame
 
                             def written(sent):
                                 if handle is not None:
                                     turn.cancel_bytes += sent
                                 if check_running and sent == len(data):
                                     turn.prompt_sent = True
+
+                            if check_running and self.model_mode == "config_option":
+                                # Notifications can arrive after select reports stdin writable.
+                                while (not turn.result_seen and proc.stdout in selector.get_map()
+                                       and read_stdout()):
+                                    if time.monotonic() - started > self.turn_timeout:
+                                        raise ConnectorError("receipt_timeout")
+                                if turn.result_seen:
+                                    if turn.outgoing and turn.outgoing[0] is frame:
+                                        turn.outgoing.popleft()
+                                    continue
+                                if proc.stdout not in selector.get_map():
+                                    raise ValueError("stdout closed before prompt")
+                                if pending:
+                                    continue  # A partial notification may invalidate the prompt.
 
                             try:
                                 sent = self.gate.write(turn, stream.fileno(), data[:65536],
@@ -550,23 +589,9 @@ class ACPConnector(ClaudeConnector):
                             if not data:
                                 turn.outgoing.popleft()
                             continue
-                        chunk = os.read(stream.fileno(), 65536)
-                        if not chunk:
+                        # Drain stderr without recording credentials.
+                        if not os.read(stream.fileno(), 65536):
                             selector.unregister(stream)
-                            continue
-                        if stream is proc.stderr:
-                            continue  # Drain diagnostics without recording credentials.
-                        pending.extend(chunk)
-                        while b"\n" in pending:
-                            line, _, rest = pending.partition(b"\n")
-                            pending = bytearray(rest)
-                            if len(line) > LIMIT:
-                                raise ValueError("oversize record")
-                            if line.strip():
-                                with self.gate.lock:
-                                    self._map(turn, json.loads(line), text, model, lease_id, generation, principal)
-                        if len(pending) > LIMIT:
-                            raise ValueError("oversize record")
                 if pending.strip():
                     raise ValueError("truncated JSON-RPC record")
         except ConnectorError as error:

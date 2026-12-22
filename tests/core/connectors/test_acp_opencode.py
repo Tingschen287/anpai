@@ -2,6 +2,8 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import select
+import selectors
 import subprocess
 import sys
 import tempfile
@@ -105,6 +107,9 @@ for line in sys.stdin:
             print(response + "\n" + frame(**event), flush=True)
         else:
             reply(ident, configOptions=options())
+            if key == "mode" and behavior == "late-mode-notification":
+                wait_for_release()
+                update("current_mode_update", currentModeId="plan")
     elif method == "session/prompt":
         assert params["sessionId"] == native and config["mode"] == "build"
         Path("delivered").touch()
@@ -258,6 +263,43 @@ class OpenCodeACPTests(unittest.TestCase):
             for with_images in (False, True):
                 with self.subTest(behavior=behavior, images=with_images):
                     self.assert_config_rejected(behavior, with_images)
+
+    def test_mode_notification_readable_after_select_prevents_any_prompt_write(self):
+        selector_type = selectors.DefaultSelector
+        for with_images in (False, True):
+            with self.subTest(images=with_images):
+                self.start_peer()
+                release = self.work / "finish"
+                release.unlink(missing_ok=True)
+                injected = threading.Event()
+                session = self.session
+
+                class LateNotificationSelector(selector_type):
+                    def select(self, timeout=None):
+                        ready = super().select(timeout)
+                        turn = session.turn
+                        if (turn.prompted and not injected.is_set()
+                                and any(key.fileobj is turn.process.stdin for key, _ in ready)):
+                            # Make stdout readable after select took its snapshot.
+                            release.touch()
+                            if not select.select([turn.process.stdout], [], [], 2)[0]:
+                                raise AssertionError("peer did not send the mode notification")
+                            injected.set()
+                        return ready
+
+                images = Mock() if with_images else None
+                if images is not None:
+                    images.blocks.return_value = [{"type": "image", "mimeType": "image/png", "data": "fixture"}]
+                with patch.object(selectors, "DefaultSelector", LateNotificationSelector), \
+                        patch.object(self.gate, "write", wraps=self.gate.write) as write:
+                    turn = self.send("late-mode-notification", images=images)
+                    self.assertEqual(turn.wait(5), "failed" if with_images else "unknown")
+                self.assertTrue(injected.is_set())
+                self.assertFalse(any(call.kwargs.get("check_running") for call in write.call_args_list))
+                self.assertFalse(turn.prompt_sent)
+                self.assertNotIn("session/prompt", [method for method, _ in self.calls()])
+                if images is not None:
+                    images.reject.assert_called_once()
 
     def test_version_resume_and_image_guards(self):
         for behavior, expected in (("bad-version", "unknown"), ("no-load", "failed"),
