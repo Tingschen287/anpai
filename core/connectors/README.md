@@ -130,7 +130,7 @@ Claude Code 2.1.322 的 `--help` 提供 `--tools`、`--allowedTools`、`--safe-m
 `tools/list` 按契约给出每个工具的完整 `inputSchema`（`change` 是布尔值、`owner_bot` 是 32 位 bot_id、`task_revision` 是整数）。
 参数不符时适配器在本地就拒绝，`INVALID_REQUEST` 的 `message` 写出字段和期望类型（如 `anpai_task.input.change 应为布尔值`），
 不回显传入的值，也不回显未定义的键名，只列出允许的字段。`status` 的返回附带 `supervisor_bot_id`（主管自己的 bot_id，
-建任务时 `owner_bot` 填它）和 `dispatch_roles`（当前可派的岗位名）。
+建任务时 `owner_bot` 填它）、`dispatch_roles`（当前可派的岗位名）和 `active_runs`（自己名下小弟任务的实时 Run 摘要，最多 20 条）。
 
 ### OpenCode ACP
 

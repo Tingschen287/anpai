@@ -7,6 +7,7 @@ import re
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
+from unicodedata import category
 
 from core.api.events import APIError
 from core.api.service import SPEC, operation_paths
@@ -20,6 +21,7 @@ from core.store.run_stop import RunStopLedger
 
 from . import gate
 from .events import StoreEvents, atomic, rows
+from .redact import redact
 
 API = json.loads(Path(SPEC).read_text(encoding='utf-8'))
 SCHEMAS = API['components']['schemas']
@@ -297,7 +299,6 @@ class Backend:
 
     def _audit_dispatch_role_denial(self, identity, body, headers):
         from .dispatching import REASONS, _audit_denial
-        from .redact import redact
 
         try:
             validate('RunInput', body)
@@ -325,9 +326,35 @@ class Backend:
         return operation, params, request.get('input')
 
     def _supervisor_status(self, session, status):
-        """The typed status tool alone carries the caller's own bot_id and the dispatchable roles."""
-        return {**status, 'supervisor_bot_id': session['bot_id'], 'session_id': session['id'],
-                'dispatch_roles': self.dispatch_roles()}
+        bot_id = session['bot_id']
+        return {**status, 'supervisor_bot_id': bot_id, 'session_id': session['id'],
+                'dispatch_roles': self.dispatch_roles(), 'active_runs': self._supervisor_runs(bot_id)}
+
+    def _supervisor_runs(self, bot_id):
+        # Runs have no creation timestamp. As in Run history, rowid gives insertion order.
+        runs = rows(self.store, '''
+            SELECT t.id AS task_id, t.title AS task_title, t.state AS task_state,
+                   r.id AS run_id, r.executor AS executor_bot_id,
+                   COALESCE(b.name, r.executor) AS executor_name,
+                   CASE WHEN r.status = 'done' THEN 'succeeded'
+                        WHEN r.status = 'failed' AND s.state = 'interrupted' THEN 'interrupted'
+                        ELSE r.status END AS status,
+                   r.verdict, r.session_id
+            FROM runs r JOIN tasks t ON t.id = r.task_id
+            LEFT JOIN bots b ON b.id = r.executor
+            LEFT JOIN session_turns s ON s.id = r.id AND s.session_id = r.session_id
+            WHERE t.owner_bot = ?
+            ORDER BY CASE WHEN r.status IN ('running', 'unknown') THEN 0
+                          WHEN r.status = 'queued' THEN 2 ELSE 1 END, r.rowid DESC
+            LIMIT 20
+        ''', bot_id)
+        secrets = self.redaction_values()
+        for run in runs:
+            title = ''.join(' ' if char.isspace() else char for char in run['task_title']
+                            if char.isspace() or category(char) not in ('Cc', 'Cf'))
+            # Mask the whole title so truncation cannot expose a credential prefix.
+            run['task_title'] = redact(title, secrets=secrets, historical=True)[:120]
+        return runs
 
     def dispatch_roles(self):
         """Role names role dispatch accepts now: the saved table's, or the defaults by Bot type.
