@@ -1255,6 +1255,7 @@ struct SupervisorWorkersBar: View {
                     .truncationMode(.tail)
                 BotAvatar(style: item.style, size: 35, status: item.statusMark,
                           statusAlignment: .topLeading,
+                          statusMuted: item.offline,
                           ringColor: ChatPalette.surface(.card, dark: dark))
                 Text(verbatim: item.summary)
                     .font(.system(size: 11))
@@ -1265,7 +1266,7 @@ struct SupervisorWorkersBar: View {
             .frame(width: 82)
             .padding(.horizontal, 6)
             .padding(.vertical, 4)
-            .help(item.fullTitle)
+            .help(item.helpText)
         }
         .buttonStyle(ChatRowButtonStyle())
         .accessibilityIdentifier("supervisor-worker-\(item.id)")

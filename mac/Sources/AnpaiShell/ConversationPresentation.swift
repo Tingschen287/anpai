@@ -454,6 +454,11 @@ struct SupervisorWorkerTile: Identifiable, Equatable {
     let kind: SupervisorRun.Kind
     let style: AvatarStyle
     let accessibilityLabel: String
+    let offline: Bool
+
+    var helpText: String {
+        offline ? "\(fullTitle)（离线前的状态）" : fullTitle
+    }
 }
 
 /// One run under the supervisor whose conversation is open, for the live bar above the timeline.
@@ -527,7 +532,7 @@ struct SupervisorRun: Identifiable, Equatable {
     }
 
     /// Compact tile representation for the minimal avatar strip above the supervisor's timeline.
-    func tile(bot: AnpaiAPI.Bot?, dark: Bool) -> SupervisorWorkerTile {
+    func tile(bot: AnpaiAPI.Bot?, dark: Bool, offline: Bool = false) -> SupervisorWorkerTile {
         let name = bot.map { DisplayText.clean($0.name) } ?? "执行员"
         let fullTitle = DisplayText.clean(task.title)
         let summary = WorkerActivity.shortTitle(fullTitle)
@@ -543,7 +548,8 @@ struct SupervisorRun: Identifiable, Equatable {
             statusMark: mark,
             kind: kind,
             style: style,
-            accessibilityLabel: "\(name)，\(status.text)，\(summary)"
+            accessibilityLabel: "\(name)，\(status.text)，\(summary)",
+            offline: offline
         )
     }
 }
@@ -583,9 +589,10 @@ enum ConversationRow: Identifiable, Equatable {
 
 extension ConversationModel {
     func supervisorWorkerTiles(dark: Bool) -> [SupervisorWorkerTile] {
-        supervisorRuns().map { item in
+        let offline = connection == .unavailable
+        return supervisorRuns().map { item in
             let bot = bots.first { $0.id == item.run.executor }
-            return item.tile(bot: bot, dark: dark)
+            return item.tile(bot: bot, dark: dark, offline: offline)
         }
     }
 

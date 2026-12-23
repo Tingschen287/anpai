@@ -44,18 +44,21 @@ final class ConversationModel {
         private(set) var confirmedReply = false
         private(set) var richText: ChatRichText? = nil
 
-        var isReply: Bool { !outgoing && botNotice == nil }
+        var isSystemNotice: Bool {
+            !outgoing && botNotice == nil && source?.message.from == "local" && source?.message.kind == "notice"
+        }
+        var isReply: Bool { !outgoing && botNotice == nil && !isSystemNotice }
         var triggersTurn: Bool {
-            if outgoing { return true }
+            if outgoing || isSystemNotice { return true }
             if case .received = botNotice { return true }
             return false
         }
 
         static func isLocalSender(_ message: AnpaiAPI.Message, knownBotIDs: Set<String>) -> Bool {
-            guard message.hop == 0, message.trust == "owner", message.kind != "dispatch" else { return false }
+            guard message.hop == 0, message.trust == "owner", message.kind == "question" else { return false }
             if message.from == "local" { return true }
             // Legacy unit-test fixtures spell the local human sender as "human".
-            return message.from == "human" && !knownBotIDs.contains("human") && message.kind == "question"
+            return message.from == "human" && !knownBotIDs.contains("human")
         }
 
         // Parse once on receipt (or body retry), never on each streamed chunk or SwiftUI redraw.
@@ -103,10 +106,12 @@ final class ConversationModel {
 
     /// Never take words and time from different records. A newer unreadable reply
     /// supersedes an older preview, even if the old body is retried later.
-    private func recordPreview(_ stamp: ReplyStamp, text: String?) {
+    /// Markdown stripping only reuses `richText` already parsed for a confirmed reply;
+    /// unconfirmed messages stay on the plain-text summary path without calling `ChatRichText.parse`.
+    private func recordPreview(_ stamp: ReplyStamp, text: String?, richText: ChatRichText? = nil) {
         let key = DraftKey(botID: stamp.botID, sessionID: stamp.sessionID)
         if let old = previews[key], old.stamp.seq > stamp.seq { return }
-        let line = text.flatMap { ChatRichText.parse($0)?.lastPreviewLine ?? DecisionRow.lastLine($0)?.text }
+        let line = richText?.lastPreviewLine ?? text.flatMap { DecisionRow.lastLine($0)?.text }
         let sentence = line.map { line in
             let first = line.range(of: #"[。！？!?]|\.(?=\s|$)"#, options: .regularExpression)
             return String(line[..<(first?.upperBound ?? line.endIndex)].prefix(120))
@@ -1734,7 +1739,7 @@ final class ConversationModel {
                         guard let stamp = ReplyStamp(records[index], session: owner, validThreads: validThreads) else { continue }
                         let row = rows[index]
                         if row.failedBody != nil { unreadPreview = (row.id, stamp) }
-                        recordPreview(stamp, text: row.failedBody == nil ? row.text : nil)
+                        recordPreview(stamp, text: row.failedBody == nil ? row.text : nil, richText: row.richText)
                         break
                     }
                 }
@@ -1820,7 +1825,7 @@ final class ConversationModel {
               let index = history.firstIndex(where: { $0.id == id && $0.failedBody == ref }) else { return }
         history[index].restoreBody(text)
         if let pending = unreadPreview, pending.mid == id {
-            recordPreview(pending.stamp, text: text)
+            recordPreview(pending.stamp, text: text, richText: history[index].richText)
             unreadPreview = nil
         }
     }

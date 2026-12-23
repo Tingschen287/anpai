@@ -319,6 +319,7 @@ public struct BotAvatar: View {
     private let face: Face
     private var status: String?
     private var statusAlignment: Alignment
+    private var statusMuted: Bool
     private var ringColor: Color?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.chatRowFill) private var rowFill
@@ -330,15 +331,17 @@ public struct BotAvatar: View {
         self.face = .themed(color: color, ink: ink)
         self.status = status
         self.statusAlignment = .bottomTrailing
+        self.statusMuted = false
     }
 
     /// The chat list's avatar: outline and tint fixed per bot, the supervisor neutral.
     public init(style: AvatarStyle, size: CGFloat = Metrics.chatAvatar, status: String? = nil,
-                statusAlignment: Alignment = .bottomTrailing, ringColor: Color? = nil) {
+                statusAlignment: Alignment = .bottomTrailing, statusMuted: Bool = false, ringColor: Color? = nil) {
         self.size = size
         self.face = .styled(style)
         self.status = status
         self.statusAlignment = statusAlignment
+        self.statusMuted = statusMuted
         self.ringColor = ringColor
     }
 
@@ -364,9 +367,12 @@ public struct BotAvatar: View {
                 if let status {
                     Circle()
                         .fill(StatusColor.color(status))
+                        .saturation(statusMuted ? 0.25 : 1)
+                        .opacity(statusMuted ? 0.5 : 1)
                         .frame(width: dotSize, height: dotSize)
                         .overlay(Circle().strokeBorder(stroke, lineWidth: 2))
                         .animation(Motion.animation(.micro), value: status)
+                        .animation(Motion.animation(.micro), value: statusMuted)
                         .transition(Motion.popover)
                 }
             }

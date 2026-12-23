@@ -714,4 +714,164 @@ extension ConversationTests {
         model.openWorker(botID: handoffNotice.peerBotID, sessionID: nil)
         #expect(model.selectedBotID == "orion" && model.selectedSessionID == "s-orion")
     }
+
+    /// Sidebar preview never invokes `ChatRichText.parse` on unconfirmed handoffs (`trust != "owner"`,
+    /// `hop != 0`, missing valid `turn_id` receipt, or unconfirmed `retryHistoryBody`), while confirmed
+    /// replies (including after `retryHistoryBody`) reuse their parsed `richText` to strip Markdown.
+    @Test func sidebarPreviewReusesConfirmedRichTextOnlyAndNeverParsesUnconfirmedHandoffs() async throws {
+        struct Scenario {
+            let name: String
+            let trust: String
+            let hop: Int
+            let turnID: String?
+            let failFirstBody: Bool
+            let expectStripped: Bool
+        }
+        actor PreviewTransport: APITransport {
+            let scenario: Scenario
+            private var failedOnce = false
+            init(scenario: Scenario) { self.scenario = scenario }
+            func socket(for request: URLRequest) async throws -> any APIEventSocket { throw URLError(.notConnectedToInternet) }
+            func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                let url = request.url!
+                let ok = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                func ref(_ ch: String) -> [String: Any] { ["path": "content/" + ch, "sha256": String(repeating: ch, count: 64)] }
+                if url.path == "/v1/sessions/s-sup/messages" {
+                    let items: [[String: Any]] = [
+                        ["seq": 1, "session_id": "s-sup", "created_at": "2026-12-23T14:00:00Z",
+                         "turn_id": scenario.turnID as Any? ?? NSNull(),
+                         "message": ["mid": "m1", "thread": "s-sup", "from": "local", "to": "felix", "kind": "question",
+                                     "trust": "owner", "hop": 0, "body_ref": ref("a")]],
+                        ["seq": 2, "session_id": "s-sup", "created_at": "2026-12-23T14:01:00Z",
+                         "turn_id": scenario.turnID as Any? ?? NSNull(),
+                         "message": ["mid": "m2", "thread": "s-sup", "from": "felix", "to": "local", "kind": "handoff",
+                                     "trust": scenario.trust, "hop": scenario.hop, "body_ref": ref("b")]],
+                    ]
+                    return (try JSONSerialization.data(withJSONObject: ["items": items, "next_after": NSNull()]), ok)
+                }
+                if url.path == "/v1/sessions/s-sup/turns/t1" {
+                    return (try JSONSerialization.data(withJSONObject: [
+                        "id": "t1", "session_id": "s-sup", "state": "succeeded", "started_at": "2026-12-23T14:00:00Z",
+                    ]), ok)
+                }
+                if url.path.hasPrefix("/v1/content/") {
+                    let ch = String(url.lastPathComponent.prefix(1))
+                    if ch == "b", scenario.failFirstBody, !failedOnce {
+                        failedOnce = true
+                        throw APIClientError.remote(status: 404, code: "NOT_FOUND")
+                    }
+                    let text = ch == "a" ? "看看进度" : "**结论**：修复 `Markdown` 与 [链接](https://example.org)。"
+                    return (try JSONSerialization.data(withJSONObject: [
+                        "body_ref": ref(ch), "media_type": "text/plain", "text": text,
+                    ]), ok)
+                }
+                throw URLError(.badServerResponse)
+            }
+        }
+
+        let scenarios: [Scenario] = [
+            .init(name: "untrusted", trust: "external", hop: 0, turnID: "t1", failFirstBody: false, expectStripped: false),
+            .init(name: "hopped", trust: "owner", hop: 1, turnID: "t1", failFirstBody: false, expectStripped: false),
+            .init(name: "missing-turn", trust: "owner", hop: 0, turnID: nil, failFirstBody: false, expectStripped: false),
+            .init(name: "retry-unconfirmed", trust: "external", hop: 0, turnID: "t1", failFirstBody: true, expectStripped: false),
+            .init(name: "confirmed", trust: "owner", hop: 0, turnID: "t1", failFirstBody: false, expectStripped: true),
+            .init(name: "retry-confirmed", trust: "owner", hop: 0, turnID: "t1", failFirstBody: true, expectStripped: true),
+        ]
+
+        for scenario in scenarios {
+            let (model, token) = try Fixture.model(PreviewTransport(scenario: scenario))
+            defer { try? FileManager.default.removeItem(at: token) }
+            var felix = try bot("felix", type: "supervisor")
+            felix.name = "Felix"
+            model.bots = [felix]
+            let supSession = try decoded(AnpaiAPI.Session.self, [
+                "id": "s-sup", "bot_id": "felix", "bot_version": 1, "cli": "claude-code", "cli_session_id": "native",
+                "state": "idle", "origin": "human", "workdir": "fixture", "started_at": "2026-12-23T14:00:00Z",
+            ])
+            model.sessions = [supSession]
+            model.selectedBotID = "felix"
+            model.selectedSessionID = "s-sup"
+            model.connection = .connected
+
+            #expect(await model.loadHistory("s-sup"), "\(scenario.name)")
+            if scenario.failFirstBody {
+                #expect(model.history[1].failedBody != nil, "\(scenario.name)")
+                await model.retryHistoryBody("m2")
+                #expect(model.history[1].failedBody == nil, "\(scenario.name)")
+            }
+
+            let row = model.history[1]
+            let preview = model.detail(for: felix).line
+            if scenario.expectStripped {
+                #expect(row.confirmedReply && row.richText != nil, "\(scenario.name)")
+                #expect(preview == "结论：修复 Markdown 与 链接。", "\(scenario.name): \(preview)")
+            } else {
+                #expect(!row.confirmedReply && row.richText == nil, "\(scenario.name)")
+                #expect(preview.contains("**结论**") && preview.contains("`Markdown`"), "\(scenario.name): \(preview)")
+            }
+        }
+    }
+
+    /// System notices (`from == "local", kind == "notice"`) never pose as human right-aligned bubbles,
+    /// and offline supervisor tiles dim their status indicator and annotate `.help` with 「离线前的状态」.
+    @Test func systemNoticeDoesNotPoseAsHumanBubbleAndOfflineTilesMarkStaleState() async throws {
+        actor NoticeTransport: APITransport {
+            func socket(for request: URLRequest) async throws -> any APIEventSocket { throw URLError(.notConnectedToInternet) }
+            func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                let url = request.url!
+                let ok = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                func ref(_ ch: String) -> [String: Any] { ["path": "content/" + ch, "sha256": String(repeating: ch, count: 64)] }
+                if url.path == "/v1/sessions/s-sup/messages" {
+                    let items: [[String: Any]] = [
+                        ["seq": 1, "session_id": "s-sup", "created_at": "2026-12-23T14:00:00Z", "turn_id": "t1",
+                         "message": ["mid": "n1", "thread": "s-sup", "from": "local", "to": "felix", "kind": "notice",
+                                     "trust": "owner", "hop": 0, "body_ref": ref("a")]],
+                    ]
+                    return (try JSONSerialization.data(withJSONObject: ["items": items, "next_after": NSNull()]), ok)
+                }
+                if url.path == "/v1/sessions/s-sup/turns/t1" {
+                    return (try JSONSerialization.data(withJSONObject: [
+                        "id": "t1", "session_id": "s-sup", "state": "succeeded", "started_at": "2026-12-23T14:00:00Z",
+                    ]), ok)
+                }
+                if url.path.hasPrefix("/v1/content/") {
+                    return (try JSONSerialization.data(withJSONObject: [
+                        "body_ref": ref("a"), "media_type": "text/plain", "text": "待收后台结果\nRun-ID: r1",
+                    ]), ok)
+                }
+                if url.path == "/v1/tasks/t1/runs" {
+                    return (try JSONSerialization.data(withJSONObject: [
+                        "items": [runJSON("r1", task: "t1", executor: "w1", session: "s1", status: "running")],
+                        "next_after": NSNull(),
+                    ]), ok)
+                }
+                throw URLError(.badServerResponse)
+            }
+        }
+
+        let (model, token) = try Fixture.model(NoticeTransport())
+        defer { try? FileManager.default.removeItem(at: token) }
+        model.bots = [try bot("felix", type: "supervisor"), try bot("w1", type: "worker")]
+        let supSession = try decoded(AnpaiAPI.Session.self, [
+            "id": "s-sup", "bot_id": "felix", "bot_version": 1, "cli": "claude-code", "cli_session_id": "native",
+            "state": "idle", "origin": "human", "workdir": "fixture", "started_at": "2026-12-23T14:00:00Z",
+        ])
+        model.sessions = [supSession]
+        model.selectedBotID = "felix"
+        model.selectedSessionID = "s-sup"
+        model.connection = .connected
+
+        #expect(await model.loadHistory("s-sup"))
+        let notice = try #require(model.history.first)
+        #expect(!notice.outgoing && notice.botNotice == nil && notice.isSystemNotice && !notice.isReply && notice.triggersTurn)
+
+        model.apply(try streamEvent(1, "task.updated", taskJSON("t1", owner: "felix", title: "查看板与日志")))
+        await model.waitForWorkerRuns()
+        let onlineTile = try #require(model.supervisorWorkerTiles(dark: false).first)
+        #expect(!onlineTile.offline && onlineTile.helpText == "查看板与日志")
+
+        model.connection = .unavailable
+        let offlineTile = try #require(model.supervisorWorkerTiles(dark: false).first)
+        #expect(offlineTile.offline && offlineTile.helpText == "查看板与日志（离线前的状态）")
+    }
 }
