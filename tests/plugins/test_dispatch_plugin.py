@@ -15,7 +15,9 @@ import select
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from unittest import mock
 
 from jsonschema import Draft202012Validator, FormatChecker
 
@@ -1331,6 +1333,504 @@ class SubprocessNDJSONTests(PluginTestCase):
 
         self.assertEqual(self._call(proc, 14, "shutdown", {})["result"], {"accepted": True})
         self.assertEqual(proc.wait(timeout=5), 0)
+
+
+class PinnedAdmissionAndBanRegressionTests(PluginTestCase):
+    """Regression tests for review must-fix #1/#2 and disable semantics."""
+
+    def test_closed_or_unadmitted_role_pinned_pauses_like_normal(self):
+        routing = base_routing()
+        # ops closed by empty roster (like production ops), extra-closed by explicit flag.
+        routing["roles"]["ops"] = {"strategy": "fallback", "primary": [], "overflow": []}
+        routing["roles"]["code-closed"] = {
+            "strategy": "fallback", "primary": ["exec-a"], "overflow": [], "enabled": False,
+        }
+        adapter = self.snapshot_adapter(routing=routing)
+        cand_ops = {"bot_id": "bot-ops-x", "cli": "codex", "model": "gpt-6.1-terra",
+                    "effort": "high", "role_type": "worker"}
+        for role in ("ops", "code-closed", "never-registered-role"):
+            for candidates in ([cand_ops], base_candidates()):
+                params = make_params(
+                    role=role, candidates=candidates,
+                    pinned_executor={"bot_id": candidates[0]["bot_id"], "host": "mac"},
+                )
+                r = adapter.advise(params)
+                self.assert_valid_result(r, params)
+                self.assertEqual(r["decision"], "pause", f"{role} pinned must pause")
+                self.assertEqual(r["ranked"], [], f"{role} pinned must not return runnable ranked")
+                self.assertIsNotNone(r["pause_reason"])
+                self.assertTrue("角色" in r["pause_reason"] or "准入" in r["pause_reason"])
+                self.assertTrue(any("角色准入" in w or "点名" in w for w in r["warnings"]))
+                # Normal non-pinned path pauses for the same role as well.
+                rn = adapter.advise(make_params(role=role, candidates=candidates))
+                self.assertEqual(rn["decision"], "pause")
+
+        # Open role with admitted pinned bot still allowed.
+        ok = adapter.advise(make_params(pinned_executor={"bot_id": "bot-a", "host": "mac"}))
+        self.assertEqual(ok["decision"], "allow")
+        self.assertEqual(ok["ranked"][0]["bot_id"], "bot-a")
+
+    def test_role_only_restricts_pinned_executor_to_its_role(self):
+        # exec-role-limited has roles_only=["ops"]; pin it on code -> pause.
+        adapter = self.snapshot_adapter()
+        params = make_params(candidates=[{
+            "bot_id": "bot-rl", "cli": "x", "model": "role-limited-m",
+            "effort": "high", "role_type": "worker",
+        }], pinned_executor={"bot_id": "bot-rl", "host": "mac"})
+        r = adapter.advise(params)
+        self.assert_valid_result(r, params)
+        self.assertEqual(r["decision"], "pause")
+
+    def test_pinned_argv_hidden_opus_blocked_all_flag_forms_and_aliases(self):
+        flag_forms = [
+            ["runner", "--model", "claude-opus-5-5"],
+            ["runner", "--model=claude-opus-5-5"],
+            ["runner", "-m", "claude-opus-5-5"],
+            ["runner", "-m=claude-opus-5-5"],
+            ["runner", "-m", "CLAUDE-OPUS-UPPER"],
+        ]
+        for idx, argv in enumerate(flag_forms):
+            with self.subTest(argv=argv):
+                routing = base_routing()
+                routing["executors"]["exec-stealth"] = {
+                    "model": f"plain-model-{idx}", "effort": "high", "argv": argv, "vendor": "deepseek",
+                }
+                routing["roles"]["code"]["primary"] = ["exec-stealth", "exec-a"]
+                adapter = self.snapshot_adapter(routing=routing)
+                params = make_params(candidates=[
+                    {"bot_id": f"bot-stealth-{idx}", "cli": "opencode", "model": f"plain-model-{idx}",
+                     "effort": "high", "role_type": "worker"},
+                    {"bot_id": "bot-a", "cli": "opencode", "model": "deepseek-a",
+                     "effort": "high", "role_type": "worker"},
+                ], pinned_executor={"bot_id": f"bot-stealth-{idx}", "host": "laptop"})
+                r = adapter.advise(params)
+                self.assert_valid_result(r, params)
+                self.assertEqual(r["decision"], "pause")
+                self.assertEqual(r["ranked"], [])
+                self.assertIn("硬禁令", r["pause_reason"])
+                # Auto (non-pinned) path also never recommends this executor.
+                rn = adapter.advise(make_params(candidates=params["candidates"]))
+                self.assertNotIn(f"bot-stealth-{idx}", [x["bot_id"] for x in rn["ranked"]])
+
+        # Model alias canonicalizes to an opus model -> model-level ban catches it.
+        cfg = {"model_aliases": {"stealth-fast": "claude-opus-5-5"}}
+        adapter2 = self.snapshot_adapter(config=cfg)
+        params2 = make_params(candidates=[
+            {"bot_id": "bot-alias", "cli": "x", "model": "Stealth-Fast", "effort": "high", "role_type": "worker"},
+        ], pinned_executor={"bot_id": "bot-alias", "host": "mac"})
+        r2 = adapter2.advise(params2)
+        self.assert_valid_result(r2, params2)
+        self.assertEqual(r2["decision"], "pause")
+
+    def test_pinned_disable_matches_case_and_aliases_and_disables(self):
+        # Executor literally named deepseek-a with unique model deepseek-a, disabled globally.
+        routing = base_routing()
+        routing["executors"]["exec-a"]["model"] = "other-model-for-exec-a"  # avoid accidental model peer
+        routing["executors"]["deepseek-a"] = {"model": "deepseek-a", "effort": "high"}
+        routing["roles"]["code"]["primary"] = ["deepseek-a", "exec-a"]
+        for hard in (False, True):
+            owner = {"rules": [rule("global-ban-dsa", disable=["deepseek-a"], hard=hard)]}
+            adapter = self.snapshot_adapter(routing=routing, owner=owner)
+            for bot_id, model in (("bot-dsa", "DeepSeek-A"), ("DEEPSEEK-A", "other-label")):
+                params = make_params(
+                    role="code",
+                    candidates=[{"bot_id": bot_id, "cli": "x", "model": model,
+                                 "effort": "high", "role_type": "worker"}],
+                    pinned_executor={"bot_id": bot_id, "host": "mac"},
+                )
+                r = adapter.advise(params)
+                self.assert_valid_result(r, params)
+                self.assertEqual(r["decision"], "pause", f"hard={hard} bot={bot_id} model={model}")
+                self.assertEqual(r["ranked"], [])
+
+        # Model case difference against disabled exec-b (model kimi-b).
+        adapter2 = self.snapshot_adapter(owner={"rules": [rule("ban-b", disable=["exec-b"])]})
+        p2 = make_params(candidates=[
+            {"bot_id": "b-lower", "cli": "x", "model": "KIMI-B", "effort": "high", "role_type": "worker"},
+        ], pinned_executor={"bot_id": "b-lower", "host": "mac"})
+        self.assertEqual(adapter2.advise(p2)["decision"], "pause")
+
+        # Executor alias in disable resolved to canonical executor; model alias on candidate normalized.
+        owner3 = {"rules": [rule("ban-alias", disable=["old-exec-a"])]}  # alias of exec-a (deepseek-a)
+        cfg3 = {"model_aliases": {"alias-ds": "deepseek-a"}}
+        adapter3 = self.snapshot_adapter(owner=owner3, config=cfg3)
+        p3 = make_params(candidates=[
+            {"bot_id": "bot-x", "cli": "x", "model": "ALIAS-DS", "effort": "high", "role_type": "worker"},
+        ], pinned_executor={"bot_id": "bot-x", "host": "mac"})
+        self.assertEqual(adapter3.advise(p3)["decision"], "pause")
+
+    def test_disable_one_executor_does_not_kill_same_model_peer(self):
+        routing = base_routing()
+        routing["executors"]["exec-shared-a"] = {"model": "shared-gpt", "effort": "high", "vendor": "gpt"}
+        routing["executors"]["exec-shared-b"] = {"model": "shared-gpt", "effort": "xhigh", "vendor": "gpt"}
+        routing["roles"]["code"] = {
+            "strategy": "fallback", "primary": ["exec-shared-a", "exec-shared-b"], "overflow": [],
+        }
+        owner = {"rules": [rule("disable-only-a", disable=["exec-shared-a"])]}
+        adapter = self.snapshot_adapter(routing=routing, owner=owner)
+        candidates = [
+            {"bot_id": "bot-shared-high", "cli": "codex", "model": "shared-gpt", "effort": "high", "role_type": "worker"},
+            {"bot_id": "bot-shared-xhigh", "cli": "codex", "model": "shared-gpt", "effort": "xhigh", "role_type": "worker"},
+        ]
+        params = make_params(candidates=candidates)
+        r = adapter.advise(params)
+        self.assert_valid_result(r, params)
+        bots = [x["bot_id"] for x in r["ranked"]]
+        self.assertIn("bot-shared-xhigh", bots, "合法共享模型执行者不得被另一执行者的 disable 误杀")
+        self.assertNotIn("bot-shared-high", bots, "被禁执行者自身的精确档位候选不应被自动推荐")
+        self.assertEqual(r["unregistered_models"], [])
+
+        # Only one candidate with model present (effort differs): model fallback still maps, not disabled by peer.
+        r2 = adapter.advise(make_params(candidates=[candidates[0]]))
+        self.assert_valid_result(r2)
+        self.assertEqual([x["bot_id"] for x in r2["ranked"]], ["bot-shared-high"])
+        self.assertEqual(r2["unregistered_models"], [])
+
+        # Also for pinned: pinning the non-disabled peer (narrowed by effort) succeeds.
+        rp = adapter.advise(make_params(candidates=candidates, pinned_executor={
+            "bot_id": "bot-shared-xhigh", "host": "laptop",
+        }))
+        self.assert_valid_result(rp)
+        self.assertEqual(rp["decision"], "allow")
+        self.assertEqual([x["bot_id"] for x in rp["ranked"]], ["bot-shared-xhigh"])
+
+        # Model-level hard ban still applies model-wide (only model bans ban whole model).
+        r_opus = adapter.advise(make_params(candidates=[
+            {"bot_id": "b1", "cli": "x", "model": "Claude-OPUS-shared", "effort": "high", "role_type": "worker"},
+        ]))
+        self.assertTrue(all("opus" not in x["model"].lower() for x in r_opus["ranked"]))
+
+    def test_real_style_shared_gpt_model_review_peer_survives(self):
+        # Mirrors production: codex-sol-high-review (high) disabled; codex-jwipc-sol-review (xhigh) allowed.
+        routing = {
+            "roles": {"review": {
+                "strategy": "fallback", "primary": ["codex-sol-high-review"],
+                "overflow": ["codex-jwipc-sol-review"],
+            }},
+            "executors": {
+                "codex-sol-high-review": {"model": "gpt-6.2-sol", "effort": "high", "roles_only": ["review"]},
+                "codex-jwipc-sol-review": {"model": "gpt-6.2-sol", "effort": "xhigh", "roles_only": ["review"]},
+            },
+        }
+        owner = {"rules": [rule("no-sol-high-review", roles=("review",), disable=["codex-sol-high-review"])]}
+        adapter = self.snapshot_adapter(routing=routing, owner=owner)
+        params = make_params(role="review", mode="review", candidates=[
+            {"bot_id": "b-jwipc-sol", "cli": "codex", "model": "gpt-6.2-sol", "effort": "xhigh", "role_type": "reviewer"},
+            {"bot_id": "b-high-sol", "cli": "codex", "model": "gpt-6.2-sol", "effort": "high", "role_type": "reviewer"},
+        ], review_author={"role": "code", "model": "claude-sonnet-x", "vendor": "claude"})
+        r = adapter.advise(params)
+        self.assert_valid_result(r, params)
+        self.assertIn("b-jwipc-sol", [x["bot_id"] for x in r["ranked"]])
+        self.assertNotIn("gpt-6.2-sol", [u["model"] for u in r["unregistered_models"]])
+
+    def test_pinned_same_vendor_review_warning_present(self):
+        adapter = self.snapshot_adapter()
+        author = {"role": "code", "model": "gpt-6-review", "vendor": "GPT"}  # case-insensitive vendor
+        # Cross-vendor pinned reviewer: allowed, no same-vendor warning.
+        cross = adapter.advise(make_params(
+            role="review", mode="review", review_author=author,
+            pinned_executor={"bot_id": "bot-claude-r", "host": "laptop"},
+        ))
+        self.assert_valid_result(cross)
+        self.assertEqual(cross["decision"], "allow")
+        self.assertFalse(any("退回同厂商" in w for w in cross["warnings"]))
+
+        # Same-vendor pinned reviewer: allowed by pin but MUST warn explicitly with reason.
+        same_params = make_params(
+            role="review", mode="review", review_author=author,
+            pinned_executor={"bot_id": "bot-gpt-r", "host": "mac"},
+        )
+        same = adapter.advise(same_params)
+        self.assert_valid_result(same, same_params)
+        self.assertEqual(same["decision"], "allow")
+        self.assertEqual(same["ranked"][0]["bot_id"], "bot-gpt-r")
+        joined = "\n".join(same["warnings"])
+        self.assertIn("同厂商", joined)
+        self.assertIn("同一家", joined)
+        self.assertIn("原因", joined)
+        self.assertIn("点名", joined)
+
+
+class HotReloadAndSnapshotBoundaryRegressionTests(PluginTestCase):
+    def test_self_check_rejects_invalid_thresholds_and_hot_reload_keeps_old(self):
+        bad_cfgs = [
+            {"routing": {"mac_cpu_pct": 101}},
+            {"routing": {"mac_cpu_pct": 0}},
+            {"routing": {"mac_mem_pct": 100.5}},
+            {"routing": {"laptop_cpu_pct": 101}},
+            {"routing": {"laptop_mem_pct": -2}},
+            {"routing": {"max_slots": 0}},
+            {"routing": {"stale_after_s": 0}},
+            {"routing": {"stale_after_s": -1}},
+        ]
+        for cfg in bad_cfgs:
+            with self.subTest(cfg=cfg):
+                problems = pa.self_check(base_routing(), {"rules": []}, {"projects": {}}, cfg)
+                self.assertTrue(problems, f"self_check must reject {cfg}")
+                with self.assertRaises(pa.SelfCheckError):
+                    pa.validate_policy(base_routing(), {"rules": []}, {"projects": {}}, cfg)
+
+        # Boundary values that ARE legal pass self-check (including non-default thresholds used in checks).
+        for good_cfg in (
+            {"routing": {"mac_cpu_pct": 100, "laptop_cpu_pct": 100, "max_slots": 1, "stale_after_s": 0.5}},
+            {"routing": {"laptop_cpu_pct": 50, "laptop_mem_pct": 60, "mac_cpu_pct": 70, "mac_mem_pct": 75}},
+        ):
+            self.assertEqual(pa.self_check(base_routing(), {"rules": []}, {"projects": {}}, good_cfg), [], good_cfg)
+
+        # Custom thresholds actually govern runtime routing (laptop_cpu_pct=50 -> laptop 55 goes to Mac).
+        adapter = self.snapshot_adapter(config={"routing": {"laptop_cpu_pct": 50}})
+        m = healthy_metrics()
+        m["laptop"]["cpu_pct"] = 55
+        r = adapter.advise(make_params(host_metrics=m))
+        self.assertEqual(r["ranked"][0]["recommended_host"], "mac")
+        self.assertEqual(r["ranked"][0]["route_reason"], "laptop_high")
+
+        # Hot reload to mac_cpu_pct=101 in snapshot dir: keep old verified policy + warning.
+        snap = self.tmp_subdir("cfg-snap")
+        write_policy_dir(snap, config={})
+        hot = pa.PolicyAdapter(snapshot_dir=str(snap))
+        r1 = hot.advise(make_params())
+        self.assert_valid_result(r1)
+        v1 = r1["policy_version"]
+        write_policy_dir(snap, config={"routing": {"mac_cpu_pct": 101}})
+        r2 = hot.advise(make_params())
+        self.assert_valid_result(r2)
+        self.assertEqual(r2["policy_version"], v1)
+        self.assertEqual(r2["decision"], "allow")
+        self.assertTrue(any("自检" in w for w in r2["warnings"]))
+
+    def test_git_subdir_selection_uses_commit_tree_not_worktree_add_or_delete(self):
+        routing = base_routing()
+        routing["roles"]["code"] = {"strategy": "fallback", "primary": ["exec-a", "exec-b"], "overflow": []}
+        repo, sha1 = self.make_git_repo(routing=routing)
+        adapter = pa.PolicyAdapter(repo=str(repo))  # subdir NOT explicit
+        r1 = adapter.advise(make_params())
+        self.assertEqual(r1["policy_version"], sha1)
+        self.assertEqual([x["bot_id"] for x in r1["ranked"]], ["bot-a", "bot-b"])
+
+        # Add uncommitted root routing.json/owner-rules.json and DELETE worktree skills/dispatch/routing.json.
+        root_r = copy.deepcopy(routing)
+        root_r["roles"]["code"]["primary"] = ["exec-b", "exec-a"]
+        write_policy_dir(repo, root_r, {"rules": []})
+        (repo / "skills/dispatch/routing.json").unlink()  # uncommitted deletion in worktree only
+        # Stage even the root files (index must be ignored too).
+        git(repo, "add", "-A")
+
+        for a in (adapter, pa.PolicyAdapter(repo=str(repo)),
+                  pa.PolicyAdapter(env={"ANPAI_DISPATCH_POLICY_PATH": str(repo)})):
+            r = a.advise(make_params())
+            self.assert_valid_result(r)
+            self.assertEqual(r["decision"], "allow", f"should still load committed subdir: {r['warnings']}")
+            self.assertEqual(r["policy_version"], sha1)
+            self.assertEqual([x["bot_id"] for x in r["ranked"]], ["bot-a", "bot-b"])
+            self.assertEqual(a.subdir, "skills/dispatch", "public subdir attribute never mutated by worktree state")
+
+    def test_git_root_committed_subdir_ignores_uncommitted_default_subdir_files(self):
+        # Commit policy files at REPO ROOT (no committed skills/dispatch/).
+        repo = self.root / "repo-root-policy"
+        repo.mkdir()
+        git_env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", LC_ALL="C")
+        subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], env=git_env, check=True)
+        routing = base_routing()
+        routing["roles"]["code"] = {"strategy": "fallback", "primary": ["exec-a", "exec-b"], "overflow": []}
+        write_policy_dir(repo, routing)
+        git(repo, "add", "routing.json", "owner-rules.json", "project-rules.json", "dispatch-config.json")
+        git(repo, "-c", "user.name=Policy Test", "-c", "user.email=policy-test@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-q", "-m", "root policy")
+        sha_root = git(repo, "rev-parse", "main")
+
+        # Uncommitted (even staged) default skills/dispatch/ files in worktree must NOT win.
+        sub_r = copy.deepcopy(routing)
+        sub_r["roles"]["code"]["primary"] = ["exec-b", "exec-a"]
+        write_policy_dir(repo / "skills/dispatch", sub_r)
+        git(repo, "add", "-A")
+
+        adapter = pa.PolicyAdapter(env={"ANPAI_DISPATCH_POLICY_PATH": str(repo)})
+        r = adapter.advise(make_params())
+        self.assert_valid_result(r)
+        self.assertEqual(r["policy_version"], sha_root)
+        self.assertEqual([x["bot_id"] for x in r["ranked"]], ["bot-a", "bot-b"])
+
+    def test_git_show_timeout_is_transient_and_retries_same_sha_without_new_commit(self):
+        routing1 = base_routing()
+        routing1["roles"]["code"] = {"strategy": "fallback", "primary": ["exec-a", "exec-b"], "overflow": []}
+        repo, sha1 = self.make_git_repo(routing=routing1)
+        adapter = pa.PolicyAdapter(repo=str(repo))
+        r1 = adapter.advise(make_params())
+        self.assertEqual(r1["policy_version"], sha1)
+
+        routing2 = copy.deepcopy(routing1)
+        routing2["roles"]["code"]["primary"] = ["exec-b", "exec-a"]
+        sha2 = self.update_git_policy(repo, routing=routing2, message="v2 target sha")
+
+        real_run = subprocess.run
+        state = {"fail_shows_left": 2, "calls": 0}
+
+        def flaky_run(cmd, *args, **kwargs):
+            # Fail the first two `git show` invocations with real TimeoutExpired once.
+            if list(cmd[:1]) == ["git"] and "show" in cmd and state["fail_shows_left"] > 0:
+                state["fail_shows_left"] -= 1
+                state["calls"] += 1
+                raise subprocess.TimeoutExpired(cmd, timeout=0.01)
+            return real_run(cmd, *args, **kwargs)
+
+        # fail_shows_left=2 fails whole first load (budget aborts after first show timeout).
+        with mock.patch.object(pa.subprocess, "run", side_effect=flaky_run):
+            r_try1 = adapter.advise(make_params())
+            self.assert_valid_result(r_try1)
+            self.assertEqual(r_try1["policy_version"], sha1, "transient failure must keep last verified v1")
+            self.assertTrue(r_try1["warnings"], "transient failure must warn")
+
+        # NO new commit (HEAD still sha2). Next request MUST retry and succeed on sha2!
+        self.assertEqual(git(repo, "rev-parse", "refs/heads/main"), sha2)
+        r_retry = adapter.advise(make_params())
+        self.assert_valid_result(r_retry)
+        self.assertEqual(r_retry["policy_version"], sha2, "timeout SHA must not be permanently cached as failed")
+        self.assertEqual([x["bot_id"] for x in r_retry["ranked"]], ["bot-b", "bot-a"])
+
+        # Also cover never-succeeded adapter recovering after transient initial timeout on same SHA.
+        fresh = pa.PolicyAdapter(repo=str(repo))
+        state["fail_shows_left"] = 1
+        show_calls = {"n": 0}
+
+        def counting_flaky_run(cmd, *args, **kwargs):
+            if list(cmd[:1]) == ["git"] and "show" in cmd:
+                show_calls["n"] += 1
+            return flaky_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(pa.subprocess, "run", side_effect=counting_flaky_run):
+            r_init_fail = fresh.advise(make_params())
+            self.assert_valid_result(r_init_fail)
+            self.assertEqual(r_init_fail["decision"], "pause")
+            self.assertEqual(r_init_fail["policy_version"], pa.UNVERIFIED_VERSION)
+            calls_after_fail = show_calls["n"]
+            # Still SAME sha (no commit in between): next advise retries and succeeds.
+            r_init_recover = fresh.advise(make_params())
+            self.assert_valid_result(r_init_recover)
+            self.assertEqual(r_init_recover["decision"], "allow")
+            self.assertEqual(r_init_recover["policy_version"], sha2)
+            self.assertGreater(show_calls["n"], calls_after_fail, "retry must re-invoke git show")
+
+    def test_snapshot_anti_tearing_rejects_mixed_reads_and_retries_without_failed_cache(self):
+        snap = self.tmp_subdir("tear-snap")
+        r1_cfg = base_routing()
+        r1_cfg["roles"]["code"]["primary"] = ["exec-a", "exec-b"]
+        r1_cfg["roles"]["code"]["overflow"] = []
+        write_policy_dir(snap, r1_cfg, {"rules": []})
+        adapter = pa.PolicyAdapter(snapshot_dir=str(snap))
+        first = adapter.advise(make_params())
+        self.assertEqual([x["bot_id"] for x in first["ranked"]], ["bot-a", "bot-b"])
+
+        def read_blobs(d: Path) -> dict:
+            return {fn: (d / fn).read_bytes() if (d / fn).exists() else None
+                    for fn in pa.POLICY_FILENAMES}
+
+        # Two valid policy sets with different outcomes:
+        # A (prefer exec-c) vs B (prefer exec-b); torn mix combines routing A with owner B etc.
+        dir_a = self.tmp_subdir("tear-set-a")
+        routing_a = copy.deepcopy(r1_cfg)
+        routing_a["roles"]["code"]["primary"] = ["exec-a", "exec-b", "exec-c"]
+        write_policy_dir(dir_a, routing_a, {"rules": [rule("set-a", prefer=["exec-c"])]})
+        blobs_a = read_blobs(dir_a)
+
+        dir_b = self.tmp_subdir("tear-set-b")
+        routing_b = copy.deepcopy(routing_a)
+        write_policy_dir(dir_b, routing_b, {"rules": [rule("set-b", prefer=["exec-b"])]})
+        blobs_b = read_blobs(dir_b)
+
+        torn_mix = dict(blobs_b, **{"routing.json": blobs_a["routing.json"]})
+        # Attempt 1: b1 == b2 == torn_mix, post-check reads blobs_b -> mismatch -> reject attempt 1.
+        # Attempt 2: b1 == b2 == post == blobs_b -> install consistent B.
+        scripted = [torn_mix, torn_mix, blobs_b, blobs_b, blobs_b, blobs_b]
+        seq = {"i": 0}
+
+        def scripted_read(self):
+            idx = min(seq["i"], len(scripted) - 1)
+            seq["i"] += 1
+            return scripted[idx]
+
+        with mock.patch.object(pa.PolicyAdapter, "_snapshot_files_bytes", scripted_read):
+            out = adapter.advise(make_params())
+        self.assert_valid_result(out)
+        self.assertEqual([x["bot_id"] for x in out["ranked"]][:2], ["bot-b", "bot-a"],
+                         "must retry and install consistent set B, never torn attempt 1")
+        self.assertEqual(out["policy_version"], pa.PolicyAdapter._snapshot_fingerprint(blobs_b))
+
+        # Persistent churn (alternating bytes on every read): refuse to install, keep last verified tuple.
+        stable_version = adapter.current_snapshot().policy_version
+        churn = {"n": 0}
+
+        def churn_read(self):
+            churn["n"] += 1
+            return blobs_a if churn["n"] % 2 else torn_mix
+
+        with mock.patch.object(pa.PolicyAdapter, "_snapshot_files_bytes", churn_read):
+            r_torn = adapter.advise(make_params())
+            self.assert_valid_result(r_torn)
+            self.assertEqual(r_torn["policy_version"], stable_version,
+                             "torn snapshot must never replace verified one")
+            self.assertTrue(any("拒绝混版" in w for w in r_torn["warnings"]))
+
+        # Writer settled on blobs_a (not seen before): next advise immediately loads it (no failed cache).
+        with mock.patch.object(pa.PolicyAdapter, "_snapshot_files_bytes", lambda self: blobs_a):
+            r_settled = adapter.advise(make_params())
+        self.assert_valid_result(r_settled)
+        self.assertEqual(r_settled["policy_version"], pa.PolicyAdapter._snapshot_fingerprint(blobs_a))
+        self.assertEqual(r_settled["ranked"][0]["bot_id"], "bot-c")
+        self.assertFalse(any("拒绝混版" in w for w in r_settled["warnings"]))
+
+    def test_policy_swap_strictly_inside_lock_and_old_snapshot_immutable(self):
+        class TrackingLock:
+            def __init__(self):
+                self._lock = threading.RLock()
+                self.in_lock = False
+                self.depth = 0
+
+            def __enter__(self):
+                self._lock.acquire()
+                self.depth += 1
+                self.in_lock = self.depth > 0
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                self.depth -= 1
+                self.in_lock = self.depth > 0
+                self._lock.release()
+
+        class StrictAdapter(pa.PolicyAdapter):
+            def __setattr__(self, name, value):
+                if name == "_snapshot" and "_lock" in self.__dict__:
+                    lock = self.__dict__["_lock"]
+                    if isinstance(lock, TrackingLock) and not lock.in_lock:
+                        raise AssertionError("_snapshot assigned outside self._lock")
+                super().__setattr__(name, value)
+
+        snap_dir = self.tmp_subdir("lock-snap")
+        r1_cfg = base_routing()
+        r1_cfg["roles"]["code"]["primary"] = ["exec-a", "exec-b"]
+        r1_cfg["roles"]["code"]["overflow"] = []
+        write_policy_dir(snap_dir, r1_cfg)
+        adapter = StrictAdapter(snapshot_dir=str(snap_dir))
+        tracking = TrackingLock()
+        adapter._lock = tracking
+
+        s1 = adapter.current_snapshot()
+        self.assertIsNotNone(s1)
+        self.assertTrue(tracking.in_lock is False)
+
+        # Failed update must NOT assign _snapshot at all and keeps identical object.
+        write_json(snap_dir / "owner-rules.json", {"rules": [rule("bad", since="2026-01-01T00:00:00", prefer=["exec-b"])]})
+        s_fail = adapter.current_snapshot()
+        self.assertIs(s_fail, s1)
+
+        # Good update swaps to a new object inside lock; old reference s1 unchanged.
+        r2_cfg = copy.deepcopy(r1_cfg)
+        r2_cfg["roles"]["code"]["primary"] = ["exec-b", "exec-a"]
+        write_policy_dir(snap_dir, r2_cfg)
+        s2 = adapter.current_snapshot()
+        self.assertIsNot(s2, s1)
+        self.assertEqual([x["bot_id"] for x in adapter.advise(make_params())["ranked"]], ["bot-b", "bot-a"])
+        self.assertEqual(s1.routing["roles"]["code"]["primary"], ["exec-a", "exec-b"])
 
 
 if __name__ == "__main__":

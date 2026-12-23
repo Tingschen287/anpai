@@ -6,7 +6,7 @@
 
 - **纯标准库**：只用 Python 标准库；不 import `core`，不 import `sqlite3` / `_sqlite3`（通过 `scripts/checks/deps.py`）。
 - **零副作用**：不写文件（`run` 带 `-B`，入口同时设 `sys.dont_write_bytecode = True`），不访问网络，不执行业务 CLI，不读账本或指标数据库，不派生采集器。
-- **唯一子进程是只读 git**：git 来源下只执行 `git rev-parse <ref>` 与 `git show <commit_sha>:<path>`，带超时、`GIT_OPTIONAL_LOCKS=0`、`GIT_TERMINAL_PROMPT=0`，不 `checkout`、不写索引。单次刷新 git 读取总预算默认 0.35s，留出 500ms 建议总预算余量。
+- **唯一子进程是只读 git**：git 来源下只执行 `git rev-parse <ref>`、只读存在性检查 `git cat-file -e <commit_sha>:<path>` 与 `git show <commit_sha>:<path>`，带超时、`GIT_OPTIONAL_LOCKS=0`、`GIT_TERMINAL_PROMPT=0`，不 `checkout`、不写索引。单次刷新 git 读取共享总预算默认 0.38s（四个 `git show` 并行拉取同一不可变 commit 的文件），留出 500ms 建议总预算余量。
 - **零事件、零面板、零动作**：`manifest.json` 的 `events` / `panels` / `actions` / `subscriptions` 均为空数组，`permissions` 仅 `["dispatch.advise"]`，`activation` 为 `["startup"]`。
 - **进程兼容性**：宿主以 `PATH=os.defpath` 启动 `["python3", "-B", "plugin.py"]`（macOS 上可能是 `/usr/bin/python3` 3.9），代码兼容 Python 3.9–3.12 标准库，且不依赖 `HOME` 或服务凭据环境变量。
 
@@ -39,18 +39,19 @@
 
 - **HEAD 未变**：直接使用当前内存中已验证的策略元组（热路径不重新解析、不重跑自检；实测约 30–40ms）。
 - **HEAD 变化**：用固定住的 `<commit_sha>:<subdir>/<file>` 读取四个文件并解析、自检。**从不读工作区文件**，因此未 `add` 的改动、已 `git add` 但未 commit 的暂存改动、以及未合并进 `main` 的其他分支改动都**绝不生效**。
+- **子目录也只按已提交树判定**：显式指定了 `subdir` / `ANPAI_DISPATCH_POLICY_SUBDIR` 时固定使用该子目录；未显式指定（默认 `skills/dispatch`）时，用 `git cat-file -e <commit_sha>:<subdir>/routing.json`（必要时再查 `<commit_sha>:routing.json`）在**已提交树**中判定子目录并按 commit SHA 缓存结果，绝不因未提交的工作区文件增删、删除或 `git add` 而改变子目录选择，`self.subdir` 属性本身也永不就地改写。
 - `policy_version` 为已验证的 commit SHA。
 
 ### 2. 离线快照目录来源（离线单测 / 固定快照）
 
-设置 `ANPAI_DISPATCH_POLICY_DIR`（或构造 `PolicyAdapter(snapshot_dir=...)`）指向直接存放四个 JSON 的目录。每次读取这 4 份文件内容计算 SHA-256 作为指纹与 `policy_version`；内容指纹变化时整套解析 + 自检，通过才原子替换；未变化不重解析。显式 `snapshot_dir` 参数优先于显式 `repo`；环境变量中 `ANPAI_DISPATCH_POLICY_DIR` 优先于 `ANPAI_DISPATCH_POLICY_REPO`。
+设置 `ANPAI_DISPATCH_POLICY_DIR`（或构造 `PolicyAdapter(snapshot_dir=...)`）指向直接存放四个 JSON 的目录。每次读取这 4 份文件内容计算 SHA-256 作为指纹与 `policy_version`；内容指纹变化时整套解析 + 自检，通过才原子替换；未变化不重解析。显式 `snapshot_dir` 参数优先于显式 `repo`；环境变量中 `ANPAI_DISPATCH_POLICY_DIR` 优先于 `ANPAI_DISPATCH_POLICY_REPO`。**防撕裂**：读快照先做连续双读字节一致性检查，自检后再复核四文件字节与最初读取完全一致；不一致最多重试一次，仍不一致则拒绝安装混版、保留上一已验证版本并告警（按瞬时错误处理，不缓存失败指纹）。
 
 ### 3. 与 U2 `PluginHost(plugin_env=...)` 的环境变量桥接
 
 U2 宿主只放行 `DISPATCH_PATHS` 中的绝对路径变量（`ANPAI_DISPATCH_CONFIG_PATH`、`ANPAI_DISPATCH_POLICY_PATH`、`ANPAI_DISPATCH_REGISTRY_PATH`、`ANPAI_DISPATCH_MODELS_PATH`）。为此本插件额外接受 `ANPAI_DISPATCH_POLICY_PATH` 作为后备来源（仅在前两者都未设置时生效）：
 
-- 路径带 `.git`（或裸仓 `HEAD`）：按 git 仓根目录处理，默认子目录 `skills/dispatch`（若根下直接有 `routing.json` 且无默认子目录，则用根目录）。
-- 路径下直接有 `routing.json`：按快照目录处理。
+- 路径带 `.git`（或裸仓 `HEAD`）：按 git 仓根目录处理，子目录严格由该提交树里的 `git cat-file -e` 结果决定（不看工作区 `routing.json` 是否存在）。
+- 普通目录（非 git 仓）：直接作为快照目录处理（若显式给了非空子目录参数则拼接该子目录）。
 - 路径是 JSON 文件：取其父目录作为快照目录。
 
 宿主侧配置示例：`PluginHost(..., plugin_env={"dispatch": {"ANPAI_DISPATCH_POLICY_PATH": "/path/to/policy-repo"}})`，并在授权中启用插件且 `grants` 包含 `dispatch.advise`。
@@ -67,13 +68,13 @@ U2 宿主只放行 `DISPATCH_PATHS` 中的绝对路径变量（`ANPAI_DISPATCH_C
 1. **合法角色/执行者引用**：`roles` 的 `primary`/`overflow`/`last_resort`/`author_rule_only`、规则里的执行者列表（先按 `executor_aliases` 归一）、`review_author_rules`、`executor_aliases` 目标都必须存在；规则 `roles` 必须存在于 `routing.roles` 或为 `"*"`；规则 id 非空且不重复，`disable` 不与同条 `add`/`prefer`/`demote` 冲突。
 2. **规则日期与时区**：`since` 必填，`until` 可空；接受 `YYYY-MM-DD`（闭区间含当天）或**带时区** ISO-8601（`Z` 或 `±HH:MM`，`[since, until)` 左闭右开，跨时区按 UTC 瞬间比较）。无时区的日期时间、非法时区偏移、`until` 不晚于 `since` 一律拒绝。
 3. **前向兼容与未知禁令 Fail-Closed**：未知排序/权重字段（如 `weight_v2`、`weight`）和 `_` 说明键忽略；但规则里出现 `forbid*`、`deny*`、`block*`、`hard_*`、`require_approval*` 等无法识别的硬限制键，或非布尔 `hard`，一律判自检失败，宁停不放。
-4. **模型级 `opus` 硬禁令不可被普通规则放开**：代码硬编码按模型名（及 argv `--model`）匹配 `opus`（大小写不敏感，并合并 `forbidden_model_patterns` 配置），不依赖 `owner-rules.json` 是否写了 `opus-needs-owner-nod-1210`。自检用内存合成样例 + 当前策略内全部 Opus 执行者验证：即使普通 `owner-rules` 与项目规则用 `primary`/`add`/`prefer` 同时强推，也绝不会进入自动候选。
+4. **模型级 `opus` 硬禁令不可被普通规则放开**：代码硬编码按模型名（含 `model_aliases` 归一后模型名）及执行者 `argv` 中的 `--model` / `--model=` / `-m` / `-m=` 参数值匹配 `opus`（统一 `strip().lower()` 大小写不敏感，并合并 `forbidden_model_patterns` 配置），不依赖 `owner-rules.json` 是否写了 `opus-needs-owner-nod-1210`。自检用内存合成样例（含 4 种 `argv` 隐藏 Opus 写法）+ 当前策略内全部 Opus 执行者验证：普通与点名路径都绝不进入候选。
 5. **项目规则永不绕过全局禁令**：生效全局规则留下的 `disable`（及全部 `hard: true` / `opus-needs-owner-nod-1210` 规则的 `disable`）在分层合并前先从项目规则的 `primary`/`overflow`/`add`/`prefer` 中剔除并写 `warnings`，分层后再复查。全局规则彼此之间保持独立派工的「后一条显式规则可覆盖前一条普通 disable」语义；硬规则 `disable` 不被普通规则覆盖。
-6. **7 种双机选机纯函数固定样例**：逐一断言 `route_host` 的 `decision` / `recommended_host` / `route_reason` 与 `mac_high` 的 `pause_reason` 前缀，以及续派钉住离线笔记本不换机。
+6. **待切换配置阈值校验与 7 种双机选机固定样例**：强制校验 `laptop_cpu_pct` / `laptop_mem_pct` / `mac_cpu_pct` / `mac_mem_pct` 均在 **`(0, 100]`**，`max_slots >= 1`，`stale_after_s > 0`（如 `mac_cpu_pct=101`、`max_slots=0` 一律拒绝）。固定样例按**待切换 `dispatch-config.json` 的实际合并阈值**构造边界负载数据并调用 `route_host(config=待切换配置)`，断言 `decision` / `recommended_host` / `route_reason`、阈值触发行为与 `mac_high` 的 `pause_reason` 前缀，以及续派钉住离线笔记本不换机。
 
-**热切换原子性**：候选策略在局部变量里完整构造为冻结的 `PolicySnapshot`（含 `policy_version`、`routing`、`owner_rules`、`project_rules`、`config`），自检全过后在锁内做一次引用替换。每次 `advise` 只读取一次 `self.refresh()` 的返回引用并贯穿整次计算，**单次请求内绝不混用两版**。
+**热切换原子性**：候选策略在局部变量里完整构造为冻结的 `PolicySnapshot`（含 `policy_version`、`routing`、`owner_rules`、`project_rules`、`config`），自检全过后**严格在 `self._lock` 内**做一次引用替换；`refresh_with_status()` 在同一锁内原子返回 `(snapshot, error)`，避免外部分别读字段造成错配。每次 `advise` 只读取一次返回的引用并贯穿整次计算，旧快照对象不被原地修改，**单次请求内绝不混用两版**。
 
-- **自检失败且已有旧版**：保留上一个已验证版本，正常按旧版给建议，`warnings` 明确写明「热更新自检失败，已保留上一已验证版本」及原因；`policy_version` 仍为旧版 SHA/指纹。确定性的损坏 commit/指纹会按失败 token 缓存（避免每单重复解析坏版本拖爆 500ms），一旦 HEAD/指纹再次变化立即重试；git 超时等瞬时错误不缓存失败 token，下一单立即重试。
+- **自检失败且已有旧版**：保留上一个已验证版本，正常按旧版给建议，`warnings` 明确写明「热更新自检失败，已保留上一已验证版本」及原因；`policy_version` 仍为旧版 SHA/指纹。**只有确定性内容/自检失败**（`SelfCheckError`：JSON 语法/编码、结构/引用/日期/阈值自检失败，以及经 `git cat-file -e` 确认已提交树缺失必需文件）才按失败 token 缓存（避免每单重复解析坏版本拖爆 500ms），一旦 HEAD/指纹再次变化立即重试。**任何 `git show` 超时（`TimeoutExpired`）、IO 异常、预算超时、临时仓库错误或快照防撕裂拒绝都属于瞬时错误，绝不把该 SHA 标死缓存**——下一请求即使 SHA 不变也立即重试拉取（若首次加载就遇到瞬时超时，下一单无需新提交即可恢复）。
 - **首次加载就自检失败（从未成功过）**：进入**告警暂停态**——`decision="pause"`、`pause_reason` 说明策略自检失败告警暂停、`policy_version="unverified"`、`ranked=[]`、`warnings` 给出告警。之后只要提交了合法策略，下一单自动自检通过并切到新版恢复。
 
 ## 选人、评审、缺口与提示语义
@@ -93,6 +94,7 @@ U2 宿主只放行 `DISPATCH_PATHS` 中的绝对路径变量（`ANPAI_DISPATCH_C
 1. 精确匹配 `(model, effort)`（模型大小写不敏感；思考档支持英文 `low/medium/high/xhigh/max` 与中文 `低/中/高/更高/最高` 等价换算；策略执行者未声明 `effort` 时直接按模型匹配）。
 2. 次优按 `model` 匹配（在 `reason` 注明思考档差异）。
 
+- **执行者级 `disable` 只禁被点名执行者，不误杀同模型同伴**：`disable` 列表是执行者名（先经 `executor_aliases` 归一），只从执行者顺序中移除该执行者；不再把「被禁执行者的 `model`」扩展为整模型封禁。因此共享同一 `model`（如 `gpt-6.2-sol`）但未在 `disable` 中的另一执行者（如 `codex-jwipc-sol-review` 对被禁的 `codex-sol-high-review`）仍会进入 `ordered_names` 并正常映射到对应员工（精确 `(model, effort)` 优先区分档位）。只有**模型级硬禁令**（`forbidden_model_patterns` / `opus` / `model_aliases` 归一后命中）才按模型封禁所有同名候选员工。
 - `attempted` 中出现的 `bot_id` 视为本次已尝试过，跳过不再排入。
 - 策略排入候选且通过禁令筛选的执行者，若本机 `candidates` 中没有对应 `model`（且非冷却跳过），**绝不放进 `ranked`**，写入 `unregistered_models`：`{model, executor_name, role, reason}`，`reason` 形如 `派工推荐了未登记模型 <model>，请先登记对应员工`。若该 `model` 在 `candidates` 中已登记、只是对应员工已排在 `ranked` 前位或已在 `attempted` 中，则不误报为「未登记模型」。被 `opus` 或规则 `disable` 排除的执行者不是候选，同样不会误报成「未登记模型」。
 - 若映射后 `ranked` 非空：`decision` 取首选员工路由的结果（首选可派为 `allow`）。若 `ranked` 为空（全部推荐模型未登记、或全部被尝试/冷却/规则排除）：`decision="pause"` 并写明原因——与「有合格备选标明选了谁，没有则暂停本单」一致。
@@ -103,7 +105,7 @@ U2 宿主只放行 `DISPATCH_PATHS` 中的绝对路径变量（`ANPAI_DISPATCH_C
 - `review_author` 为 `{role, model, vendor}`。按 `routing.json.review_author_rules` **文件键顺序取第一条命中**：`role:<role>` 匹配作者角色、`vendor:<vendor>` 匹配作者厂商、其他键按作者模型名精确匹配。厂商识别顺序与独立派工一致：显式 `vendor`（支持 `openai→gpt` 等常见别名归一）→ 模型前缀（去掉网关前缀后识别 `gpt`/`claude`/`gemini`/`grok`/`kimi`/`glm`/`minimax`/`deepseek`/`meta`）→ 单厂商命令行。
 - 命中的指定评审者（`invited`）若未冷却、未被全局/项目 `disable`、非 `opus`、`roles_only` 允许，提到第一位（即使它在 `author_rule_only` / `last_resort` 中）。
 - 其余候选在策略顺序基础上稳定分组：**不同厂商候选 → 厂商未知候选 → 同厂商候选**，同档内非 `last_resort` 优先于 `last_resort`。多个作者规则命中不同评审者时取表序第一条。
-- **同厂商退回告警**：最终 `ranked` 首选与作者同厂商（或同模型）时，在 `warnings` 写入明确原因（规则指定同厂商、跨厂商模型未在本机登记、跨厂商候选已尝试/冷却/被禁用或策略无跨厂商候选等），文案同时包含「同厂商」「同一家」便于检索。
+- **同厂商退回告警（普通与点名分支都覆盖）**：最终 `ranked` 首选与作者同厂商（或同模型）时，在 `warnings` 写入明确原因。非点名分支原因如：规则指定同厂商、跨厂商模型未在本机登记、跨厂商候选已尝试/冷却/被禁用或策略无跨厂商候选；**点名分支（`pinned_executor`）若指定了与作者同厂商的评审者，也明确告警原因**（点名保留指定员工、未自动改派跨厂商），文案同时包含「同厂商」「同一家」「原因」便于检索。
 
 ### 观察期打回提示
 
@@ -125,7 +127,12 @@ U2 宿主只放行 `DISPATCH_PATHS` 中的绝对路径变量（`ANPAI_DISPATCH_C
 | `resume_pinned` | `pinned_host` / `pinned_executor` 指定原机（`host` 非空） | 原机 `mac` 或 `laptop` | `resume_pinned`（原 Mac 超线落 `mac_high`） | 钉回原机，绝不换机；原笔记本离线/超时/缺样时 `decision="pause"` 且 `recommended_host` 仍为 `laptop` |
 | `metrics_unavailable` | 采样整体不可用、或笔记本无有效样本（非明确离线） | 不自动选 `laptop`，回落 `mac` | `metrics_unavailable` | Mac 有有效健康样本则 `allow` 建议本机；**Mac 样本也缺失/不可信时 `pause`，`pause_reason` 提示「无法核实负载」** |
 
-通过 `PolicyAdapter.advise` 时，`pinned_executor` 只排被钉住的 `bot_id`（不自动换员工）；若该员工不在 `candidates` 或命中硬禁令，返回 `pause` 且 `ranked=[]`。每名候选的 `recommended_host` 与 `route_reason` 独立按其是否 `macos_only` 计算，整体 `decision` / `pause_reason` 取首选员工的路由结果。
+通过 `PolicyAdapter.advise` 时，`pinned_executor` 只排被钉住的 `bot_id`（不自动换员工），**绝不绕过角色准入、硬禁令或禁用规则**：
+
+- **角色准入**：与 `_recommend` 共用同一准入判定。角色不在 `routing.roles` 准入范围内、被显式关闭（`enabled=false` / `closed=true` / `disabled=true`）、或准入名单（含替换后的 `primary`/`overflow`）为空或全部命中 `disable`/`roles_only` 等限制（如 `ops` 关闭）时，无论普通请求还是点名都返回 `pause`（`ranked=[]`）。点名执行者自身的 `roles_only`、角色 `capability_tier`、代码角色 `can_run_commands=false` 不符时同样 `pause`。
+- **模型/argv 硬禁令与大小写/别名归一**：模型比较统一 `strip().lower()` 并应用 `model_aliases`（`routing.json` 或 `dispatch-config.json` 中的「别名模型 → 规范模型」映射），执行者别名经 `executor_aliases` 归一。点名候选自身的 `model` 命中模型级禁令（`opus` 等），或其对应策略执行者声明普通模型但 `argv`（`--model`/`--model=`/`-m`/`-m=`）指定了 `opus` 时，`pause` 且 `ranked=[]`。
+- **`disable` 与尝试记录**：无覆盖原因字段（契约不含 `override_reason`）时，点名命中 `hard: true` 全局规则 `disable`，或匹配到的策略执行者全部命中当前生效 `disable`（按大小写/别名/模型精确匹配候选代表的具体执行者，不误杀共享同模型的合法执行者），或在 `attempted` 中，均返回 `pause` 且 `ranked=[]`。
+- 若员工不在 `candidates` 中也返回 `pause`、`ranked=[]`。通过上述准入检查后，每名候选的 `recommended_host` 与 `route_reason` 独立按其是否 `macos_only` 计算，整体 `decision` / `pause_reason` 取首选员工的路由结果；评审模式下点名同厂商评审者仍输出同厂商 `warnings` 告警。
 
 ## 模块级 Python API（便于单测与集成）
 

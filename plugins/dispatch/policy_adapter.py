@@ -8,6 +8,7 @@ Runtime constraints (checked by scripts/checks/deps.py):
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import copy
 import datetime as dt
 import hashlib
@@ -147,6 +148,14 @@ class SelfCheckError(PolicyError):
     """Policy structure or fixed self-check cases did not pass."""
 
 
+class _TransientLoadError(PolicyLoadError):
+    """Timeout, transient IO/git failure, or busy snapshot dir: never cached by token."""
+
+
+class _GitObjectMissingError(PolicyLoadError):
+    """Required policy path verified absent from the immutable commit tree."""
+
+
 # ---------------------------------------------------------------------------
 # Small pure helpers
 # ---------------------------------------------------------------------------
@@ -241,25 +250,65 @@ def _executor_vendor(spec: Mapping[str, Any] | None) -> str:
 
 
 def _spec_model_texts(spec: Mapping[str, Any]) -> list[str]:
+    """Model values declared on spec.model or argv (--model/--model=/-m/-m=)."""
     values = [str(spec.get("model") or "")]
     argv = spec.get("argv")
     if isinstance(argv, list):
         tokens = [str(item) for item in argv]
         for index, token in enumerate(tokens):
-            if token == "--model" and index + 1 < len(tokens):
+            if token in ("--model", "-m") and index + 1 < len(tokens) and not tokens[index + 1].startswith("-"):
                 values.append(tokens[index + 1])
             elif token.startswith("--model="):
                 values.append(token.split("=", 1)[1])
+            elif token.startswith("-m="):
+                values.append(token[3:])
     return [v for v in values if v]
 
 
+def _norm_model(model: Any, model_aliases: Mapping[str, str] | None = None) -> str:
+    text = str(model or "").strip().lower()
+    aliases = model_aliases or {}
+    seen = {text}
+    while text in aliases:
+        target = str(aliases[text]).strip().lower()
+        if not target or target in seen:
+            break
+        seen.add(target)
+        text = target
+    return text
+
+
 def _is_forbidden_model(model: Any, patterns: tuple[str, ...] = ("opus",)) -> bool:
-    text = str(model or "").lower()
-    return any(p and p in text for p in patterns)
+    text = str(model or "").strip().lower()
+    return any(p and str(p).strip().lower() in text for p in patterns)
 
 
-def _is_opus_spec(spec: Mapping[str, Any], patterns: tuple[str, ...] = ("opus",)) -> bool:
-    return any(_is_forbidden_model(value, patterns) for value in _spec_model_texts(spec))
+def _model_banned(model: Any, patterns: tuple[str, ...], model_aliases: Mapping[str, str] | None = None) -> bool:
+    raw = str(model or "").strip().lower()
+    canonical = _norm_model(raw, model_aliases)
+    return _is_forbidden_model(raw, patterns) or (
+        canonical != raw and _is_forbidden_model(canonical, patterns)
+    )
+
+
+def _is_opus_spec(spec: Mapping[str, Any], patterns: tuple[str, ...] = ("opus",),
+                  model_aliases: Mapping[str, str] | None = None) -> bool:
+    return any(_model_banned(value, patterns, model_aliases) for value in _spec_model_texts(spec))
+
+
+def _validate_model_aliases(raw: Any, label: str) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise SelfCheckError(f"{label} 必须是对象（别名模型 → 规范模型）")
+    out: dict[str, str] = {}
+    for key, value in raw.items():
+        if isinstance(key, str) and key.startswith("_"):
+            continue
+        if not _is_nonempty_str(key) or not _is_nonempty_str(value):
+            raise SelfCheckError(f"{label} 的别名和目标模型都必须是非空字符串")
+        out[key.strip().lower()] = value.strip().lower()
+    return out
 
 
 def _effort_key(value: Any) -> str:
@@ -272,10 +321,6 @@ def _capability_tier(spec: Mapping[str, Any]) -> str | None:
     if tier in ("frontier", "balanced", "economy"):
         return tier
     return CAPABILITY_TIERS.get(spec.get("model"))
-
-
-def _model_eq(left: Any, right: Any) -> bool:
-    return str(left or "").strip().lower() == str(right or "").strip().lower()
 
 
 def _resolve_role_name(role: str, roles: Mapping[str, Any]) -> str:
@@ -564,9 +609,17 @@ def _merge_routing_config(config: Mapping[str, Any] | None) -> dict:
             if not isinstance(value, bool):
                 raise SelfCheckError("config.routing.enabled 必须是布尔值")
             merged_routing[key] = value
-        elif key in ROUTING_NUMERIC_KEYS:
+        elif key in ("laptop_cpu_pct", "laptop_mem_pct", "mac_cpu_pct", "mac_mem_pct"):
+            if not _is_number(value) or not 0 < value <= 100:
+                raise SelfCheckError(f"config.routing.{key} 必须在 (0, 100] 范围内，当前为 {value!r}")
+            merged_routing[key] = value
+        elif key == "max_slots":
+            if not _is_number(value) or value < 1:
+                raise SelfCheckError(f"config.routing.max_slots 必须 >= 1，当前为 {value!r}")
+            merged_routing[key] = value
+        elif key in ("stale_after_s", "avg_window_s"):
             if not _is_number(value) or value <= 0:
-                raise SelfCheckError(f"config.routing.{key} 必须是正数")
+                raise SelfCheckError(f"config.routing.{key} 必须 > 0，当前为 {value!r}")
             merged_routing[key] = value
         else:
             merged_routing[key] = copy.deepcopy(value)
@@ -584,6 +637,7 @@ def _merge_routing_config(config: Mapping[str, Any] | None) -> dict:
     merged = copy.deepcopy(dict(raw))
     merged["routing"] = merged_routing
     merged["forbidden_model_patterns"] = patterns
+    merged["model_aliases"] = _validate_model_aliases(raw.get("model_aliases"), "config.model_aliases")
     return merged
 
 
@@ -615,6 +669,9 @@ def validate_policy(routing: Any, owner_rules: Any, project_rules: Any,
         if "cooldown_group" in spec and spec["cooldown_group"] is not None \
                 and not _is_nonempty_str(spec["cooldown_group"]):
             raise SelfCheckError(f"执行者 {name} 的 cooldown_group 必须是非空字符串")
+        if "argv" in spec and spec["argv"] is not None:
+            if not isinstance(spec["argv"], list) or any(not isinstance(t, str) for t in spec["argv"]):
+                raise SelfCheckError(f"执行者 {name} 的 argv 必须是字符串数组")
 
     aliases = _validate_aliases(routing)
     norm_routing = copy.deepcopy(dict(routing))
@@ -695,6 +752,8 @@ def validate_policy(routing: Any, owner_rules: Any, project_rules: Any,
         norm_projects[key] = norm_entry
 
     merged_config = _merge_routing_config(config)
+    routing_aliases = _validate_model_aliases(routing.get("model_aliases"), "routing.json model_aliases")
+    merged_config["model_aliases"] = {**routing_aliases, **merged_config.get("model_aliases", {})}
     return (
         norm_routing,
         {"rules": global_rules},
@@ -967,7 +1026,9 @@ def _protected_global_bans(global_rules: list[dict]) -> set[str]:
 def _recommend(routing: Mapping[str, Any], owner_rules: Mapping[str, Any],
                project_rules: Mapping[str, Any], *, role: str, project_key: str | None,
                at: dt.datetime, mode: str, review_author: Mapping[str, Any] | None,
-               cooling_names: set[str], patterns: tuple[str, ...]) -> tuple[list[str], dict]:
+               cooling_names: set[str], patterns: tuple[str, ...],
+               model_aliases: Mapping[str, str] | None = None) -> tuple[list[str], dict]:
+    model_aliases = model_aliases or {}
     roles = routing["roles"]
     executors = routing["executors"]
     resolved_role = _resolve_role_name(role, roles)
@@ -979,6 +1040,9 @@ def _recommend(routing: Mapping[str, Any], owner_rules: Mapping[str, Any],
 
     info: dict[str, Any] = {
         "resolved_role": resolved_role,
+        "role_known": resolved_role in roles,
+        "role_admission_open": False,
+        "role_admission_reason": "",
         "is_review": is_review,
         "author_vendor": author_vendor,
         "invited": "",
@@ -988,7 +1052,9 @@ def _recommend(routing: Mapping[str, Any], owner_rules: Mapping[str, Any],
         "cooldowns": [],
     }
     if resolved_role not in roles:
-        info["warnings"].append(f"角色 {role} 未在 routing.json 的 roles 中定义，插件无法按角色给出候选")
+        reason = f"角色 {role} 未在 routing.json 的 roles 准入范围内"
+        info["role_admission_reason"] = reason
+        info["warnings"].append(reason + "，插件无法给出候选")
         return [], info
 
     invited = ""
@@ -1017,7 +1083,7 @@ def _recommend(routing: Mapping[str, Any], owner_rules: Mapping[str, Any],
     held_set = set(held_list)
     last_resort_list = list(role_cfg.get("last_resort") or [])
 
-    opus_names = {n for n, spec in executors.items() if _is_opus_spec(spec, patterns)}
+    opus_names = {n for n, spec in executors.items() if _is_opus_spec(spec, patterns, model_aliases)}
     protected_for_project = protected_global | opus_names
     filtered_project_rules: list[dict] = []
     for rule in project_active:
@@ -1042,13 +1108,14 @@ def _recommend(routing: Mapping[str, Any], owner_rules: Mapping[str, Any],
     active_project_disable = {n for r in filtered_project_rules for n in (r.get("disable") or [])}
     all_disable = protected_global | active_project_disable
 
-    def base_eligible(name: str) -> bool:
+    def spec_admits_role(name: str) -> bool:
+        """Role/definition admission independent of cooling, attempt history, or rotation."""
         spec = executors.get(name)
         if spec is None:
             return False
-        if name in protected_global or name in cooling_names:
+        if name in protected_global or name in active_project_disable:
             return False
-        if _is_opus_spec(spec, patterns):
+        if _is_opus_spec(spec, patterns, model_aliases):
             return False
         if not _roles_only_ok(name, spec, resolved_role):
             return False
@@ -1057,6 +1124,41 @@ def _recommend(routing: Mapping[str, Any], owner_rules: Mapping[str, Any],
         if resolved_role in ("code", "code-hard") and spec.get("can_run_commands") is False:
             return False
         return True
+
+    def base_eligible(name: str) -> bool:
+        return name not in cooling_names and spec_admits_role(name)
+
+    final_selected = layers[-1][0] if layers else role_cfg
+    raw_admission_pool = _dedup(
+        list(final_selected.get("primary") or []) + list(final_selected.get("overflow") or [])
+    )
+    if not raw_admission_pool:
+        raw_admission_pool = list(last_resort_list)
+    admission_pool = [n for n in raw_admission_pool if spec_admits_role(n)]
+    role_closed_flag = bool(
+        role_cfg.get("enabled") is False or role_cfg.get("closed") is True
+        or role_cfg.get("disabled") is True
+    )
+    if role_closed_flag:
+        info["role_admission_open"] = False
+        info["role_admission_reason"] = f"角色 {role} 已被策略显式关闭（enabled=false/closed），点名与自动派工均暂停"
+    elif not admission_pool:
+        info["role_admission_open"] = False
+        info["role_admission_reason"] = (
+            f"角色 {role} 的策略准入名单为空或全部命中禁用/角色限制，角色已关闭，点名也不放行"
+        )
+    else:
+        info["role_admission_open"] = True
+        info["role_admission_reason"] = ""
+    if not info["role_admission_open"]:
+        # Normal path and pinned path share the exact same role-admission gate.
+        info["protected_global_bans"] = protected_global
+        info["active_disable_names"] = all_disable
+        info["hard_disable_names"] = {
+            n for r in global_active if _is_hard_rule(r) for n in (r.get("disable") or [])
+        }
+        info["active_rule_ids"] = [r["id"] for r in global_active] + [r["id"] for r in project_active]
+        return [], info
 
     result = [n for n in result
               if base_eligible(n)
@@ -1095,6 +1197,9 @@ def _recommend(routing: Mapping[str, Any], owner_rules: Mapping[str, Any],
 
     info["protected_global_bans"] = protected_global
     info["active_disable_names"] = all_disable
+    info["hard_disable_names"] = {
+        n for r in global_active if _is_hard_rule(r) for n in (r.get("disable") or [])
+    }
     info["active_rule_ids"] = [r["id"] for r in global_active] + [r["id"] for r in project_active]
     return result, info
 
@@ -1113,6 +1218,7 @@ def recommend_executors(routing: Mapping[str, Any], owner_rules: Mapping[str, An
     names, _ = _recommend(
         norm_r, norm_o, norm_p, role=role, project_key=project_key, at=at_dt,
         mode=mode, review_author=review_author, cooling_names=cooling_names, patterns=patterns,
+        model_aliases=merged_c.get("model_aliases") or {},
     )
     return names
 
@@ -1370,12 +1476,16 @@ def self_check(routing: Any, owner_rules: Any = None, project_rules: Any = None,
         owner_rules = bundle["owner_rules"]
         project_rules = bundle.get("project_rules", {"projects": {}})
         config = bundle.get("config", config)
-    problems: list[str] = []
     try:
         norm_r, norm_o, norm_p, merged_c = validate_policy(routing, owner_rules, project_rules, config)
     except Exception as exc:  # validation error is a self-check failure, never a crash
         return [f"策略结构/引用/日期自检失败：{str(exc)[:240]}"]
+    return _fixed_sample_checks(norm_r, norm_o, norm_p, merged_c)
 
+
+def _fixed_sample_checks(norm_r: dict, norm_o: dict, norm_p: dict, merged_c: dict) -> list[str]:
+    """Fixed sample checks on an ALREADY validated, normalized policy bundle."""
+    problems: list[str] = []
     fixed_at = dt.datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
 
     # 1) Date and timezone rules: closed calendar day + [since, until) instants.
@@ -1440,6 +1550,23 @@ def self_check(routing: Any, owner_rules: Any = None, project_rules: Any = None,
         _check("probe-opus" not in got and "probe-safe" in got, problems,
                "模型级 Opus 硬禁令被普通/项目规则放开")
 
+        # Hidden Opus via argv flags (--model / --model= / -m / -m=) must also be caught.
+        for hidden_argv in (
+            ["run", "--model", "claude-opus-hidden"], ["run", "--model=claude-opus-hidden"],
+            ["run", "-m", "claude-opus-hidden"], ["run", "-m=claude-opus-hidden"],
+        ):
+            hp_routing = {
+                "roles": {"code": {"strategy": "fallback", "primary": ["hp-opus", "hp-safe"], "overflow": []}},
+                "executors": {
+                    "hp-opus": {"model": "looks-normal", "argv": hidden_argv},
+                    "hp-safe": {"model": "deepseek-safe", "argv": ["run", "-m", "deepseek-safe"]},
+                },
+            }
+            hp_got = recommend_executors(hp_routing, {"rules": []}, {"projects": {}}, {},
+                                         role="code", at=fixed_at)
+            _check("hp-opus" not in hp_got and "hp-safe" in hp_got, problems,
+                   f"argv 隐藏 Opus 未被拦截：{hidden_argv}")
+
         real_opus = [n for n, spec in norm_r["executors"].items() if _is_opus_spec(spec, patterns)]
         if real_opus:
             real_probe_owner = {"rules": [{
@@ -1454,7 +1581,7 @@ def self_check(routing: Any, owner_rules: Any = None, project_rules: Any = None,
             got_real = _recommend(
                 norm_r, real_probe_norm_o, norm_p, role="code", project_key=None,
                 at=fixed_at, mode="normal", review_author=None, cooling_names=set(),
-                patterns=patterns,
+                patterns=patterns, model_aliases=merged_c.get("model_aliases") or {},
             )[0]
             leaked = [n for n in real_opus if n in got_real]
             _check(not leaked, problems, f"策略内 Opus 执行者被普通规则拉进自动候选：{leaked}")
@@ -1485,13 +1612,31 @@ def self_check(routing: Any, owner_rules: Any = None, project_rules: Any = None,
     except Exception as exc:
         problems.append(f"全局禁令防绕过固定样例自检异常：{str(exc)[:160]}")
 
-    # 4) Seven fixed dual-host routing scenarios through the pure function.
-    healthy_mac = {"cpu_pct": 30, "mem_pct": 40, "samples": 6, "age_s": 5,
+    # 4) Threshold range validation + seven scenarios using the PENDING config values.
+    try:
+        rcfg = merged_c["routing"]
+        for k in ("laptop_cpu_pct", "laptop_mem_pct", "mac_cpu_pct", "mac_mem_pct"):
+            _check(_is_number(rcfg.get(k)) and 0 < rcfg[k] <= 100, problems,
+                   f"自检配置阈值越界：routing.{k} 必须在 (0, 100] 内")
+        _check(_is_number(rcfg.get("max_slots")) and rcfg["max_slots"] >= 1, problems,
+               "自检配置阈值越界：routing.max_slots 必须 >= 1")
+        _check(_is_number(rcfg.get("stale_after_s")) and rcfg["stale_after_s"] > 0, problems,
+               "自检配置阈值越界：routing.stale_after_s 必须 > 0")
+    except Exception as exc:
+        problems.append(f"配置阈值自检异常：{str(exc)[:120]}")
+        return problems[:64]
+
+    l_cpu = float(rcfg["laptop_cpu_pct"])
+    l_mem = float(rcfg["laptop_mem_pct"])
+    m_cpu = float(rcfg["mac_cpu_pct"])
+    m_mem = float(rcfg["mac_mem_pct"])
+    stale = float(rcfg["stale_after_s"])
+    healthy_mac = {"cpu_pct": m_cpu * 0.5, "mem_pct": m_mem * 0.5, "samples": 6, "age_s": stale * 0.5,
                    "net_ok": True, "slots_used": 0, "slots_max": 3}
-    healthy_laptop = {"cpu_pct": 25, "mem_pct": 35, "samples": 6, "age_s": 5,
-                      "net_ok": True, "slots_used": 1, "slots_max": 3}
-    high_laptop = dict(healthy_laptop, cpu_pct=90)
-    high_mac = dict(healthy_mac, cpu_pct=85)
+    healthy_laptop = {"cpu_pct": l_cpu * 0.5, "mem_pct": l_mem * 0.5, "samples": 6, "age_s": stale * 0.5,
+                      "net_ok": True, "slots_used": 0, "slots_max": 3}
+    high_laptop = dict(healthy_laptop, cpu_pct=l_cpu)
+    high_mac = dict(healthy_mac, cpu_pct=m_cpu)
     offline_laptop = dict(healthy_laptop, net_ok=False)
     route_cases = [
         ("default_laptop", dict(mac=healthy_mac, laptop=healthy_laptop),
@@ -1511,19 +1656,20 @@ def self_check(routing: Any, owner_rules: Any = None, project_rules: Any = None,
     ]
     for label, kwargs, exp_decision, exp_host, exp_reason in route_cases:
         try:
-            r = route_host(**kwargs)
+            r = route_host(config=merged_c, **kwargs)
             _check(r.decision == exp_decision and r.recommended_host == exp_host
                    and r.route_reason == exp_reason, problems,
-                   f"7 场景选机自检失败：{label} → {r.to_dict()}")
+                   f"7 场景选机自检失败（使用待切换配置）：{label} → {r.to_dict()}")
             if label == "mac_high":
                 _check(bool(r.pause_reason and r.pause_reason.startswith("Mac 负载超线")), problems,
                        "mac_high 暂停原因格式不正确")
         except Exception as exc:
             problems.append(f"7 场景选机自检异常（{label}）：{str(exc)[:120]}")
 
-    # Pinned offline laptop must never drift to Mac.
+    # Pinned offline laptop must never drift to Mac (using pending thresholds too).
     try:
-        rp = route_host(dict(mac=healthy_mac, laptop=offline_laptop), pinned_host="laptop")
+        rp = route_host(dict(mac=healthy_mac, laptop=offline_laptop),
+                        pinned_host="laptop", config=merged_c)
         _check(rp.decision == "pause" and rp.recommended_host == "laptop", problems,
                "续派钉回原笔记本离线时发生静默换机")
     except Exception as exc:
@@ -1560,7 +1706,7 @@ class PolicyAdapter:
                  ref: str | None = None, snapshot_dir: str | os.PathLike | None = None,
                  *, policy_dir: str | os.PathLike | None = None,
                  source_dir: str | os.PathLike | None = None,
-                 env: Mapping[str, str] | None = None, git_budget_s: float = 0.35):
+                 env: Mapping[str, str] | None = None, git_budget_s: float = 0.38):
         environ = env if env is not None else os.environ
         snap_arg = snapshot_dir if snapshot_dir is not None else (
             policy_dir if policy_dir is not None else source_dir
@@ -1578,34 +1724,28 @@ class PolicyAdapter:
                 repo_arg = repo_env
             elif bridge_env:
                 # Bridge for PluginHost(plugin_env=...): U2 only forwards absolute
-                # ANPAI_DISPATCH_*_PATH variables. Accept a git repo root, a policy
-                # subdirectory, a snapshot directory, or a routing.json path.
+                # ANPAI_DISPATCH_*_PATH variables. Never inspect worktree policy JSON
+                # files to choose source or subdir: only git metadata / path type here;
+                # git subdir is resolved from the committed tree via git cat-file.
                 bp = Path(bridge_env).expanduser()
                 if bp.is_file():
                     snap_arg = str(bp.parent)
                 elif (bp / ".git").exists() or (bp / "HEAD").is_file():
                     repo_arg = str(bp)
-                elif (bp / "routing.json").is_file():
-                    snap_arg = str(bp)
-                elif not subdir_explicit and (bp / DEFAULT_SUBDIR / "routing.json").is_file():
-                    snap_arg = str(bp / DEFAULT_SUBDIR)
                 else:
-                    repo_arg = str(bp)
+                    snap_arg = str(bp / subdir_arg) if subdir_explicit and subdir_arg else str(bp)
         self.repo = Path(repo_arg).expanduser() if repo_arg else None
         self.snapshot_dir = Path(snap_arg).expanduser() if snap_arg is not None else None
+        self._subdir_explicit = subdir_explicit
         if subdir_arg == "" and subdir_explicit:
             self.subdir = ""
         else:
             self.subdir = _clean_subdir(subdir_arg or DEFAULT_SUBDIR)
-        if self.repo is not None and not subdir_explicit and self.subdir == DEFAULT_SUBDIR:
-            # Allow POLICY_PATH to point straight at a repo's root-level policy dir.
-            if not (self.repo / self.subdir / "routing.json").exists() \
-                    and (self.repo / "routing.json").is_file():
-                self.subdir = ""
         self.ref = _clean_ref(ref or environ.get("ANPAI_DISPATCH_POLICY_REF") or DEFAULT_REF)
         self.git_budget_s = max(0.05, float(git_budget_s))
 
         self._lock = threading.RLock()
+        self._subdir_cache: dict[str, str] = {}
         self._snapshot: PolicySnapshot | None = None
         self._last_attempt_token: str | None = None
         self._last_attempt_ok = True
@@ -1630,7 +1770,7 @@ class PolicyAdapter:
     def _run_git(self, args: list[str], deadline: float) -> bytes:
         remaining = deadline - time.monotonic()
         if remaining <= 0.01:
-            raise PolicyLoadError("读取 git 策略超出单次时间预算")
+            raise _TransientLoadError("读取 git 策略超出单次时间预算（下次请求重试）")
         try:
             proc = subprocess.run(
                 ["git", "-C", str(self.repo), *args],
@@ -1642,30 +1782,77 @@ class PolicyAdapter:
                 check=False,
             )
         except (OSError, subprocess.SubprocessError) as exc:
-            raise PolicyLoadError(f"git 只读命令执行失败：{type(exc).__name__}") from exc
+            raise _TransientLoadError(f"git 只读命令执行异常：{type(exc).__name__}") from exc
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", errors="replace").strip()
             raise PolicyLoadError(err[:200] or f"git {args[0]} 返回非零退出码")
         return proc.stdout
 
+    def _git_tree_path_exists(self, sha: str, relpath: str, deadline: float) -> bool:
+        """Check presence in the COMMITTED tree via `git cat-file -e <sha>:<path>`."""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.01:
+            raise _TransientLoadError("git cat-file 超出单次时间预算（下次请求重试）")
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(self.repo), "cat-file", "-e", f"{sha}:{relpath}"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=self._git_env(),
+                timeout=remaining,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise _TransientLoadError(f"git cat-file 执行异常：{type(exc).__name__}") from exc
+        if proc.returncode == 0:
+            return True
+        err = proc.stderr.decode("utf-8", errors="replace")
+        if "does not exist" in err or "exists on disk" in err or "Not a valid object name" in err:
+            return False
+        raise _TransientLoadError("git cat-file 未能确认路径状态（临时仓库/IO 错误，下次重试）")
+
+    def _effective_git_subdir(self, sha: str, deadline: float) -> str:
+        """Resolve subdir purely from commit <sha> tree objects (never worktree files)."""
+        if self._subdir_explicit:
+            return self.subdir
+        cached = self._subdir_cache.get(sha)
+        if cached is not None:
+            return cached
+        candidate = self.subdir or DEFAULT_SUBDIR
+        candidate_rel = f"{candidate}/routing.json" if candidate else "routing.json"
+        if self._git_tree_path_exists(sha, candidate_rel, deadline):
+            chosen = candidate
+        elif self._git_tree_path_exists(sha, "routing.json", deadline):
+            chosen = ""
+        else:
+            chosen = candidate
+        if len(self._subdir_cache) >= 16:
+            oldest = next(iter(self._subdir_cache))
+            del self._subdir_cache[oldest]
+        self._subdir_cache[sha] = chosen
+        return chosen
+
     def _git_head_sha(self, deadline: float) -> str:
         out = self._run_git(["rev-parse", self.ref], deadline).decode("ascii", errors="strict").strip()
         if not HEX_SHA_RE.match(out):
             raise PolicyLoadError("git rev-parse 返回的不是提交 SHA")
-        # Refuse refs that resolve to a non-commit object without peeling surprises:
-        # `git show <sha>:path>` only reads committed trees anyway.
         return out
 
-    def _git_file_bytes(self, sha: str, filename: str, deadline: float) -> bytes | None:
-        relpath = f"{self.subdir}/{filename}" if self.subdir else filename
+    def _git_file_bytes(self, sha: str, filename: str, subdir: str, deadline: float) -> bytes | None:
+        relpath = f"{subdir}/{filename}" if subdir else filename
         try:
             return self._run_git(["show", f"{sha}:{relpath}"], deadline)
+        except _TransientLoadError:
+            raise
         except PolicyLoadError as exc:
-            if filename not in REQUIRED_FILENAMES:
-                msg = str(exc)
-                if "does not exist" in msg or "exists on disk" in msg or "Not a valid object name" in msg:
-                    return None
-            raise PolicyLoadError(f"读取已提交策略文件 {filename} 失败：{exc}") from exc
+            exists = self._git_tree_path_exists(sha, relpath, deadline)
+            if not exists:
+                if filename in REQUIRED_FILENAMES:
+                    raise _GitObjectMissingError(f"已提交树中缺少必需策略文件 {filename}") from exc
+                return None
+            # Object exists in commit tree but blob read failed: treat as transient IO.
+            raise _TransientLoadError(f"已提交策略文件 {filename} 读取失败，下次请求重试") from exc
 
     def _snapshot_files_bytes(self) -> dict[str, bytes | None]:
         assert self.snapshot_dir is not None
@@ -1673,19 +1860,39 @@ class PolicyAdapter:
         for filename in POLICY_FILENAMES:
             path = self.snapshot_dir / filename
             try:
-                # Refuse non-regular surprises through simple file read size bound (<=8 MiB).
                 data = path.read_bytes()
             except FileNotFoundError:
                 if filename in REQUIRED_FILENAMES:
-                    raise PolicyLoadError(f"快照目录缺少必需文件 {filename}") from None
+                    raise _TransientLoadError(f"快照目录暂缺文件 {filename}（可能正在更新，下次重试）") from None
                 out[filename] = None
                 continue
             except OSError as exc:
-                raise PolicyLoadError(f"读取快照文件 {filename} 失败：{type(exc).__name__}") from exc
+                raise _TransientLoadError(f"读取快照文件 {filename} 失败：{type(exc).__name__}") from exc
             if len(data) > 8 * 1024 * 1024:
                 raise PolicyLoadError(f"快照文件 {filename} 过大")
             out[filename] = data
         return out
+
+    @staticmethod
+    def _snapshot_fingerprint(blobs: Mapping[str, bytes | None]) -> str:
+        hasher = hashlib.sha256()
+        for filename in POLICY_FILENAMES:
+            data = blobs.get(filename)
+            hasher.update(filename.encode("utf-8") + b"\0")
+            if data is None:
+                hasher.update(b"<absent>\0")
+            else:
+                hasher.update(hashlib.sha256(data).digest())
+        return hasher.hexdigest()
+
+    def _git_policy_blobs(self, sha: str, subdir: str, deadline: float) -> dict[str, bytes | None]:
+        """Fetch the four committed policy blobs in parallel within ONE shared deadline."""
+        with ThreadPoolExecutor(max_workers=len(POLICY_FILENAMES)) as pool:
+            futures = {
+                name: pool.submit(self._git_file_bytes, sha, name, subdir, deadline)
+                for name in POLICY_FILENAMES
+            }
+            return {name: futures[name].result() for name in POLICY_FILENAMES}
 
     @staticmethod
     def _build_snapshot(version: str, blobs: Mapping[str, bytes | None]) -> PolicySnapshot:
@@ -1698,91 +1905,100 @@ class PolicyAdapter:
             raise SelfCheckError(f"策略 JSON 解析失败：{str(exc)[:160]}") from exc
 
         norm_r, norm_o, norm_p, merged_c = validate_policy(routing_raw, owner_raw, project_raw, config_raw)
-        problems = self_check(norm_r, norm_o, norm_p, merged_c)
+        problems = _fixed_sample_checks(norm_r, norm_o, norm_p, merged_c)
         if problems:
             raise SelfCheckError("自检未通过：" + "；".join(problems[:3])[:360])
         return PolicySnapshot(version, norm_r, norm_o, norm_p, merged_c)
 
-    def refresh(self) -> PolicySnapshot | None:
-        """Check source HEAD/fingerprint and atomically install only verified policy.
+    def refresh_with_status(self) -> tuple[PolicySnapshot | None, str | None]:
+        """Under self._lock: check source, self-check candidate, atomically swap inside lock.
 
-        Returns the active verified snapshot (previous one on failed update, None if
-        no version has ever passed self-check). ``self.last_error`` carries the latest
-        reload failure reason (or None when the active version is current and clean).
+        Returns (active_verified_snapshot_or_None, reload_error_or_None) computed
+        together under the lock so callers never read mismatched pair fields.
+        Only deterministic content/self-check failures are cached by source token;
+        transient timeouts/IO/busy-snapshot errors leave no failed-token cache entry
+        and are retried on the next request while retaining the last verified tuple.
         """
         with self._lock:
             token: str | None = None
             try:
                 if self.snapshot_dir is not None:
-                    blobs = self._snapshot_files_bytes()
-                    hasher = hashlib.sha256()
-                    for filename in POLICY_FILENAMES:
-                        data = blobs.get(filename)
-                        hasher.update(filename.encode("utf-8") + b"\0")
-                        if data is None:
-                            hasher.update(b"<absent>\0")
-                        else:
-                            hasher.update(hashlib.sha256(data).digest())
-                    token = hasher.hexdigest()
+                    candidate: PolicySnapshot | None = None
+                    for _attempt in range(2):
+                        b1 = self._snapshot_files_bytes()
+                        b2 = self._snapshot_files_bytes()
+                        if b1 != b2:
+                            # Files are being replaced mid-read; never mix two reads.
+                            continue
+                        attempt_token = self._snapshot_fingerprint(b1)
+                        if self._snapshot is not None and self._snapshot.policy_version == attempt_token:
+                            self._last_attempt_token = attempt_token
+                            self._last_attempt_ok = True
+                            self._last_error = None
+                            self.last_error = None
+                            return self._snapshot, None
+                        if attempt_token == self._last_attempt_token and not self._last_attempt_ok:
+                            self.last_error = self._last_error
+                            return self._snapshot, self._last_error
+                        cand = self._build_snapshot(attempt_token, b1)
+                        # Re-verify on-disk bytes after parse + self-check: refuse torn mix.
+                        if self._snapshot_files_bytes() != b1:
+                            continue
+                        token = attempt_token
+                        candidate = cand
+                        break
+                    if candidate is None or token is None:
+                        raise _TransientLoadError(
+                            "快照目录文件在读取/自检期间持续变化，已拒绝混版并保留上一已验证版本"
+                        )
                 elif self.repo is not None:
                     deadline = time.monotonic() + self.git_budget_s
                     token = self._git_head_sha(deadline)
                     if self._snapshot is not None and self._snapshot.policy_version == token:
+                        self._last_attempt_token = token
+                        self._last_attempt_ok = True
                         self._last_error = None
                         self.last_error = None
-                        return self._snapshot
+                        return self._snapshot, None
                     if token == self._last_attempt_token and not self._last_attempt_ok:
+                        # Cached ONLY for deterministic content/self-check failure.
                         self.last_error = self._last_error
-                        return self._snapshot
-                    blobs = {name: self._git_file_bytes(token, name, deadline) for name in POLICY_FILENAMES}
+                        return self._snapshot, self._last_error
+                    subdir = self._effective_git_subdir(token, deadline)
+                    blobs = self._git_policy_blobs(token, subdir, deadline)
+                    candidate = self._build_snapshot(token, blobs)
                 else:
                     raise PolicyLoadError(
                         "未配置策略来源（请设置 ANPAI_DISPATCH_POLICY_REPO 或 ANPAI_DISPATCH_POLICY_DIR）"
                     )
-
-                if self._snapshot is not None and self._snapshot.policy_version == token:
-                    self._last_attempt_token = token
-                    self._last_attempt_ok = True
-                    self._last_error = None
-                    self.last_error = None
-                    return self._snapshot
-
-                if token == self._last_attempt_token and not self._last_attempt_ok:
-                    # Deterministic parse/self-check failure already recorded for this exact
-                    # commit/fingerprint. Do not burn 500ms budget re-parsing unchanged bad data.
-                    self.last_error = self._last_error
-                    return self._snapshot
-
-                candidate = self._build_snapshot(token, blobs)
-            except (PolicyError, ValueError, TypeError, KeyError, OSError, UnicodeError) as exc:
-                message = str(exc)[:360] or type(exc).__name__
+            except (SelfCheckError, _GitObjectMissingError) as exc:
+                message = (str(exc)[:360] or type(exc).__name__)
                 if token is not None:
                     self._last_attempt_token = token
                     self._last_attempt_ok = False
                     self._last_error = message
-                else:
-                    self._last_error = message
                 self.last_error = message
-                # Never overwrite self._snapshot with an unverified candidate.
-                return self._snapshot
+                # Retain previous verified snapshot untouched.
+                return self._snapshot, message
             except Exception as exc:
-                # Fail closed on unexpected parser bugs too: retain last verified version.
-                message = f"策略加载自检异常（{type(exc).__name__}）：{str(exc)[:200]}"
-                if token is not None:
-                    self._last_attempt_token = token
-                    self._last_attempt_ok = False
-                    self._last_error = message
+                # Transient timeout / IO / git / busy-snapshot or unexpected errors:
+                # never mark this SHA/fingerprint as failed-cached; next request retries.
+                message = str(exc)[:360] or type(exc).__name__
+                self._last_attempt_token = None
                 self.last_error = message
-                return self._snapshot
+                return self._snapshot, message
 
-        # Single reference swap under lock: readers either see the whole old tuple or
-        # the whole new tuple, never a mix of two policy versions within one request.
-        self._snapshot = candidate
-        self._last_attempt_token = token
-        self._last_attempt_ok = True
-        self._last_error = None
-        self.last_error = None
-        return candidate
+            # Atomic reference swap strictly inside self._lock.
+            self._snapshot = candidate
+            self._last_attempt_token = token
+            self._last_attempt_ok = True
+            self._last_error = None
+            self.last_error = None
+            return self._snapshot, None
+
+    def refresh(self) -> PolicySnapshot | None:
+        """Refresh and return the active verified snapshot (kept on failed update)."""
+        return self.refresh_with_status()[0]
 
     @property
     def policy_version(self) -> str:
@@ -1798,9 +2014,11 @@ class PolicyAdapter:
         Returns problem strings; ``[]`` means pass. If no version has ever been
         verified, returns a non-empty list describing the failure.
         """
-        snap = snapshot if snapshot is not None else self.refresh()
+        if snapshot is not None:
+            return self_check(snapshot)
+        snap, error = self.refresh_with_status()
         if snap is None:
-            return [self.last_error or "当前没有已通过自检的已验证策略版本"]
+            return [error or self.last_error or "当前没有已通过自检的已验证策略版本"]
         return self_check(snap)
 
     def advise(self, params: Mapping[str, Any], *, cooldowns: Any = None) -> dict:
@@ -1843,8 +2061,8 @@ class PolicyAdapter:
                 "建议先复盘根因或调整方案；观察期内仅提示，不改变候选排序、不阻断派工。"
             )[:512]
 
-        snap = self.refresh()  # Captured ONCE; used for the entire request below.
-        reload_error = self.last_error
+        # Captured ONCE atomically under lock; used for the entire request below.
+        snap, reload_error = self.refresh_with_status()
 
         if snap is None:
             warn_text = (
@@ -1860,6 +2078,7 @@ class PolicyAdapter:
             )
 
         patterns = tuple(snap.config.get("forbidden_model_patterns") or ["opus"])
+        model_aliases = snap.config.get("model_aliases") or {}
         aliases = snap.routing.get("executor_aliases") or {}
         cooling_names, cooldown_items = _cooldown_state(
             snap.routing["executors"], aliases, cooldowns, at_dt,
@@ -1869,7 +2088,7 @@ class PolicyAdapter:
             role=role, project_key=project_key if isinstance(project_key, str) or project_key is None else None,
             at=at_dt, mode=mode if isinstance(mode, str) else "normal",
             review_author=review_author if isinstance(review_author, Mapping) else None,
-            cooling_names=cooling_names, patterns=patterns,
+            cooling_names=cooling_names, patterns=patterns, model_aliases=model_aliases,
         )
         warnings: list[str] = list(info["warnings"])
         if reload_error:
@@ -1879,10 +2098,6 @@ class PolicyAdapter:
             )
 
         attempted_set = {str(item) for item in attempted if isinstance(item, str)}
-        disabled_models = {
-            str(snap.routing["executors"][n].get("model") or "")
-            for n in info.get("active_disable_names", set()) if n in snap.routing["executors"]
-        }
 
         # Build candidate pool once; bot_ids returned in ranked are strictly a subset
         # of input candidates with no duplicates (host contract guarantee).
@@ -1911,14 +2126,58 @@ class PolicyAdapter:
         unreg_keys: set[tuple[str, str]] = set()
         used_bot_ids: set[str] = set()
 
+        executors_map = snap.routing["executors"]
+        exec_name_lower = {n.lower(): n for n in executors_map}
+        alias_lower = {str(k).lower(): v for k, v in aliases.items()}
+
         def model_forbidden(candidate_model: str) -> bool:
-            return _is_forbidden_model(candidate_model, patterns)
+            return _model_banned(candidate_model, patterns, model_aliases)
+
+        def same_model(left: Any, right: Any) -> bool:
+            return _norm_model(left, model_aliases) == _norm_model(right, model_aliases)
+
+        def matched_policy_executors(candidate: Mapping[str, Any]) -> list[str]:
+            """Policy executors that this specific pinned candidate represents.
+
+            Normalizes case, model aliases and executor aliases. Narrows shared-model
+            candidates by bot_id identity first, then cli and effort where unambiguous.
+            """
+            bot_l = str(candidate.get("bot_id") or "").strip().lower()
+            if bot_l in exec_name_lower:
+                return [exec_name_lower[bot_l]]
+            if bot_l in alias_lower and alias_lower[bot_l] in executors_map:
+                return [alias_lower[bot_l]]
+            target_model = _norm_model(candidate.get("model"), model_aliases)
+            pool = [n for n, s in executors_map.items()
+                    if _norm_model(s.get("model"), model_aliases) == target_model]
+            cli = str(candidate.get("cli") or "").strip().lower().rsplit("/", 1)[-1]
+            if len(pool) > 1 and cli:
+                def cli_match(name: str) -> bool:
+                    s = executors_map[name]
+                    values: list[str] = []
+                    for key in ("cli", "kind"):
+                        if isinstance(s.get(key), str) and s[key].strip():
+                            values.append(s[key].strip().lower().rsplit("/", 1)[-1])
+                    argv = s.get("argv")
+                    if isinstance(argv, list) and argv and isinstance(argv[0], str):
+                        values.append(argv[0].strip().lower().rsplit("/", 1)[-1])
+                    return cli in values
+
+                cm = [n for n in pool if cli_match(n)]
+                if cm:
+                    pool = cm
+            if len(pool) > 1 and candidate.get("effort"):
+                target_eff = _effort_key(candidate["effort"])
+                strict_em = [n for n in pool if executors_map[n].get("effort")
+                             and _effort_key(executors_map[n]["effort"]) == target_eff]
+                if strict_em:
+                    pool = strict_em
+            return pool
 
         def spec_for_candidate(candidate: Mapping[str, Any]) -> Mapping[str, Any] | None:
-            m = str(candidate.get("model") or "")
-            for name, spec in snap.routing["executors"].items():
-                if _model_eq(spec.get("model"), m):
-                    return spec
+            pool = matched_policy_executors(candidate)
+            if pool:
+                return executors_map[pool[0]]
             return None
 
         def route_for(candidate: Mapping[str, Any], spec: Mapping[str, Any] | None, pin_host: Any):
@@ -1961,53 +2220,103 @@ class PolicyAdapter:
             pin_host_value = pinned_executor.get("host")
             pin_host = pin_host_value if pin_host_value in ("mac", "laptop") else "PINNED_FIELD"
             target_cand = next((c for c in input_pool if c["bot_id"] == pin_bot), None)
-            if target_cand is None:
+            if not info.get("role_admission_open"):
+                # 1) Role admission is never bypassed by pinned_executor.
+                decision = "pause"
+                pause_reason = info.get("role_admission_reason") or f"角色 {role_out} 未通过策略角色准入"
+                warnings.append(f"点名（pinned_executor）未绕过角色准入：{pause_reason}")
+            elif target_cand is None:
                 decision = "pause"
                 pause_reason = "续派/点名钉住的员工不在本次可用候选中，已暂停且不自动换人"
                 warnings.append("pinned_executor 指定的 bot_id 不在请求 candidates 内")
-            elif model_forbidden(target_cand["model"]) or target_cand["model"] in disabled_models \
-                    or target_cand["bot_id"] in attempted_set:
-                decision = "pause"
-                pause_reason = "续派/点名钉住的员工命中硬性禁令或不在可续派状态，已暂停且不自动换人"
             else:
-                spec = spec_for_candidate(target_cand)
-                route = route_for(target_cand, spec, pin_host)
-                if pin_host == "PINNED_FIELD" and route.decision == "allow":
-                    route = replace(route, route_reason="resume_pinned")
-                item = make_ranked_item(target_cand, spec, route, extra_note="续派/点名钉回原机原员工")
-                ranked.append(item)
-                used_bot_ids.add(item["bot_id"])
-                exec_vendor = _executor_vendor(spec) if spec else _model_vendor(target_cand["model"])
-                ranked_meta.append({"vendor": exec_vendor, "route": route})
-                decision = route.decision
-                pause_reason = route.pause_reason
-                warnings.extend(route.warnings)
+                pool = matched_policy_executors(target_cand)
+                resolved_role = info["resolved_role"]
+                role_cfg = snap.routing["roles"].get(resolved_role, {})
+                pool_role_ok = [
+                    n for n in pool
+                    if _roles_only_ok(n, executors_map[n], resolved_role)
+                    and _capability_ok(n, executors_map[n], role_cfg)
+                    and not (resolved_role in ("code", "code-hard")
+                             and executors_map[n].get("can_run_commands") is False)
+                ]
+                pool_low = {n.lower() for n in pool}
+                hard_dis_lower = {n.lower() for n in info.get("hard_disable_names", set())}
+                dis_lower = {n.lower() for n in info.get("active_disable_names", set())}
+                disabled_model_norms = {
+                    _norm_model(executors_map[n].get("model"), model_aliases)
+                    for n in info.get("active_disable_names", set()) if n in executors_map
+                }
+                cand_model_norm = _norm_model(target_cand["model"], model_aliases)
+                # Model-level ban covers candidate model AND associated spec model / argv models.
+                spec_argv_banned = any(
+                    _is_opus_spec(executors_map[n], patterns, model_aliases) for n in pool
+                )
+                disable_banned = (
+                    bool(pool_low & hard_dis_lower)
+                    or bool(pool and pool_low <= dis_lower)
+                    or (not pool and (
+                        cand_model_norm in disabled_model_norms
+                        or cand_model_norm in dis_lower
+                        or str(target_cand["bot_id"]).strip().lower() in dis_lower
+                    ))
+                )
+                if pool and not pool_role_ok:
+                    decision = "pause"
+                    pause_reason = f"角色 {role_out} 的岗位准入/角色限制不允许点名该执行者，已暂停"
+                    warnings.append(f"点名未通过执行者角色准入：{pause_reason}")
+                elif model_forbidden(target_cand["model"]) or spec_argv_banned:
+                    decision = "pause"
+                    pause_reason = "续派/点名指定的员工命中模型级硬禁令（Opus 或 argv 声明模型禁令），点名也不放行"
+                    warnings.append(f"点名命中模型级硬禁令：{pause_reason}")
+                elif disable_banned:
+                    decision = "pause"
+                    pause_reason = "续派/点名指定的员工命中当前生效的全局/角色禁用规则（disable），无覆盖授权不放行"
+                    warnings.append(f"点名命中生效禁用规则：{pause_reason}")
+                elif target_cand["bot_id"] in attempted_set:
+                    decision = "pause"
+                    pause_reason = "续派/点名钉住的员工在本次已尝试列表中，已暂停且不自动换人"
+                else:
+                    spec = executors_map[pool[0]] if pool else spec_for_candidate(target_cand)
+                    route = route_for(target_cand, spec, pin_host)
+                    if pin_host == "PINNED_FIELD" and route.decision == "allow":
+                        route = replace(route, route_reason="resume_pinned")
+                    item = make_ranked_item(target_cand, spec, route, extra_note="续派/点名钉回原机原员工")
+                    ranked.append(item)
+                    used_bot_ids.add(item["bot_id"])
+                    exec_vendor = _executor_vendor(spec) if spec else _model_vendor(target_cand["model"])
+                    ranked_meta.append({"vendor": exec_vendor, "route": route})
+                    decision = route.decision
+                    pause_reason = route.pause_reason
+                    warnings.extend(route.warnings)
         else:
+            # Executor-name disable already removed disabled executor names from
+            # ordered_names in _recommend. Do NOT expand disable to the whole model:
+            # only model-level hard bans (model_forbidden) filter by candidate model.
             available_pool = [
                 c for c in input_pool
                 if c["bot_id"] not in attempted_set
                 and not model_forbidden(c["model"])
-                and c["model"] not in disabled_models
             ]
-            registered_models = {str(c["model"]).strip().lower() for c in input_pool}
+            registered_models = {_norm_model(c["model"], model_aliases) for c in input_pool}
             for exec_name in ordered_names:
                 if len(ranked) >= 128:
                     break
-                spec = snap.routing["executors"].get(exec_name)
-                if spec is None or _is_opus_spec(spec, patterns):
+                spec = executors_map.get(exec_name)
+                if spec is None or _is_opus_spec(spec, patterns, model_aliases):
                     continue
                 model = str(spec["model"])
                 spec_effort = spec.get("effort")
                 exact = [
                     c for c in available_pool
-                    if _model_eq(c["model"], model)
+                    if same_model(c["model"], model)
                     and (not spec_effort or _effort_key(c["effort"]) == _effort_key(spec_effort))
                 ]
                 chosen = exact[0] if exact else next(
-                    (c for c in available_pool if _model_eq(c["model"], model)), None
+                    (c for c in available_pool if same_model(c["model"], model)), None
                 )
                 if chosen is None:
-                    if model.strip().lower() in registered_models:
+                    if _norm_model(model, model_aliases) in registered_models:
                         # Model IS registered on the host; its employee(s) are merely
                         # already ranked for an earlier recommendation or attempted.
                         continue
@@ -2033,44 +2342,6 @@ class PolicyAdapter:
                 ranked_meta.append({"vendor": exec_vendor, "route": route, "exec_name": exec_name})
                 warnings.extend(route.warnings)
 
-            # Cross-vendor review warnings when the final chosen reviewer is same vendor.
-            if info.get("is_review") and ranked:
-                author_vendor = info.get("author_vendor") or ""
-                top_vendor = ranked_meta[0].get("vendor") or ""
-                author_model = str((review_author or {}).get("model") or "").lower()
-                top_model = ranked[0]["model"].lower()
-                top_same = bool(
-                    (author_vendor and top_vendor == author_vendor)
-                    or (author_model and top_model == author_model)
-                )
-                all_listed_same = bool(
-                    author_vendor
-                    and any(m.get("vendor") == author_vendor for m in ranked_meta)
-                    and all(m.get("vendor") in ("", author_vendor) for m in ranked_meta)
-                )
-                if top_same or all_listed_same:
-                    cross_in_ranked = sum(
-                        1 for m in ranked_meta if m.get("vendor") and m["vendor"] != author_vendor
-                    )
-                    if cross_in_ranked:
-                        detail = "评审作者规则优先指定的评审者与作者同厂商，跨厂商候选顺延在后"
-                    else:
-                        unreg_cross = any(
-                            (_model_vendor(u["model"]) or "") not in ("", author_vendor)
-                            for u in unregistered
-                        )
-                        if unreg_cross:
-                            detail = "跨厂商候选模型未在本机登记为可用员工（见 unregistered_models），其余可用评审者均与作者同厂商"
-                        else:
-                            detail = "策略内跨厂商评审候选不存在、已尝试、冷却或被规则禁用，最终只能退回同厂商候选"
-                    rule_key = info.get("author_rule_key")
-                    rule_part = f"（命中评审作者规则 {rule_key}）" if rule_key else ""
-                    warnings.append(
-                        f"退回同厂商（同一家）评审：作者厂商 {author_vendor or '未知'}{rule_part}，"
-                        f"最终首选评审者厂商 {top_vendor or '未知'}。原因：{detail}；"
-                        "同厂商评审不计独立跨厂商评审，请安排知悉。"
-                    )
-
             if not ranked:
                 decision = "pause"
                 if unregistered:
@@ -2081,6 +2352,51 @@ class PolicyAdapter:
                 first_route: HostRouteDecision = ranked_meta[0]["route"]
                 decision = first_route.decision
                 pause_reason = first_route.pause_reason
+
+        # Same-vendor review warning covers BOTH normal and pinned (点名) branches.
+        if info.get("is_review") and ranked:
+            author_vendor = info.get("author_vendor") or ""
+            top_vendor = ranked_meta[0].get("vendor") or ""
+            author_model = str((review_author or {}).get("model") or "").strip().lower()
+            top_model = ranked[0]["model"].strip().lower()
+            top_same = bool(
+                (author_vendor and top_vendor == author_vendor)
+                or (author_model and top_model == author_model)
+            )
+            all_listed_same = bool(
+                author_vendor
+                and any(m.get("vendor") == author_vendor for m in ranked_meta)
+                and all(m.get("vendor") in ("", author_vendor) for m in ranked_meta)
+            )
+            if top_same or all_listed_same:
+                if pinned_executor is not None:
+                    detail = (
+                        "本次为点名（pinned_executor）指定了与作者同厂商的评审者，"
+                        "点名建议保留指定员工、未自动改派其他厂商评审者"
+                    )
+                else:
+                    cross_in_ranked = sum(
+                        1 for m in ranked_meta if m.get("vendor") and m["vendor"] != author_vendor
+                    )
+                    if cross_in_ranked:
+                        detail = "评审作者规则优先指定的评审者与作者同厂商，跨厂商候选顺延在后"
+                    else:
+                        unreg_cross = any(
+                            (_executor_vendor(executors_map.get(u["executor_name"], {}))
+                             or _model_vendor(u["model"])) not in ("", author_vendor)
+                            for u in unregistered
+                        )
+                        if unreg_cross:
+                            detail = "跨厂商候选模型未在本机登记为可用员工（见 unregistered_models），其余可用评审者均与作者同厂商"
+                        else:
+                            detail = "策略内跨厂商评审候选不存在、已尝试、冷却或被规则禁用，最终只能退回同厂商候选"
+                rule_key = info.get("author_rule_key")
+                rule_part = f"（命中评审作者规则 {rule_key}）" if rule_key else ""
+                warnings.append(
+                    f"退回同厂商（同一家）评审：作者厂商 {author_vendor or '未知'}{rule_part}，"
+                    f"最终首选评审者厂商 {top_vendor or '未知'}。原因：{detail}；"
+                    "同厂商评审不计独立跨厂商评审，请安排知悉。"
+                )
 
         return self._result(
             request_id=str(request_id)[:128],
