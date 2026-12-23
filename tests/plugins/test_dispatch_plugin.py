@@ -1422,6 +1422,50 @@ class PinnedAdmissionAndBanRegressionTests(PluginTestCase):
         self.assert_valid_result(r2, params2)
         self.assertEqual(r2["decision"], "pause")
 
+    def test_identity_does_not_mask_model_ban(self):
+        for argv in (True, False):
+            routing = base_routing()
+            if argv:
+                routing["executors"]["exec-a"]["argv"] = ["claude", "--model", "opus"]
+            owner = {"rules": [] if argv else [rule("ban-a", hard=True, disable=["exec-a"])]}
+            adapter = self.snapshot_adapter(routing=routing, owner=owner)
+            cand = dict(base_candidates()[0], bot_id="exec-b", model="DeepSeek-A")
+            for pin in (None, {"bot_id": "exec-b", "host": "mac"}):
+                result = adapter.advise(make_params(candidates=[cand], pinned_executor=pin))
+                self.assertEqual(result["decision"], "pause")
+                self.assertEqual(result["ranked"], [])
+
+    def test_disabled_identity_cannot_fill_shared_model_slot(self):
+        routing = base_routing()
+        routing["executors"]["exec-b"] = dict(routing["executors"]["exec-a"])
+        routing["roles"]["code"] = {"strategy": "fallback", "primary": ["exec-a", "exec-b"], "overflow": []}
+        owner = {"rules": [rule("ban-a", hard=True, disable=["exec-a"])]}
+        adapter = self.snapshot_adapter(routing=routing, owner=owner)
+        for bot in ("exec-a", "OLD-EXEC-A"):
+            bad = dict(base_candidates()[0], bot_id=bot)
+            for pin in (None, {"bot_id": bot, "host": "mac"}):
+                result = adapter.advise(make_params(candidates=[bad], pinned_executor=pin))
+                self.assertEqual(result["decision"], "pause")
+                self.assertEqual(result["ranked"], [])
+            for peer in ("exec-b", "00000000-0000-4000-8000-000000000001"):
+                for pin in (None, {"bot_id": peer, "host": "mac"}):
+                    result = adapter.advise(make_params(
+                        candidates=[bad, dict(bad, bot_id=peer)], pinned_executor=pin))
+                    self.assertEqual([item["bot_id"] for item in result["ranked"]], [peer])
+
+    def test_snapshot_failed_fingerprint_cached_until_repair(self):
+        snap = self.tmp_subdir("failed-fingerprint")
+        write_policy_dir(snap, base_routing())
+        (snap / "routing.json").write_text("{bad", encoding="utf-8")
+        adapter = pa.PolicyAdapter(snapshot_dir=str(snap))
+        with mock.patch.object(adapter, "_build_snapshot", wraps=adapter._build_snapshot) as build:
+            for _ in range(2):
+                self.assertEqual(adapter.advise(make_params())["decision"], "pause")
+            self.assertEqual(build.call_count, 1)
+            write_policy_dir(snap, base_routing())
+            self.assertTrue(adapter.advise(make_params())["ranked"])
+            self.assertEqual(build.call_count, 2)
+
     def test_pinned_disable_matches_case_and_aliases_and_disables(self):
         # Executor literally named deepseek-a with unique model deepseek-a, disabled globally.
         routing = base_routing()

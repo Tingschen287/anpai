@@ -1940,11 +1940,11 @@ class PolicyAdapter:
                         if attempt_token == self._last_attempt_token and not self._last_attempt_ok:
                             self.last_error = self._last_error
                             return self._snapshot, self._last_error
-                        cand = self._build_snapshot(attempt_token, b1)
+                        token = attempt_token
+                        cand = self._build_snapshot(token, b1)
                         # Re-verify on-disk bytes after parse + self-check: refuse torn mix.
                         if self._snapshot_files_bytes() != b1:
                             continue
-                        token = attempt_token
                         candidate = cand
                         break
                     if candidate is None or token is None:
@@ -2130,8 +2130,23 @@ class PolicyAdapter:
         exec_name_lower = {n.lower(): n for n in executors_map}
         alias_lower = {str(k).lower(): v for k, v in aliases.items()}
 
-        def model_forbidden(candidate_model: str) -> bool:
-            return _model_banned(candidate_model, patterns, model_aliases)
+        hard_disabled = set(info.get("hard_disable_names", ()))
+        disabled = set(info.get("active_disable_names", ())) | hard_disabled
+        dis_lower = {n.lower() for n in disabled}
+        models = {n: _norm_model(s.get("model"), model_aliases) for n, s in executors_map.items()}
+        banned_specs = {n for n, s in executors_map.items() if _is_opus_spec(s, patterns, model_aliases)}
+        banned_models = {models[n] for n in banned_specs}
+        # A hard-disabled executor covers its model only without an enabled peer.
+        hard_models = {models[n] for n in hard_disabled if n in models}
+        hard_models -= {m for n, m in models.items() if n not in disabled}
+
+        def candidate_bans(candidate: Mapping[str, Any]) -> tuple[bool, bool]:
+            bot = candidate["bot_id"].strip().lower()
+            identity = exec_name_lower.get(bot, alias_lower.get(bot, bot))
+            model = _norm_model(candidate["model"], model_aliases)
+            model_ban = (identity in banned_specs or model in banned_models
+                         or _model_banned(candidate["model"], patterns, model_aliases))
+            return model_ban, identity.lower() in dis_lower or model in hard_models
 
         def same_model(left: Any, right: Any) -> bool:
             return _norm_model(left, model_aliases) == _norm_model(right, model_aliases)
@@ -2240,32 +2255,15 @@ class PolicyAdapter:
                     and not (resolved_role in ("code", "code-hard")
                              and executors_map[n].get("can_run_commands") is False)
                 ]
-                pool_low = {n.lower() for n in pool}
-                hard_dis_lower = {n.lower() for n in info.get("hard_disable_names", set())}
-                dis_lower = {n.lower() for n in info.get("active_disable_names", set())}
-                disabled_model_norms = {
-                    _norm_model(executors_map[n].get("model"), model_aliases)
-                    for n in info.get("active_disable_names", set()) if n in executors_map
-                }
-                cand_model_norm = _norm_model(target_cand["model"], model_aliases)
-                # Model-level ban covers candidate model AND associated spec model / argv models.
-                spec_argv_banned = any(
-                    _is_opus_spec(executors_map[n], patterns, model_aliases) for n in pool
-                )
-                disable_banned = (
-                    bool(pool_low & hard_dis_lower)
-                    or bool(pool and pool_low <= dis_lower)
-                    or (not pool and (
-                        cand_model_norm in disabled_model_norms
-                        or cand_model_norm in dis_lower
-                        or str(target_cand["bot_id"]).strip().lower() in dis_lower
-                    ))
-                )
+                model_ban, disable_banned = candidate_bans(target_cand)
+                disable_banned |= bool(pool and all(n in disabled for n in pool))
+                if not pool:
+                    disable_banned |= _norm_model(target_cand["model"], model_aliases) in dis_lower
                 if pool and not pool_role_ok:
                     decision = "pause"
                     pause_reason = f"角色 {role_out} 的岗位准入/角色限制不允许点名该执行者，已暂停"
                     warnings.append(f"点名未通过执行者角色准入：{pause_reason}")
-                elif model_forbidden(target_cand["model"]) or spec_argv_banned:
+                elif model_ban:
                     decision = "pause"
                     pause_reason = "续派/点名指定的员工命中模型级硬禁令（Opus 或 argv 声明模型禁令），点名也不放行"
                     warnings.append(f"点名命中模型级硬禁令：{pause_reason}")
@@ -2290,13 +2288,10 @@ class PolicyAdapter:
                     pause_reason = route.pause_reason
                     warnings.extend(route.warnings)
         else:
-            # Executor-name disable already removed disabled executor names from
-            # ordered_names in _recommend. Do NOT expand disable to the whole model:
-            # only model-level hard bans (model_forbidden) filter by candidate model.
             available_pool = [
                 c for c in input_pool
                 if c["bot_id"] not in attempted_set
-                and not model_forbidden(c["model"])
+                and not any(candidate_bans(c))
             ]
             registered_models = {_norm_model(c["model"], model_aliases) for c in input_pool}
             for exec_name in ordered_names:
