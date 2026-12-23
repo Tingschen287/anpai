@@ -15,7 +15,9 @@ MAX_LINE = 1024 * 1024
 MAX_REQUESTS = 4096
 DEFAULT_PERMISSIONS = {'event.emit': 'events.emit', 'panel.update': 'panels.update',
                        'task.project': 'tasks.project', 'lifecycle.deliver': 'lifecycle.read',
-                       'action.invoke': 'actions.invoke'}
+                       'action.invoke': 'actions.invoke', 'dispatch.advise': 'dispatch.advise'}
+DISPATCH_PATHS = {'ANPAI_DISPATCH_CONFIG_PATH', 'ANPAI_DISPATCH_POLICY_PATH',
+                  'ANPAI_DISPATCH_REGISTRY_PATH', 'ANPAI_DISPATCH_MODELS_PATH'}
 
 
 class PluginError(Exception):
@@ -49,18 +51,27 @@ class Connection:
     load_error: bool = False
     logs: deque = field(default_factory=lambda: deque(maxlen=64))
     queue: object = None
+    advisory_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    advisory_failures: int = 0
+    expired_advice: set = field(default_factory=set)
 
 
 class PluginHost:
     def __init__(self, *, authorize, emit, panel=None, project=None, gate=None,
                  timeout=30, stop_timeout=1, max_starts=3, backoff=1,
-                 clock=time.monotonic, permissions=None):
+                 clock=time.monotonic, permissions=None, plugin_env=None):
         self.authorize, self.emit = authorize, emit
         self.handlers = {'event.emit': emit, 'panel.update': panel, 'task.project': project}
         self.gate = gate
         self.timeout, self.stop_timeout = timeout, stop_timeout
         self.max_starts, self.backoff, self.clock = max_starts, backoff, clock
         self.permissions = dict(DEFAULT_PERMISSIONS if permissions is None else permissions)
+        self._plugin_env = {
+            pid: {name: path for name, path in values.items()
+                  if name in DISPATCH_PATHS and isinstance(path, str)
+                  and Path(path).is_absolute() and '\0' not in path}
+            for pid, values in (plugin_env or {}).items()
+        }
         self.connections = {}
         self._closed = False
 
@@ -127,8 +138,10 @@ class PluginHost:
         c.launch = asyncio.current_task()
         c.used, c.pending, c.queue = set(), {}, asyncio.Queue(maxsize=16)
         c.graph_request_id = MAX_REQUESTS
+        c.expired_advice.clear()
         # Allowlist rather than credential-name heuristics. No HOME or service tokens.
         env = {'PATH': os.defpath, 'LANG': 'C.UTF-8', 'PYTHONUNBUFFERED': '1'}
+        env.update(self._plugin_env.get(plugin_id, {}))
         try:
             c.process = await asyncio.create_subprocess_exec(*c.manifest['run'], cwd=c.cwd,
                 env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
@@ -147,6 +160,52 @@ class PluginHost:
             c.launch = None
             raise PluginError(c.reason) from None
         c.launch = None
+
+    def reset_advisory_circuit(self, plugin_id):
+        self.connections[plugin_id].advisory_failures = 0
+
+    def _check_advisory(self, c):
+        self._auth(c, 'dispatch.advise')
+        if c.advisory_failures >= 3:
+            raise PluginError('advisory circuit open')
+        if c.state != 'running':
+            raise PluginError('request unavailable')
+
+    async def advise_dispatch(self, plugin_id, params, *, timeout=0.5):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        c = self.connections.get(plugin_id)
+        if c is None:
+            raise PluginError('request unavailable')
+        self._check_advisory(c)
+        try:
+            async with asyncio.timeout_at(deadline):
+                async with c.advisory_lock:
+                    self._check_advisory(c)
+                    if loop.time() >= deadline:
+                        raise TimeoutError
+                    if not valid(RPC['$defs']['DispatchAdviseInput'], params):
+                        raise PluginError('invalid request')
+                    request_id = params['request_id']
+                    allowed = {item['bot_id'] for item in params['candidates']}
+                    try:
+                        result = await self._request(c, 'dispatch.advise', params)
+                        ranked = [item['bot_id'] for item in result['ranked']]
+                        if (result['request_id'] != request_id or len(set(ranked)) != len(ranked)
+                                or not allowed.issuperset(ranked)):
+                            raise PluginError('invalid advisory result')
+                    except PluginError:
+                        c.advisory_failures += 1
+                        raise
+                    if loop.time() >= deadline:
+                        raise TimeoutError
+                    # Concurrent queue timeouts may already have opened the circuit.
+                    self._check_advisory(c)
+                    c.advisory_failures = 0
+                    return result
+        except TimeoutError:
+            c.advisory_failures += 1
+            raise PluginError('RPC deadline exceeded') from None
 
     async def request(self, plugin_id, method, params):
         c = self.connections[plugin_id]
@@ -201,16 +260,20 @@ class PluginHost:
                 await self._send(c, packet)
                 return await asyncio.shield(future)
         except TimeoutError:
-            self._fail(c, 'timed_out', 'RPC deadline exceeded')
+            if method != 'dispatch.advise':
+                self._fail(c, 'timed_out', 'RPC deadline exceeded')
             raise PluginError('RPC deadline exceeded') from None
         except (BrokenPipeError, ConnectionError):
             self._fail(c, 'lost', 'pipe disconnected')
             raise PluginError('pipe disconnected') from None
         except asyncio.CancelledError:
-            self._fail(c, 'lost', 'request cancelled; result unknown')
+            if method != 'dispatch.advise':
+                self._fail(c, 'lost', 'request cancelled; result unknown')
             raise
         finally:
-            c.pending.pop(rid, None)
+            if c.pending.pop(rid, None) and method == 'dispatch.advise':
+                # IDs are never reused within a connection (bounded by MAX_REQUESTS).
+                c.expired_advice.add(rid)
             if future.done() and not future.cancelled():
                 future.exception()
             else:
@@ -227,7 +290,11 @@ class PluginHost:
                 if not line.endswith(b'\n') or len(line) - 1 > MAX_LINE or total > 16 * MAX_LINE:
                     raise ValueError()
                 packet = loads(line.decode('utf-8'))
-                if not valid(RPC, packet):
+                # Let the worker reject malformed advice without losing the connection.
+                rid = packet.get('id') if isinstance(packet, dict) else None
+                advice = (type(rid) is int and 'method' not in packet and
+                          (rid in c.expired_advice or c.pending.get(rid, (None,))[0] == 'dispatch.advise'))
+                if not advice and not valid(RPC, packet):
                     raise ValueError()
                 c.queue.put_nowait(packet)
         except (ValueError, UnicodeError, RecursionError, asyncio.QueueFull):
@@ -243,26 +310,38 @@ class PluginHost:
                 self._fail(c, 'quarantined', 'stderr budget exceeded')
                 return
 
+    def _response(self, c, packet):
+        rid = packet['id']
+        if rid in c.expired_advice:
+            c.expired_advice.remove(rid)
+            return
+        pending = c.pending.pop(rid, None)
+        if not pending:
+            raise PluginError('unexpected response id')
+        method, future = pending
+        if 'error' in packet:
+            future.set_exception(PluginError('plugin RPC error'))
+            return
+        branch = {'initialize': 0, 'shutdown': 1, 'lifecycle.deliver': 1,
+                  'schedule.scan': 1, 'action.invoke': 2, 'dispatch.advise': 4}[method]
+        schema = RPC['oneOf'][7]['properties']['result']['oneOf'][branch]
+        if (set(packet) != {'jsonrpc', 'id', 'result'} or packet['jsonrpc'] != '2.0'
+                or not valid(schema, packet['result'])):
+            future.set_exception(PluginError('wrong result shape'))
+            if method == 'dispatch.advise':
+                return
+            raise PluginError('wrong result shape')
+        if method == 'initialize':
+            c.state = 'running'
+            c.advisory_failures = 0
+        future.set_result(packet['result'])
+
     async def _worker(self, c):
         try:
             while True:
                 p = await c.queue.get()
                 if 'method' not in p:
-                    pending = c.pending.pop(p['id'], None)
-                    if not pending:
-                        raise PluginError('unexpected response id')
-                    method, future = pending
-                    if 'error' in p:
-                        future.set_exception(PluginError('plugin RPC error'))
-                        continue
-                    branch = {'initialize': 0, 'shutdown': 1, 'lifecycle.deliver': 1,
-                              'action.invoke': 2}[method]
-                    if not valid(RPC['oneOf'][7]['properties']['result']['oneOf'][branch], p['result']):
-                        future.set_exception(PluginError('wrong result shape'))
-                        raise PluginError('wrong result shape')
-                    if method == 'initialize':
-                        c.state = 'running'
-                    future.set_result(p['result'])
+                    self._response(c, p)
                     continue
                 rid, method, params = p['id'], p['method'], p['params']
                 if rid in c.used or len(c.used) >= 4096:

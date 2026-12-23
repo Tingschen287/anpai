@@ -453,3 +453,11 @@ Graph 节点目录的条目可选返回布尔字段 `rerun_recoverable`。仅当
 ### 校验
 
 `python3 -m unittest contracts.test_contracts -v` 同时运行原 242 项和 MS 新增 22 项。可用 `python3 -m unittest contracts.test_ms_contracts -v` 单独运行新增项。A2 冻结提交 `da2bc57f61881070121f5c1196b97a5f33fe4b39` 的契约树为 `f681afb44ab5149442a34ac69fd0b4b42e549ba1`。MS 测试与产品路由、签发输入和账本 DDL 核对。无界面行为由 `tests/acceptance/ms/acceptance.sh` 复验。实际 Mac 窗口停止、租约以及四家真实连接器的主管限权由 owner 实机验证。
+
+### dispatch.advise
+
+宿主向声明并获授 `dispatch.advise` 的插件询问只读建议。初始化能力为
+`dispatch_policy`。调用方只传 `DispatchAdviseInput` 中的策略元数据，
+不得将任务原文、会话 ID、凭据或本机路径放入任何字段。
+`DispatchAdviseResult` 必须回显 request_id，排名只能包含本次候选且不能重复。
+建议不授权执行。默认排队和往返共 500 ms，连续三次失败后暂停，显式重置或成功重启恢复。
