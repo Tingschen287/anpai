@@ -10,8 +10,8 @@ if __name__ == '__main__':
 from core.cli.command import CliError, base_endpoint, exchange, idempotency_key, session_value
 
 COMMANDS = {
-    'status': ('anpai status. 查询服务状态，每轮只能查一次。返回里的 supervisor_bot_id 是你自己的 32 位 bot_id'
-               '（建任务的 owner_bot 填它），dispatch_roles 是当前可派的岗位名。'),
+    'status': ('调 anpai_status 查看服务健康、自身 supervisor_bot_id（建任务时填入 owner_bot 的 32 位 bot_id）、'
+               '可用的 dispatch_roles，以及自己名下小弟任务的 active_runs 实时状态。每轮只能查一次。'),
     'ask': ('anpai ask. 提交一个要人定的问题：input 填 context、options、recommend，然后结束本轮。'
             '答复会作为新一轮送达。'),
     'task': ('anpai task. 建任务：input 填 title、owner_bot（你的 32 位 bot_id，取 anpai_status 返回的 '

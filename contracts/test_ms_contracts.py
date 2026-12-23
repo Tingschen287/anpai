@@ -229,21 +229,37 @@ class MSContractTests(unittest.TestCase):
         status = next(f["response"] for f in json.loads((ROOT / "http.fixtures.json").read_text())
                       if f["method"] == "get" and f["path"] == "/v1/status")
         typed = validator("SupervisorStatus")
-        full = status | {"supervisor_bot_id": "a" * 32, "session_id": "session", "dispatch_roles": ["code", "lookup"]}
+        run = {"task_id": "task", "task_title": "Example", "task_state": "running", "run_id": "run",
+               "executor_bot_id": "worker", "executor_name": "Worker", "status": "running", "verdict": "pending",
+               "session_id": "worker-session"}
+        full = status | {"supervisor_bot_id": "a" * 32, "session_id": "session", "dispatch_roles": ["code", "lookup"],
+                         "active_runs": [run]}
         typed.validate(full)
+        typed.validate(full | {"active_runs": [run | {"session_id": None}]})
+        typed.validate(full | {"active_runs": [run] * 20})
         for bad in (status, full | {"definition": {}}, full | {"dispatch_roles": ["not a role"]},
-                    full | {"dispatch_roles": ["code", "code"]}, full | {"supervisor_bot_id": ""}):
+                    full | {"dispatch_roles": ["code", "code"]}, full | {"supervisor_bot_id": ""},
+                    {key: value for key, value in full.items() if key != "active_runs"},
+                    full | {"active_runs": [run] * 21}, full | {"active_runs": [run | {"model": "extra"}]},
+                    full | {"active_runs": [run | {"task_title": "长" * 121}]},
+                    full | {"active_runs": [run | {"session_id": 0}]}):
             with self.subTest(bad=bad):
                 self.assertFalse(typed.is_valid(bad))
+        for field in run:
+            with self.subTest(missing=field):
+                self.assertFalse(typed.is_valid(full | {"active_runs": [{k: v for k, v in run.items() if k != field}]}))
         self.assertEqual(API["paths"]["/v1/supervisor/tools"]["post"]["responses"]["200"]["content"][
             "application/json"]["schema"], {"$ref": "#/components/schemas/SupervisorStatus"})
         # GET /v1/status keeps both published shapes, closed as before; the typed fields stay out of it.
         public = LEGACY["paths"]["/v1/status"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
         public = Draft202012Validator(public | {"components": LEGACY["components"]}, format_checker=FormatChecker())
         public.validate(status)
-        public.validate({"service": "anpai", "contract_version": "1.0.0-draft.1", "session_id": "s", "state": "idle"})
+        brief = {"service": "anpai", "contract_version": "1.0.0-draft.1", "session_id": "s", "state": "idle"}
+        public.validate(brief)
         self.assertFalse(public.is_valid(full))
         self.assertFalse(public.is_valid(status | {"supervisor_bot_id": "a" * 32}))
+        self.assertFalse(public.is_valid(status | {"active_runs": []}))
+        self.assertFalse(public.is_valid(brief | {"active_runs": []}))
 
     def test_supervisor_tool_schemas_match_the_contract_inputs(self):
         from core.connectors._supervisor_tools import COMMANDS, _problem, input_schema
@@ -534,15 +550,30 @@ class MSRuntimeProjectionTests(unittest.TestCase):
 
         body = typed_status("lead-turn-1")
         self.assertEqual((body["supervisor_bot_id"], body["session_id"]), ("lead", "lead-session"))
+        self.assertEqual(body["active_runs"], [])
         # The fixture's minimal worker is no dispatch candidate, exactly as _role_policy sees it.
         self.assertEqual(body["dispatch_roles"], [])
         self.store.create_bot("coder", "Coder", {"name": "Coder", "avatar": "C", "type": "worker", "mode": "resident",
                                                  "executors": [{"cli": "fake", "model": "demo", "effort": "low"}],
                                                  "studio": "studio", "brief": "brief.md", "listen": {"version": 1, "rules": []},
                                                  "trust": "owner"})
+        task = self.store.create_task("owned", {"title": "Example", "owner_bot": "lead", "change": False}, "local")
+        self.store.create_run("run", {"task_id": task["id"], "executor": "worker", "model": "demo", "effort": "low",
+                                      "session_id": "session", "bot_version": 1, "task_revision": task["revision"]},
+                              status="running")
+        self.store.create_turn("run", "session")
+        self.store.transition_turn("run", "cancel_pending")
+        self.store.add_turn_stop_evidence("run", "execution_stopped", {"path": "fixture", "sha256": "a" * 64})
+        self.store.transition_turn("run", "interrupted")
+        self.store.transition_run("run", "failed")
         self.store.transition_turn("lead-turn-1", "succeeded")
         body = typed_status("lead-turn-2")
         self.assertEqual(body["dispatch_roles"], ["code", "lookup", "worker"])
+        self.assertEqual(body["active_runs"], [{
+            "task_id": "owned", "task_title": "Example", "task_state": "running", "run_id": "run",
+            "executor_bot_id": "worker", "executor_name": "Worker", "status": "interrupted", "verdict": "pending",
+            "session_id": "session",
+        }])
         # The same supervisor reads the published Status from GET /v1/status, nothing more.
         self.store.transition_turn("lead-turn-2", "succeeded")
         self.store.create_turn("lead-turn-3", "lead-session")
@@ -551,7 +582,7 @@ class MSRuntimeProjectionTests(unittest.TestCase):
         legacy("Status").validate(plain)
         self.assertFalse(legacy("Status").is_valid(body))
         self.assertEqual({key: body[key] for key in plain}, plain)
-        self.assertEqual(set(body) - set(plain), {"supervisor_bot_id", "session_id", "dispatch_roles"})
+        self.assertEqual(set(body) - set(plain), {"supervisor_bot_id", "session_id", "dispatch_roles", "active_runs"})
 
     def test_scorecard_projects_unknown_and_verified_counts_from_ledger(self):
         self.run_fixture()

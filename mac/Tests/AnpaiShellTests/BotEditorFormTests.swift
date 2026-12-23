@@ -201,4 +201,23 @@ private func decodedBot(_ value: [String: Any]) throws -> AnpaiAPI.Bot {
         #expect(await editor.save() == nil)
         #expect(editor.error == "没保存上：提交的内容不对" && editor.errorDetail == "CONFLICT · 422")
     }
+
+    @Test func avatarPickerKeepsCircleDefaultTracksEditsAndPersistsSafeToken() async throws {
+        let transport = BotEditorTransport(writes: [200])
+        let (client, token) = try client(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let editor = BotEditorModel(client: client, bot: try decodedBot(bot()))
+        #expect(editor.avatar == BotAvatarStyle.defaultAvatar && !editor.isDirty)
+
+        editor.selectAvatarShape(.arch)
+        editor.selectAvatarTint(.emerald)
+        #expect(editor.avatar == "arch:emerald" && editor.isDirty)
+        #expect(editor.selectedAvatarPair?.shape == .arch && editor.selectedAvatarPair?.tint == .emerald)
+
+        let saved = try #require(await editor.save())
+        #expect(saved.avatar == "arch:emerald")
+
+        editor.selectAvatarAuto()
+        #expect(editor.avatar == "circle" && !editor.isDirty)
+    }
 }

@@ -242,7 +242,7 @@
         "requestBody": {"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/SupervisorToolInput"}}}},
         "responses": {
           "200": {
-            "description": "Result of status: the service Status plus the calling supervisor's own bot_id, session_id and configured dispatch roles.",
+            "description": "Result of status: service health, the calling supervisor's bot_id and session_id, dispatch roles, and a Run summary for that supervisor's tasks.",
             "content": {"application/json":{"schema":{"$ref":"#/components/schemas/SupervisorStatus"}}}
           },
           "201": {
@@ -878,7 +878,7 @@
         ]
       },
       "SupervisorStatus": {
-        "description": "Result of the status tool for the calling supervisor: the fields of Status plus the caller's own bot_id, session_id and configured dispatch roles. GET /v1/status keeps returning Status alone.",
+        "description": "Result of the status tool for the calling supervisor: service health, the caller's bot_id and session_id, dispatch roles, and a Run summary for the caller's tasks.",
         "type": "object",
         "properties": {
           "service": {"$ref":"openapi.json#/components/schemas/Status/properties/service"},
@@ -888,9 +888,31 @@
           "tripped": {"$ref":"openapi.json#/components/schemas/Status/properties/tripped"},
           "supervisor_bot_id": {"type":"string","minLength":1},
           "session_id": {"type":"string","minLength":1},
-          "dispatch_roles": {"type":"array","items":{"$ref":"#/components/schemas/Role"},"uniqueItems":true}
+          "dispatch_roles": {"type":"array","items":{"$ref":"#/components/schemas/Role"},"uniqueItems":true},
+          "active_runs": {
+            "description": "Runs for tasks owned by the calling supervisor. Running and unknown first, then finished, then queued, newest Runs first within each group.",
+            "type": "array",
+            "readOnly": true,
+            "maxItems": 20,
+            "items": {
+              "type": "object",
+              "properties": {
+                "task_id": {"type":"string"},
+                "task_title": {"type":"string","maxLength":120},
+                "task_state": {"type":"string"},
+                "run_id": {"type":"string"},
+                "executor_bot_id": {"type":"string"},
+                "executor_name": {"type":"string"},
+                "status": {"type":"string"},
+                "verdict": {"type":"string"},
+                "session_id": {"type":["string","null"]}
+              },
+              "required": ["task_id","task_title","task_state","run_id","executor_bot_id","executor_name","status","verdict","session_id"],
+              "additionalProperties": false
+            }
+          }
         },
-        "required": ["service","contract_version","connectors","plugins","tripped","supervisor_bot_id","session_id","dispatch_roles"],
+        "required": ["service","contract_version","connectors","plugins","tripped","supervisor_bot_id","session_id","dispatch_roles","active_runs"],
         "additionalProperties": false
       },
       "ThreadAssignInput": {

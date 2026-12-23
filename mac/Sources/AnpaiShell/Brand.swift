@@ -96,7 +96,7 @@ enum StableHash {
 }
 
 /// An avatar's outline, drawn on a 36-point design grid. The outlines come from the merged mock-up.
-public enum AvatarShape: CaseIterable, Sendable, Equatable {
+public enum AvatarShape: String, CaseIterable, Sendable, Equatable {
     /// The supervisor's rounded square.
     case rounded
     case circle, arch, bloom, tilt, gem, squircle
@@ -209,8 +209,13 @@ public struct AvatarStyle: Equatable, Sendable {
     }
 
     /// The staff palette: a fixed list, and the only place these colors appear.
-    public enum Tint: CaseIterable, Sendable, Equatable {
+    /// Every fill clears white eyes by at least 3:1 in both appearances.
+    public enum Tint: String, CaseIterable, Sendable, Equatable {
         case violet, jade, clay, cobalt, slate, plum
+        case emerald, coral
+        case lagoon = "teal"
+        case amber, rose
+        case iris = "indigo"
 
         public var hex: UInt32 {
             switch self {
@@ -220,11 +225,17 @@ public struct AvatarStyle: Equatable, Sendable {
             case .cobalt: 0x4575CE
             case .slate: 0x707480
             case .plum: 0xA55783
+            case .emerald: 0x1C9D63
+            case .coral: 0xD45546
+            case .lagoon: 0x0F8B99
+            case .amber: 0xBD7216
+            case .rose: 0xC7447B
+            case .iris: 0x4C52C8
             }
         }
     }
 
-    private static let white: UInt32 = 0xFFFFFF
+    static let white: UInt32 = 0xFFFFFF
 
     /// The supervisor: a neutral rounded square, the same for every id. Dark fill with white eyes in
     /// the light appearance, the reverse in the dark one.
@@ -255,12 +266,32 @@ public enum BotAvatarStyle {
     /// The service's supervisor types (core/store/sqlite.py, SUPERVISOR_TYPES).
     static let supervisorTypes: Set<String> = ["supervisor", "lead"]
 
-    /// A supervisor is always neutral. A staff member with the default value is picked by id; any other
-    /// value — the old 「主」 and 「S」, an address, a path — falls back to the local eyes.
+    /// Parses an explicit `"<shape>:<tint>"` token against the closed staff whitelists.
+    /// Anything outside the closed enums returns nil so unknown text, paths or addresses never load.
+    public static func parseExplicit(_ avatar: String) -> (shape: AvatarShape, tint: AvatarStyle.Tint)? {
+        let parts = avatar.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              let shape = AvatarShape(rawValue: String(parts[0])),
+              AvatarShape.staff.contains(shape),
+              let tint = AvatarStyle.Tint(rawValue: String(parts[1])) else { return nil }
+        return (shape, tint)
+    }
+
+    /// Formats a staff outline and tint into its canonical safe token.
+    public static func token(shape: AvatarShape, tint: AvatarStyle.Tint) -> String {
+        "\(shape.rawValue):\(tint.rawValue)"
+    }
+
+    /// A supervisor is always neutral. A staff member with the default value is picked by id; an
+    /// explicit `"<shape>:<tint>"` token picks that whitelisted pair; any other value — the old 「主」
+    /// and 「S」, an address, a path — falls back to the local eyes.
     public static func resolve(id: String, type: String, avatar: String, dark: Bool) -> AvatarStyle {
         if supervisorTypes.contains(type) { return .lead(dark: dark) }
-        guard avatar == defaultAvatar else { return .fallback }
-        return .staff(id: id)
+        if avatar == defaultAvatar { return .staff(id: id) }
+        if let pair = parseExplicit(avatar) {
+            return AvatarStyle(shape: pair.shape, fill: pair.tint.hex, eyes: AvatarStyle.white)
+        }
+        return .fallback
     }
 }
 
@@ -287,6 +318,8 @@ public struct BotAvatar: View {
     private let size: CGFloat
     private let face: Face
     private var status: String?
+    private var statusAlignment: Alignment
+    private var statusMuted: Bool
     private var ringColor: Color?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.chatRowFill) private var rowFill
@@ -297,13 +330,18 @@ public struct BotAvatar: View {
         self.size = size
         self.face = .themed(color: color, ink: ink)
         self.status = status
+        self.statusAlignment = .bottomTrailing
+        self.statusMuted = false
     }
 
     /// The chat list's avatar: outline and tint fixed per bot, the supervisor neutral.
-    public init(style: AvatarStyle, size: CGFloat = Metrics.chatAvatar, status: String? = nil, ringColor: Color? = nil) {
+    public init(style: AvatarStyle, size: CGFloat = Metrics.chatAvatar, status: String? = nil,
+                statusAlignment: Alignment = .bottomTrailing, statusMuted: Bool = false, ringColor: Color? = nil) {
         self.size = size
         self.face = .styled(style)
         self.status = status
+        self.statusAlignment = statusAlignment
+        self.statusMuted = statusMuted
         self.ringColor = ringColor
     }
 
@@ -322,15 +360,19 @@ public struct BotAvatar: View {
             }
         }
         .frame(width: size, height: size)
-        .overlay(alignment: .bottomTrailing) {
+        .overlay(alignment: statusAlignment) {
             let stroke = rowFill ?? ringColor ?? ShellPalette.sidebar(scheme == .dark)
+            let dotSize: CGFloat = statusAlignment == .topLeading ? 10 : 11
             ZStack {
                 if let status {
                     Circle()
                         .fill(StatusColor.color(status))
-                        .frame(width: 11, height: 11)
+                        .saturation(statusMuted ? 0.25 : 1)
+                        .opacity(statusMuted ? 0.5 : 1)
+                        .frame(width: dotSize, height: dotSize)
                         .overlay(Circle().strokeBorder(stroke, lineWidth: 2))
                         .animation(Motion.animation(.micro), value: status)
+                        .animation(Motion.animation(.micro), value: statusMuted)
                         .transition(Motion.popover)
                 }
             }
@@ -348,5 +390,218 @@ public enum StatusColor {
         case "blocked", "failed": ShellPalette.blocked
         default: ShellPalette.soft(false)
         }
+    }
+}
+
+/// Model provider brands drawn locally with vector paths (zero external assets).
+public enum ModelBrand: String, CaseIterable, Sendable, Equatable {
+    case openai, deepseek, minimax, kimi, glm, grok, claude
+
+    /// Strips a leading provider prefix such as `jwipc/`, `opencode/`, `opencode-go/`, `kimi-code/`.
+    public static func stripProviderPrefix(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let slash = trimmed.firstIndex(of: "/") else { return trimmed }
+        let tail = trimmed[trimmed.index(after: slash)...]
+        return tail.isEmpty ? trimmed : String(tail)
+    }
+
+    /// Identifies the model family from its model id, falling back to the CLI id only for bare aliases.
+    public static func detect(model: String, cli: String = "") -> ModelBrand? {
+        let raw = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let base = stripProviderPrefix(raw)
+        let tool = cli.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        if base.contains("deepseek") || raw.contains("deepseek") { return .deepseek }
+        if base.contains("minimax") || raw.contains("minimax") { return .minimax }
+        if base.contains("kimi") || base.hasPrefix("k2") || base.hasPrefix("k3")
+            || raw.hasPrefix("kimi-code/") || raw.contains("moonshot") { return .kimi }
+        if base.contains("glm") || raw.contains("zhipu") || raw.contains("chatglm") { return .glm }
+        if base.contains("grok") || raw.hasPrefix("xai/") { return .grok }
+        if base.contains("claude") || base.hasPrefix("sonnet") || base.hasPrefix("opus")
+            || base.hasPrefix("haiku") { return .claude }
+        if base.hasPrefix("gpt") || base.hasPrefix("o1") || base.hasPrefix("o3")
+            || base.hasPrefix("o4") || base.contains("codex") || raw.hasPrefix("openai/") {
+            return .openai
+        }
+
+        switch tool {
+        case "claude-code", "claude": return .claude
+        case "codex": return .openai
+        case "kimi-acp", "kimi": return .kimi
+        case "grok": return .grok
+        default: return nil
+        }
+    }
+
+    /// Subtle harmonious vector tint on light and dark sidebars.
+    public func hex(dark: Bool) -> UInt32 {
+        switch (self, dark) {
+        case (.openai, false): 0x202024
+        case (.openai, true): 0xE2E2E6
+        case (.deepseek, false): 0x3D5FE0
+        case (.deepseek, true): 0x829FFF
+        case (.minimax, false): 0xD94B5C
+        case (.minimax, true): 0xF28492
+        case (.kimi, false): 0x2D3142
+        case (.kimi, true): 0xD5D8E4
+        case (.glm, false): 0x3564D4
+        case (.glm, true): 0x7EA4FF
+        case (.grok, false): 0x232326
+        case (.grok, true): 0xE4E4E7
+        case (.claude, false): 0xC46546
+        case (.claude, true): 0xE69377
+        }
+    }
+
+    /// Hand-drawn vector path on a 16x16 coordinate grid, fitted to `frame`.
+    public func path(in frame: CGRect) -> Path {
+        let scale = min(frame.width, frame.height) / 16
+        let move = CGAffineTransform(translationX: frame.midX - 8 * scale, y: frame.midY - 8 * scale)
+        let transform = CGAffineTransform(scaleX: scale, y: scale).concatenating(move)
+        return designPath.applying(transform)
+    }
+
+    public var isFilled: Bool {
+        switch self {
+        case .deepseek, .minimax, .kimi, .glm: true
+        case .openai, .grok, .claude: false
+        }
+    }
+
+    private var designPath: Path {
+        var p = Path()
+        switch self {
+        case .openai:
+            // Six-petal hexagonal knot: six evenly rotated rounded petals around a hollow core.
+            let center = CGPoint(x: 8, y: 8)
+            for step in 0..<6 {
+                let angle = Double(step) * (.pi / 3)
+                var petal = Path()
+                petal.move(to: CGPoint(x: 8, y: 5.2))
+                petal.addCurve(to: CGPoint(x: 11.4, y: 3.3),
+                               control1: CGPoint(x: 8.6, y: 2.2),
+                               control2: CGPoint(x: 10.6, y: 1.9))
+                petal.addCurve(to: CGPoint(x: 10.6, y: 8.0),
+                               control1: CGPoint(x: 13.0, y: 4.5),
+                               control2: CGPoint(x: 12.6, y: 7.0))
+                let rotated = petal.applying(
+                    CGAffineTransform(translationX: -center.x, y: -center.y)
+                        .concatenating(CGAffineTransform(rotationAngle: angle))
+                        .concatenating(CGAffineTransform(translationX: center.x, y: center.y))
+                )
+                p.addPath(rotated)
+            }
+        case .deepseek:
+            // Stylized whale silhouette facing left with a sweeping forked tail on the right.
+            p.move(to: CGPoint(x: 2.0, y: 9.2))
+            p.addCurve(to: CGPoint(x: 7.4, y: 3.6),
+                       control1: CGPoint(x: 2.0, y: 5.4),
+                       control2: CGPoint(x: 4.4, y: 3.6))
+            p.addCurve(to: CGPoint(x: 11.4, y: 7.4),
+                       control1: CGPoint(x: 9.6, y: 3.6),
+                       control2: CGPoint(x: 10.7, y: 5.5))
+            p.addQuadCurve(to: CGPoint(x: 14.3, y: 4.5), control: CGPoint(x: 12.7, y: 6.4))
+            p.addQuadCurve(to: CGPoint(x: 13.0, y: 8.4), control: CGPoint(x: 14.6, y: 6.8))
+            p.addQuadCurve(to: CGPoint(x: 14.4, y: 11.4), control: CGPoint(x: 14.5, y: 9.8))
+            p.addQuadCurve(to: CGPoint(x: 11.1, y: 9.8), control: CGPoint(x: 12.4, y: 11.4))
+            p.addCurve(to: CGPoint(x: 5.6, y: 12.6),
+                       control1: CGPoint(x: 9.8, y: 11.8),
+                       control2: CGPoint(x: 7.8, y: 12.6))
+            p.addCurve(to: CGPoint(x: 2.0, y: 9.2),
+                       control1: CGPoint(x: 3.4, y: 12.6),
+                       control2: CGPoint(x: 2.0, y: 11.2))
+            p.closeSubpath()
+        case .minimax:
+            // Five-bar wave M equalizer mark.
+            let bars: [(x: CGFloat, y: CGFloat, h: CGFloat)] = [
+                (1.8, 5.2, 7.6),
+                (4.4, 3.0, 9.8),
+                (7.0, 6.0, 6.8),
+                (9.6, 3.0, 9.8),
+                (12.2, 5.2, 7.6),
+            ]
+            for bar in bars {
+                p.addRoundedRect(in: CGRect(x: bar.x, y: bar.y, width: 1.9, height: bar.h),
+                                 cornerSize: CGSize(width: 0.95, height: 0.95))
+            }
+        case .kimi:
+            // Geometric K with Moonshot accent dot in upper right.
+            p.addRoundedRect(in: CGRect(x: 2.4, y: 2.4, width: 2.4, height: 11.2),
+                             cornerSize: CGSize(width: 1.1, height: 1.1))
+            var upper = Path()
+            upper.move(to: CGPoint(x: 5.6, y: 8.1))
+            upper.addLine(to: CGPoint(x: 10.6, y: 2.6))
+            upper.addLine(to: CGPoint(x: 13.0, y: 2.6))
+            upper.addLine(to: CGPoint(x: 7.6, y: 8.4))
+            upper.closeSubpath()
+            p.addPath(upper)
+            var lower = Path()
+            lower.move(to: CGPoint(x: 6.4, y: 7.7))
+            lower.addLine(to: CGPoint(x: 8.5, y: 7.2))
+            lower.addLine(to: CGPoint(x: 13.4, y: 13.6))
+            lower.addLine(to: CGPoint(x: 10.8, y: 13.6))
+            lower.closeSubpath()
+            p.addPath(lower)
+            p.addEllipse(in: CGRect(x: 11.6, y: 5.2, width: 2.4, height: 2.4))
+        case .glm:
+            // Crisp geometric Z-prism emblem.
+            p.move(to: CGPoint(x: 2.6, y: 2.8))
+            p.addLine(to: CGPoint(x: 13.4, y: 2.8))
+            p.addLine(to: CGPoint(x: 13.4, y: 5.0))
+            p.addLine(to: CGPoint(x: 6.2, y: 11.0))
+            p.addLine(to: CGPoint(x: 13.4, y: 11.0))
+            p.addLine(to: CGPoint(x: 13.4, y: 13.2))
+            p.addLine(to: CGPoint(x: 2.6, y: 13.2))
+            p.addLine(to: CGPoint(x: 2.6, y: 11.0))
+            p.addLine(to: CGPoint(x: 9.8, y: 5.0))
+            p.addLine(to: CGPoint(x: 2.6, y: 5.0))
+            p.closeSubpath()
+        case .grok:
+            // Open ring cut by a bold diagonal slash.
+            p.addArc(center: CGPoint(x: 8, y: 8.2), radius: 5.2,
+                     startAngle: .degrees(32), endAngle: .degrees(325), clockwise: false)
+            p.move(to: CGPoint(x: 3.0, y: 13.2))
+            p.addLine(to: CGPoint(x: 13.6, y: 2.4))
+        case .claude:
+            // Eight-ray starburst sparkle mark.
+            let center = CGPoint(x: 8, y: 8)
+            for step in 0..<8 {
+                let angle = Double(step) * (.pi / 4)
+                let radius: CGFloat = step.isMultiple(of: 2) ? 6.0 : 4.7
+                p.move(to: center)
+                p.addLine(to: CGPoint(x: center.x + cos(angle) * radius,
+                                      y: center.y + sin(angle) * radius))
+            }
+        }
+        return p
+    }
+}
+
+/// Renders a crisp 12-13pt vector model provider mark without loading external resources.
+public struct ModelBrandIcon: View {
+    public let brand: ModelBrand
+    public var size: CGFloat
+    @Environment(\.colorScheme) private var scheme
+
+    public init(brand: ModelBrand, size: CGFloat = 12.5) {
+        self.brand = brand
+        self.size = size
+    }
+
+    public var body: some View {
+        let color = Color(hex: brand.hex(dark: scheme == .dark))
+        Canvas { context, canvasSize in
+            let frame = CGRect(origin: .zero, size: canvasSize)
+            let path = brand.path(in: frame)
+            if brand.isFilled {
+                context.fill(path, with: .color(color))
+            } else {
+                let stroke = max(1.15, min(canvasSize.width, canvasSize.height) / 16 * 1.55)
+                context.stroke(path, with: .color(color),
+                               style: StrokeStyle(lineWidth: stroke, lineCap: .round, lineJoin: .round))
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
     }
 }

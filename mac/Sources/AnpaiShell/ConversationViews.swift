@@ -884,14 +884,15 @@ struct ConversationList: View {
             ForEach(bots, id: \.id) { bot in
                 let selected = !decisionsShown && !eventsShown && model.expandedDecision == nil && model.selectedBotID == bot.id
                 let detail = model.detail(for: bot)
+                let staff = !BotAvatarStyle.supervisorTypes.contains(bot.type)
                 Button { choose(bot.id) } label: {
                     HStack(spacing: Space.s) {
                         BotAvatar(style: BotAvatarStyle.resolve(id: bot.id, type: bot.type, avatar: bot.avatar, dark: dark),
                                   status: detail.status,
+                                  statusAlignment: staff ? .topLeading : .bottomTrailing,
                                   ringColor: ChatPalette.surface(selected ? .selected : .sidebar, dark: dark))
                         // A supervisor answering shows that in the conversation itself, so its row keeps only
-                        // the name while selected; a staff member's live line stays, it names the task.
-                        let staff = !BotAvatarStyle.supervisorTypes.contains(bot.type)
+                        // the name while selected; a staff member's row always shows its clean model line.
                         let previewLine = (!detail.line.isEmpty && (staff || !selected || !detail.answering)) ? detail.line : nil
                         VStack(alignment: .leading, spacing: Space.xxs) {
                             HStack(spacing: Space.xs) {
@@ -907,11 +908,16 @@ struct ConversationList: View {
                             }
                             .motionPresence(detail.time != nil, tier: .micro)
                             if let previewLine {
-                                Text(verbatim: previewLine).font(.system(size: 12.5))
-                                    .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
-                                    .contentTransition(Motion.content(.text))
-                                    .animation(Motion.animation(.micro), value: previewLine)
-                                    .transition(Motion.fade)
+                                HStack(spacing: 4) {
+                                    if staff, let brand = detail.modelBrand {
+                                        ModelBrandIcon(brand: brand, size: 12.5)
+                                    }
+                                    Text(verbatim: previewLine).font(.system(size: 12.5))
+                                        .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                                        .contentTransition(Motion.content(.text))
+                                        .animation(Motion.animation(.micro), value: previewLine)
+                                }
+                                .transition(Motion.fade)
                             }
                         }
                         .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
@@ -1204,60 +1210,27 @@ extension ConversationModel {
     }
 }
 
-/// The supervisor's live bar: what its staff are running right now, under the conversation's own
-/// banner and above the timeline. Nothing is drawn while nothing is running, waiting or just
-/// finished; each card opens that person's conversation at the run's own session.
+/// The supervisor's live worker strip: compact minimal avatar tiles above the timeline (name on top,
+/// avatar with top-left status dot in the middle, single-line task summary below). Clicking any tile
+/// jumps directly to that staff member's run session.
 struct SupervisorWorkersBar: View {
     let model: ConversationModel
-    @State private var expanded = true
     @Environment(\.colorScheme) private var scheme
 
     private var dark: Bool { scheme == .dark }
 
     var body: some View {
-        let runs = model.supervisorRuns()
-        let summary = SupervisorRun.summary(runs)
+        let tiles = model.supervisorWorkerTiles(dark: dark)
         VStack(spacing: 0) {
-            if !runs.isEmpty {
-                VStack(alignment: .leading, spacing: Space.xs) {
-                    HStack(spacing: Space.xs) {
-                        Text(summary)
-                            .font(.system(size: Metrics.chatNote, weight: .semibold))
-                            .contentTransition(Motion.content(.text))
-                            .animation(Motion.animation(.micro), value: summary)
-                        if model.connection == .unavailable {
-                            Text("离线前的状态")
-                                .font(.system(size: Metrics.chatCaption))
-                                .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
-                        }
-                        Spacer(minLength: 0)
-                        Button {
-                            withAnimation(Motion.animation(.quick)) { expanded.toggle() }
-                        } label: {
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .medium))
-                                .motionDisclosureRotation(expanded)
-                                .frame(width: Metrics.chatAction, height: Metrics.chatAction)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(ChatButtonStyle())
-                        .accessibilityLabel(expanded ? "收起手下动态" : "展开手下动态")
-                        .accessibilityValue(expanded ? "已展开" : "已收起")
-                        .accessibilityIdentifier("supervisor-workers-toggle")
+            if !tiles.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .top, spacing: Space.xs) {
+                        ForEach(tiles) { item in tileView(item) }
                     }
-                    .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
-                    if expanded {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(alignment: .top, spacing: Space.xs) {
-                                ForEach(runs) { item in card(item) }
-                            }
-                            .padding(.vertical, Space.xxs)
-                        }
-                        .background { OverlayScrollers(hideVertical: true).accessibilityHidden(true) }
-                        .transition(Motion.fade)
-                    }
+                    .padding(.horizontal, Space.m)
+                    .padding(.vertical, 6)
                 }
-                .padding(.leading, Space.m).padding(.trailing, Space.s).padding(.vertical, Space.s)
+                .background { OverlayScrollers(hideVertical: true).accessibilityHidden(true) }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(ChatPalette.surface(.card, dark: dark))
                 .overlay(alignment: .bottom) { Hairline() }
@@ -1267,47 +1240,82 @@ struct SupervisorWorkersBar: View {
             }
         }
         .clipped()
-        .motionPresence(!runs.isEmpty, tier: .standard)
+        .motionPresence(!tiles.isEmpty, tier: .standard)
     }
 
-    /// One run: who, which task (one line; the whole title on hover), its state and when it began.
-    private func card(_ item: SupervisorRun) -> some View {
-        let bot = model.bots.first { $0.id == item.run.executor }
-        let name = bot.map { DisplayText.clean($0.name) } ?? "执行员"
-        let title = DisplayText.clean(item.task.title)
-        let started = model.sessions.first { $0.id == item.run.session_id }?.started_at
-        return Button {
-            model.openWorker(botID: item.run.executor, sessionID: item.run.session_id)
+    private func tileView(_ item: SupervisorWorkerTile) -> some View {
+        Button {
+            model.openWorker(botID: item.botID, sessionID: item.sessionID)
         } label: {
-            VStack(alignment: .leading, spacing: Space.xxs) {
-                HStack(spacing: Space.xs) {
-                    BotAvatar(style: BotAvatarStyle.resolve(id: item.run.executor, type: bot?.type ?? "worker",
-                                                            avatar: bot?.avatar ?? BotAvatarStyle.defaultAvatar, dark: dark),
-                              size: Metrics.avatar, status: item.mark,
-                              ringColor: ChatPalette.surface(.card, dark: dark))
-                    Text(name)
-                        .font(.system(size: Metrics.chatNote, weight: .semibold))
-                        .lineLimit(1).truncationMode(.tail)
-                    Spacer(minLength: 0)
-                    if let time = item.time(sessionStartedAt: started, now: model.currentTime) {
-                        Text(verbatim: time)
-                            .font(.system(size: Metrics.chatCaption)).monospacedDigit()
-                            .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
-                    }
-                }
-                Text(verbatim: WorkerActivity.shortTitle(title))
-                    .font(.system(size: Metrics.chatCaption))
-                    .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
-                    .lineLimit(1).truncationMode(.tail)
-                StatusLabel(item.status)
-                    .font(.system(size: Metrics.chatCaption))
+            VStack(spacing: 4) {
+                Text(verbatim: item.name)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                BotAvatar(style: item.style, size: 35, status: item.statusMark,
+                          statusAlignment: .topLeading,
+                          statusMuted: item.offline,
+                          ringColor: ChatPalette.surface(.card, dark: dark))
+                Text(verbatim: item.summary)
+                    .font(.system(size: 11))
+                    .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
-            .frame(width: 220, alignment: .leading)
-            .help(title)
+            .frame(width: 82)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .help(item.helpText)
         }
         .buttonStyle(ChatRowButtonStyle())
-        .accessibilityIdentifier("supervisor-worker-\(item.run.id)")
-        .accessibilityLabel("\(name)，\(item.status.text)，\(WorkerActivity.shortTitle(title))")
+        .accessibilityIdentifier("supervisor-worker-\(item.id)")
+        .accessibilityLabel(item.accessibilityLabel)
+    }
+}
+
+/// Centered minimal Grok Bot style internal message notice (`消息来自 [avatar] 名字` / `已派任务给 [avatar] 名字`).
+struct BotNoticeRow: View {
+    let row: ConversationModel.History
+    let notice: ConversationModel.History.BotNotice
+    let model: ConversationModel
+    @Environment(\.colorScheme) private var scheme
+
+    private var dark: Bool { scheme == .dark }
+
+    var body: some View {
+        let peerID = notice.peerBotID
+        let peer = model.bots.first { $0.id == peerID }
+        let peerName = peer.map { DisplayText.clean($0.name) } ?? DisplayText.clean(peerID)
+        let style = BotAvatarStyle.resolve(id: peer?.id ?? peerID, type: peer?.type ?? "worker",
+                                           avatar: peer?.avatar ?? BotAvatarStyle.defaultAvatar, dark: dark)
+        let content = HStack(spacing: 5) {
+            Text(verbatim: notice.prefix)
+            BotAvatar(style: style, size: 16)
+            Text(verbatim: peerName).fontWeight(.medium)
+        }
+        .font(.system(size: Metrics.chatCaption))
+        .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+
+        Group {
+            if let peer {
+                Button {
+                    model.openWorker(botID: peer.id, sessionID: nil)
+                } label: {
+                    content
+                }
+                .buttonStyle(ChatButtonStyle(radius: 8))
+                .help("查看 \(peerName) 的会话详情")
+            } else {
+                content
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .center)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(notice.prefix) \(peerName)")
+        .accessibilityIdentifier("conversation-bot-notice-\(row.id)")
     }
 }
 
@@ -1420,6 +1428,10 @@ struct ConversationView: View {
         }
     }
 
+    @ViewBuilder private func botNoticeRow(_ row: ConversationModel.History, notice: ConversationModel.History.BotNotice) -> some View {
+        BotNoticeRow(row: row, notice: notice, model: model)
+    }
+
     private func bubble(_ row: ConversationModel.History, width: CGFloat, delivery: ConversationMotion.Message? = nil,
                         streaming: Bool = false) -> some View {
         let shape = UnevenRoundedRectangle(topLeadingRadius: 20, bottomLeadingRadius: 20,
@@ -1429,34 +1441,38 @@ struct ConversationView: View {
                 Text(SessionDate.label(date)).monospacedDigit().font(.system(size: Metrics.chatCaption))
                     .foregroundStyle(ChatPalette.ink(.mute, dark: dark)).frame(maxWidth: .infinity)
             }
-            Group {
-                if row.outgoing {
-                    VStack(alignment: .trailing, spacing: 9) {
-                        outgoingPictures(row, echo: delivery?.echo, width: width)
-                            .opacity(delivery?.isFaint == true ? 0.55 : 1)
-                            .animation(Motion.animation(.micro), value: delivery?.isFaint)
-                        if !row.text.isEmpty || row.failedBody != nil {
-                            OutgoingLayout(column: width) { messageBody(row, width: width, streaming: false) }
-                                .background {
-                                    if let row = delivery {
-                                        shape.fill(ChatPalette.surface(.bubble, dark: dark))
-                                            .opacity(row.isFaint ? 0.55 : 1)
-                                            .animation(Motion.animation(.micro), value: row.isFaint)
+            if let notice = row.botNotice {
+                botNoticeRow(row, notice: notice)
+            } else {
+                Group {
+                    if row.outgoing {
+                        VStack(alignment: .trailing, spacing: 9) {
+                            outgoingPictures(row, echo: delivery?.echo, width: width)
+                                .opacity(delivery?.isFaint == true ? 0.55 : 1)
+                                .animation(Motion.animation(.micro), value: delivery?.isFaint)
+                            if !row.text.isEmpty || row.failedBody != nil {
+                                OutgoingLayout(column: width) { messageBody(row, width: width, streaming: false) }
+                                    .background {
+                                        if let row = delivery {
+                                            shape.fill(ChatPalette.surface(.bubble, dark: dark))
+                                                .opacity(row.isFaint ? 0.55 : 1)
+                                                .animation(Motion.animation(.micro), value: row.isFaint)
+                                        }
                                     }
-                                }
-                                .overlay {
-                                    let unconfirmed = delivery?.echo?.phase == .sendUnconfirmed
-                                    shape.stroke(ShellPalette.warningText(dark), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
-                                        .opacity(unconfirmed ? 1 : 0)
-                                        .animation(Motion.animation(.micro), value: unconfirmed)
-                                        .allowsHitTesting(false)
-                                }
+                                    .overlay {
+                                        let unconfirmed = delivery?.echo?.phase == .sendUnconfirmed
+                                        shape.stroke(ShellPalette.warningText(dark), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                                            .opacity(unconfirmed ? 1 : 0)
+                                            .animation(Motion.animation(.micro), value: unconfirmed)
+                                            .allowsHitTesting(false)
+                                    }
+                            }
                         }
+                    } else {
+                        messageBody(row, width: width, streaming: streaming).lineSpacing(5).fixedSize(horizontal: false, vertical: true)
                     }
-                } else {
-                    messageBody(row, width: width, streaming: streaming).lineSpacing(5).fixedSize(horizontal: false, vertical: true)
-                }
-            }.frame(maxWidth: .infinity, alignment: row.outgoing ? .trailing : .leading)
+                }.frame(maxWidth: .infinity, alignment: row.outgoing ? .trailing : .leading)
+            }
         }
         .font(.system(size: Metrics.chatBody)).foregroundStyle(ChatPalette.ink(.primary, dark: dark))
         .animation(Motion.animation(.standard), value: row.failedBody != nil)
@@ -2140,20 +2156,17 @@ struct ConversationView: View {
         .frame(width: ChatLayout.readingWidth(width))
         .background(ChatPalette.composer(dark), in: shape)
         .overlay {
-            shape.strokeBorder(ChatPalette.composerEdge(focused: editing, dark: dark))
-                .animation(Motion.animation(.micro), value: editing)
-                .allowsHitTesting(false)
+            shape.strokeBorder(
+                ChatPalette.composerEdge(focused: editing, dark: dark)
+                    .opacity(editing ? (dark ? 0.58 : 0.45) : 1),
+                lineWidth: 1
+            )
+            .animation(Motion.animation(.micro), value: editing)
+            .allowsHitTesting(false)
         }
-        .overlay {
-            // The same 2pt keyboard ring the fields use, on the composer's own corners.
-            shape.strokeBorder(ChatPalette.focus(dark), lineWidth: 2)
-                .padding(-2)
-                .opacity(editing ? 1 : 0)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-                .animation(Motion.animation(.micro), value: editing)
-        }
-        .shadow(color: .black.opacity(dark ? 0.14 : 0.07), radius: 8, y: 2)
+        .shadow(color: .black.opacity(editing ? (dark ? 0.24 : 0.11) : (dark ? 0.14 : 0.06)),
+                radius: editing ? 12 : 8, y: editing ? 3 : 2)
+        .animation(Motion.animation(.micro), value: editing)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("conversation-composer")
         #if DEBUG

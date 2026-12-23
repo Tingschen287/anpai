@@ -5,7 +5,7 @@ from core.api import APIError
 from core.backend.events import rows
 from core.backend.registry import validate
 
-from test_tasks import TaskFixture
+from tests.core.backend.test_tasks import TaskFixture
 
 BOT_ID = 'a' * 32
 TASK = {'title': '补全主管工具 schema', 'owner_bot': BOT_ID, 'change': True}
@@ -33,9 +33,9 @@ class SupervisorToolTests(TaskFixture):
         validate('Error', {'error': {'code': error.code, 'message': error.message, 'request_id': 'f' * 32}})
         return error.message
 
-    def running_turn(self):
+    def running_turn(self, session=None):
         turn = uuid.uuid4().hex
-        self.store.create_turn(turn, self.session_row['id'])
+        self.store.create_turn(turn, (session or self.session_row)['id'])
         self.addCleanup(self.store.transition_turn, turn, 'succeeded')
         return turn
 
@@ -48,7 +48,8 @@ class SupervisorToolTests(TaskFixture):
         # Without a saved table the roles follow the Bot types, as _role_policy does.
         self.assertEqual(body['dispatch_roles'], ['code', 'code-hard', 'lookup', 'review', 'reviewer', 'worker'])
         self.assertEqual({key: body[key] for key in window}, window)
-        self.assertEqual(set(body), set(window) | {'supervisor_bot_id', 'session_id', 'dispatch_roles'})
+        self.assertEqual(set(body), set(window) | {'supervisor_bot_id', 'session_id', 'dispatch_roles', 'active_runs'})
+        self.assertEqual(body['active_runs'], [])
         for key in ('name', 'definition', 'executors', 'brief', 'studio'):
             self.assertNotIn(key, body)
 
@@ -60,16 +61,76 @@ class SupervisorToolTests(TaskFixture):
         self.assertEqual(body['dispatch_roles'], ['code'])
 
     def test_get_status_keeps_its_published_shapes(self):
-        window = self.call('get_status')[1]
+        _, window = self.call('get_status')
+        worker_session, worker_headers = self.session(self.worker)
+        task = self.task(self.lead, change=False)
+        self.store.create_run('owned-run', self.run_input(task, worker_session), status='running')
+        self.assertEqual(self.call('get_status'), (200, window))
         self.running_turn()
         status, plain = self.backend.handle('get_status', {}, {}, None, self.headers, session_callback=True)
         self.assertEqual((status, plain), (200, window))
         validate('Status', plain)
         self.assertNotIn('supervisor_bot_id', plain)
-        worker_session, worker_headers = self.session(self.worker)
         status, brief = self.backend.handle('get_status', {}, {}, None, worker_headers, session_callback=True)
         self.assertEqual((status, brief), (200, {'service': 'anpai', 'contract_version': window['contract_version'],
                                                  'session_id': worker_session['id'], 'state': worker_session['state']}))
+
+    def test_status_runs_are_scoped_to_the_task_owner(self):
+        other = self.bot('other lead', kind='supervisor')
+        other_session, other_headers = self.session(other)
+        worker_session, _ = self.session(self.worker)
+        # A created a task for B. Both tasks have the same executor.
+        creator = 'session:' + self.session_row['id']
+        for task_id, owner in (('task-a', self.lead), ('task-b', other)):
+            task = self.store.create_task(task_id, {'title': task_id, 'owner_bot': owner['id'], 'change': False},
+                                          creator)
+            self.store.create_run('run-' + task_id, self.run_input(task, worker_session), status='running')
+        self.store.transition_run('run-task-a', 'done', verdict='pass')
+        self.running_turn()
+        self.running_turn(other_session)
+
+        for headers, task_id, status, verdict in ((self.headers, 'task-a', 'succeeded', 'pass'),
+                                                  (other_headers, 'task-b', 'running', 'pending')):
+            with self.subTest(task_id=task_id):
+                _, body = self.tool({'tool': 'status'}, headers)
+                self.assertEqual(body['active_runs'], [{
+                    'task_id': task_id, 'task_title': task_id, 'task_state': 'running', 'run_id': 'run-' + task_id,
+                    'executor_bot_id': self.worker['id'], 'executor_name': self.worker['name'],
+                    'status': status, 'verdict': verdict, 'session_id': worker_session['id'],
+                }])
+
+    def test_status_run_title_is_cleaned_and_redacted_before_truncation(self):
+        configured = 'fixture-credential-' + 'z' * 125
+        self.backend.intake.files.secrets = (configured,)
+        title = f'查\u202e看\x00\n{configured}\tpassword=fixture-value ' + '测' * 120
+        task = self.store.create_task('t', {'title': title, 'owner_bot': self.lead['id'], 'change': False}, 'local')
+        worker_session, _ = self.session(self.worker)
+        self.store.create_run('run', self.run_input(task, worker_session), status='running')
+        self.running_turn()
+
+        _, body = self.tool({'tool': 'status'})
+        summary = body['active_runs'][0]['task_title']
+        self.assertEqual(len(summary), 120)
+        self.assertEqual(summary, ('查看 [REDACTED] password=[REDACTED] ' + '测' * 120)[:120])
+        self.assertEqual(self.store.get_task(task['id'])['title'], title)
+
+    def test_status_limits_runs_and_prefers_active_then_latest_finished(self):
+        worker_session, _ = self.session(self.worker)
+        finished = [f'finished-{n:02}' for n in range(22, -1, -1)]
+        for run_id in ('running', 'unknown', *finished, 'queued'):
+            task = self.store.create_task(
+                'task-' + run_id, {'title': 'Work', 'owner_bot': self.lead['id'], 'change': False}, 'local')
+            self.store.create_run(run_id, self.run_input(task, worker_session),
+                                  status='queued' if run_id == 'queued' else 'running')
+            if run_id == 'unknown':
+                self.store.transition_run(run_id, 'unknown')
+            elif run_id.startswith('finished-'):
+                self.store.transition_run(run_id, 'done')
+        self.running_turn()
+
+        _, body = self.tool({'tool': 'status'})
+        self.assertEqual([run['run_id'] for run in body['active_runs']],
+                         ['unknown', 'running', *reversed(finished[-18:])])
 
     def test_status_is_still_one_read_per_turn_and_closed_to_other_sessions(self):
         self.running_turn()
