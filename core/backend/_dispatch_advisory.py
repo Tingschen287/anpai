@@ -18,7 +18,10 @@ from .events import rows
 from .redact import redact
 
 _FILES = ('routing.json', 'owner-rules.json', 'project-rules.json', 'dispatch-config.json')
+_MODEL_PART = r'[a-zA-Z0-9][a-zA-Z0-9_.:+@-]{0,63}'
+_MODEL = re.compile(rf'{_MODEL_PART}(?:/{_MODEL_PART})?')
 _ID = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.:+@-]{0,127}')
+_EFFORT = re.compile(rf'{_ID.pattern}|低|中|高|更高|最高')
 
 
 def _source(config, deadline):
@@ -87,8 +90,16 @@ class Trial:
         self.pause = False
         self.gap = None
 
-    def safe(self, value):
-        return bool(_ID.fullmatch(value) and redact(value, secrets=self.backend.redaction_values()) == value)
+    def safe(self, value, pattern=_ID):
+        return (isinstance(value, str) and bool(pattern.fullmatch(value))
+                and redact(value, secrets=self.backend.redaction_values()) == value)
+
+    def safe_model(self, value):
+        return self.safe(value, _MODEL) and len(value) <= 128 and '..' not in value and ':/' not in value
+
+    def safe_candidate(self, candidate):
+        return (self.safe_model(candidate['model']) and self.safe(candidate['effort'], _EFFORT)
+                and all(self.safe(candidate[key]) for key in ('bot_id', 'cli', 'role_type')))
 
     def ask(self, task_id, attempted):
         from .dispatching import _role_policy
@@ -103,7 +114,7 @@ class Trial:
         candidates = [dict(bot_id=k, role_type=v['definition']['type'],
                            **{field: settings.executors[k][field] for field in ('cli', 'model', 'effort')})
                       for k, v in bots.items() if k in settings.executors]
-        if (not all(self.safe(v) for c in candidates for v in c.values())
+        if (not all(self.safe_candidate(c) for c in candidates)
                 or not all(self.safe(v) for v in [self.role, *attempted])
                 or self.pinned and self.pinned not in self.versions):
             self.discard('invalid_candidate')
@@ -152,7 +163,7 @@ class Trial:
                 for k, r in ranked.items()):
             self.discard('invalid_candidate')
             return
-        gaps = [g['model'] for g in result['unregistered_models'] if self.safe(g['model'])]
+        gaps = [g['model'] for g in result['unregistered_models'] if self.safe_model(g['model'])]
         self.ranked = ranked
         first = next(iter(ranked), None)
         self.audit.update(plugin_choice=first, recommended_host=ranked[first]['recommended_host'] if first else None,
@@ -213,6 +224,8 @@ class Trial:
     def selected(self, run):
         name = run['executor']
         self.audit['run_id'] = run['id']
+        if self.safe_model(run['model']):
+            self.audit['actual_model'] = run['model']
         if self.safe(name):
             self.audit['actual_choice'] = name
             self.audit['legacy_choice'] = self.audit['legacy_choice'] or name
@@ -247,6 +260,7 @@ def trial(backend, task_id, role, *, pinned=None, previous=None):
         item.audit.update(actual_host=None, actual_choice=None)
         item.audit.pop('host_notice', None)
         item.audit.pop('run_id', None)
+        item.audit.pop('actual_model', None)
         raise
     finally:
         try:

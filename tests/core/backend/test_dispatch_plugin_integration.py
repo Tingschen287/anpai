@@ -1,7 +1,9 @@
 """Only synthetic employees, local stdio, and disposable ledgers."""
 import asyncio
+import io
 import json
 import os
+import runpy
 import subprocess
 import sys
 import threading
@@ -76,6 +78,87 @@ class Integration(TaskFixture):
     def audit(self):
         return json.loads(rows(self.store, "SELECT response FROM idempotency WHERE path='/dispatch/advisory' "
                                "ORDER BY rowid DESC")[0]['response'])
+
+    def test_builtin_interpreter(self):
+        self.assertEqual(self.host.connections['dispatch'].manifest['run'][0], sys.executable)
+
+    def test_cli_dispatch_policy(self):
+        path = self.directory / 'm3.json'
+        argv = ['core.api', '--m3-config', str(path), '--data-dir', str(self.directory)]
+
+        def parse(value):
+            path.write_text(json.dumps(value))
+            path.chmod(0o600)
+            # Stop immediately after parsing, before service startup.
+            with patch.object(sys, 'argv', argv), patch('sys.stderr', new_callable=io.StringIO) as stderr, \
+                    patch('core.limits.load_config', side_effect=SystemExit(0)), self.assertRaises(SystemExit) as cm:
+                runpy.run_module('core.api.__main__', run_name='__main__')
+            return cm.exception.code, stderr.getvalue()
+
+        repo = dict(enabled=True, mode='active', advisory_roles=['lookup'], timeout_s=.4,
+                    policy_repo=str(self.policy), policy_subdir='skills/dispatch', metrics_db=str(self.db))
+        for policy in ({}, self.config, repo):
+            self.assertEqual(parse({'dispatch_policy': policy}), (0, ''))
+        for policy in (None, [], {'unknown': 1}, {'enabled': 1}, {'mode': 'auto'},
+                       {'advisory_roles': 'lookup'}, {'advisory_roles': [1]}, {'advisory_roles': ['a/b']},
+                       {'timeout_s': True}, {'timeout_s': 0}, {'timeout_s': .6}, {'timeout_s': '0.1'},
+                       {'policy_dir': 'relative'}, {'metrics_db': 1}, dict(repo, policy_dir=str(self.policy)),
+                       dict(repo, policy_subdir='../policy'), dict(repo, policy_subdir='/policy')):
+            with self.subTest(policy=policy):
+                code, error = parse({'dispatch_policy': policy})
+                self.assertEqual(code, 2)
+                self.assertIn('invalid M3 configuration', error)
+        self.assertEqual(parse({'dispatch_policy': repo, 'unexpected': True})[0], 2)
+
+    def provider_policy(self):
+        routing = base_routing()
+        routing['roles']['lookup'] = {'primary': ['exec-a', 'exec-b', 'exec-c']}
+        models = ['jwipc/k3.2-flash', 'jwipc/deepseek-v4.1-flash', 'jwipc/MiniMax-M4']
+        for name, model in zip(('exec-a', 'exec-b', 'exec-c'), models):
+            routing['executors'][name]['model'] = model
+        write_policy_dir(self.policy, routing=routing)
+        definition = self.store.get_bot(self.second['id'])['definition']
+        definition['executors'][0].update(model=models[1], effort='高')
+        self.call('put_bots_id', definition, headers={'If-Match': '"2"'}, id=self.second['id'])
+        self.enable()
+
+    def test_provider_choice_chinese_effort_and_gap_audit(self):
+        self.provider_policy()
+        status, result = self.dispatch()
+        audit = self.audit()
+        self.assertEqual(status, 201, audit)
+        self.assertIsNone(audit['fallback_reason'], audit)
+        self.assertEqual(audit['plugin_choice'], self.second['id'])
+        self.assertEqual(result['run']['executor'], self.second['id'])
+        self.assertEqual(result['run']['model'], 'jwipc/deepseek-v4.1-flash')
+        self.assertEqual(audit['actual_model'], 'jwipc/deepseek-v4.1-flash')
+        self.assertEqual(result['run']['effort'], '高')
+        self.assertEqual(audit['unregistered_models'], ['jwipc/k3.2-flash', 'jwipc/MiniMax-M4'])
+        self.assertEqual(audit['actual_choice'], self.second['id'])
+
+    def test_provider_gap_in_block_report(self):
+        self.provider_policy()
+        self.call('put_dispatch_rules', {'roles': {'lookup': {'primary': []}}, 'rules': []},
+                  headers={'If-Match': '"0"'})
+        task = self.task(self.lead, headers=self.headers)
+        status, result = self.dispatch(task=task)
+        self.assertEqual(status, 409)
+        notice = '派工推荐了未登记模型 jwipc/k3.2-flash，请先登记对应员工'
+        self.assertEqual(self.audit()['model_notice'], notice)
+        report, = self.backend.dispatch_ledger.blocks(task['id'], result['error']['request_id'], 0, 1)['items']
+        self.assertEqual(report['summary'], notice)
+
+    def test_model_validation_is_field_specific(self):
+        from core.backend._dispatch_advisory import Trial
+        trial = Trial(self.backend, self.config, 'lookup', None)
+        for model in ('C:/m', '/p', 'p/', '..', 'p/a..b', 'p/../q', 'p/m/v', 'p\\m', 'a' * 65,
+                      'a' * 64 + '/' + 'b' * 64):
+            self.assertFalse(trial.safe_model(model), model)
+        candidate = dict(bot_id='bot', model='p/m', cli='fake', role_type='worker')
+        for effort in ('低', '中', '高', '更高', '最高', 'high'):
+            self.assertTrue(trial.safe_candidate(dict(candidate, effort=effort)))
+        for field in ('bot_id', 'cli', 'role_type', 'effort'):
+            self.assertFalse(trial.safe_candidate({**candidate, 'effort': 'high', field: 'p/m'}))
 
     def test_default_off_and_grant_required(self):
         self.assertFalse(self.store.get_plugin_access('dispatch')['enabled'])

@@ -236,7 +236,7 @@ class M3Runtime:
             raise ValueError('插件根目录必须是非链接目录')
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         bundled = Path(__file__).resolve().parents[2] / 'plugins'
-        graph_root = schedule_root = workspace_root = None
+        dispatch_root = graph_root = schedule_root = workspace_root = None
         if 'plugin_dir' not in self.config and bundled.is_dir():
             for source in bundled.iterdir():
                 if source.is_symlink():
@@ -248,6 +248,12 @@ class M3Runtime:
                         schedule_root = destination.resolve()
                     if source.name == 'graph' and _stage_graph(source, destination):
                         graph_root = destination.resolve()
+                    if source.name == 'dispatch' and all(
+                            not (destination / name).is_symlink() and (destination / name).is_file()
+                            and (source / name).is_file()
+                            and (destination / name).read_bytes() == (source / name).read_bytes()
+                            for name in ('manifest.json', 'plugin.py', 'policy_adapter.py')):
+                        dispatch_root = destination.resolve()
                     if source.name == _WORKSPACE:
                         installed = destination / 'manifest.json'
                         if not installed.is_symlink() and installed.is_file() and installed.read_bytes() == (
@@ -288,6 +294,8 @@ class M3Runtime:
                         self.backend.store.register_principal(principal, 'plugin', 'stdio')
             except StoreError:
                 connection.load_error = True
+            if plugin_id == 'dispatch' and connection.cwd == dispatch_root and not connection.load_error:
+                connection.manifest['run'][0] = sys.executable
             if plugin_id == 'graph':
                 if connection.cwd != graph_root:
                     connection.load_error = True

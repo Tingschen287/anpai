@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import re
 import shlex
 import signal
 import stat
@@ -9,6 +10,7 @@ import sys
 from pathlib import Path
 
 from core.backend import Backend, ledger, seed
+from core.backend.dispatch_rules import ROLE
 from core.backend.events import atomic, rows
 from core.backend.registry import LOCAL
 from core.connectors.service import ClaudeCode
@@ -21,6 +23,35 @@ from .service import LocalService
 
 ROOT = Path(__file__).resolve().parents[2]
 MAC_RUNTIME = Path.home() / 'Library' / 'Application Support' / 'Anpai' / 'run'
+
+
+def valid_dispatch_policy(policy):
+    fields = {'enabled', 'mode', 'advisory_roles', 'policy_dir', 'policy_repo',
+              'policy_subdir', 'metrics_db', 'timeout_s'}
+    if not isinstance(policy, dict) or policy.keys() - fields:
+        return False
+    if type(policy.get('enabled', False)) is not bool or policy.get('mode', 'shadow') not in ('shadow', 'active'):
+        return False
+    roles = policy.get('advisory_roles', [])
+    if not isinstance(roles, list) or any(not isinstance(role, str) or not ROLE.fullmatch(role) for role in roles):
+        return False
+    timeout = policy.get('timeout_s', .5)
+    if type(timeout) not in (int, float) or not 0 < timeout <= .5:
+        return False
+    if 'policy_dir' in policy and 'policy_repo' in policy:
+        return False
+    for key in ('policy_dir', 'policy_repo', 'metrics_db'):
+        if key in policy:
+            path = policy[key]
+            if not isinstance(path, str) or '\0' in path or not Path(path).is_absolute():
+                return False
+    if 'policy_subdir' in policy:
+        subdir = policy['policy_subdir']
+        if ('policy_repo' not in policy or not isinstance(subdir, str)
+                or not all(re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9._-]*', part) for part in subdir.split('/'))):
+            return False
+    return True
+
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--data-dir', type=Path, help='default ~/.anpai')
@@ -56,7 +87,9 @@ if args.m3_config:
         with os.fdopen(descriptor, 'r', encoding='utf-8') as stream:
             descriptor = None
             m3_config = json.loads(stream.read())
-        if not isinstance(m3_config, dict) or set(m3_config) - {'limits', 'timezone', 'plugin_sources', 'secrets'}:
+        allowed = {'limits', 'timezone', 'plugin_sources', 'secrets', 'dispatch_policy'}
+        if (not isinstance(m3_config, dict) or m3_config.keys() - allowed
+                or not valid_dispatch_policy(m3_config.get('dispatch_policy', {}))):
             raise ValueError('invalid M3 configuration')
         sources = m3_config.get('plugin_sources', {})
         if not isinstance(sources, dict) or any(not isinstance(k, str) or not isinstance(v, list)

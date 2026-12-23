@@ -61,7 +61,7 @@ class AdviceTests(unittest.IsolatedAsyncioTestCase):
     async def test_base_roundtrip_and_invalid_input(self):
         await self.start(PluginHost)
         for change in (dict(task='extra'), dict(attempted=['x'] * 129),
-                       dict(at_utc='2026-02-30T00:00:00Z'), dict(at_utc='2026-02-30T00:00:00Z\n')):
+                       dict(at_utc='2026-02-30T00:00:00Z'), dict(at_utc='2026-12-23T00:00:00Z\n')):
             with self.assertRaisesRegex(PluginError, 'invalid request'):
                 await self.host.advise_dispatch('policy', PARAMS | change)
         self.assertEqual(await self.ask(), RESULT)
