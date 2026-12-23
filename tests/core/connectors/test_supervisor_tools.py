@@ -85,6 +85,18 @@ class SupervisorToolSchemaTests(unittest.TestCase):
         self.assertEqual(schema, {'type': 'object', 'properties': {}, 'required': [], 'additionalProperties': False})
         self.assertIn('supervisor_bot_id', tools.COMMANDS['status'])
         self.assertIn('dispatch_roles', tools.COMMANDS['status'])
+        self.assertIn('自己名下小弟任务的 active_runs 实时状态', tools.COMMANDS['status'])
+
+    def test_status_mcp_reply_preserves_the_run_summary(self):
+        body = {'service': 'anpai', 'supervisor_bot_id': BOT, 'session_id': 'lead-session', 'dispatch_roles': [],
+                'active_runs': [{'task_id': 'task', 'task_title': '任务', 'task_state': 'running', 'run_id': 'run',
+                                 'executor_bot_id': 'b' * 32, 'executor_name': 'Worker', 'status': 'running',
+                                 'verdict': 'pending', 'session_id': 'worker-session'}]}
+        with patch.object(tools, 'exchange', return_value=(200, body)), \
+                patch.dict(os.environ, {'ANPAI_SESSION': 'session-value'}):
+            reply = tools.reply({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/call', 'params': {'name': 'status'}})
+        self.assertFalse(reply['result']['isError'])
+        self.assertEqual(json.loads(reply['result']['content'][0]['text']), body)
 
 
 class SupervisorToolCallTests(unittest.TestCase):
