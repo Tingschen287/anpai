@@ -19,21 +19,7 @@ class ServicePluginHost(PluginHost):
             while True:
                 packet = await c.queue.get()
                 if 'method' not in packet:
-                    pending = c.pending.pop(packet['id'], None)
-                    if not pending:
-                        raise PluginError('unexpected response id')
-                    method, future = pending
-                    if 'error' in packet:
-                        future.set_exception(PluginError('plugin RPC error'))
-                        continue
-                    branch = {'initialize': 0, 'shutdown': 1, 'lifecycle.deliver': 1,
-                              'schedule.scan': 1, 'action.invoke': 2}[method]
-                    if not valid(RPC['oneOf'][7]['properties']['result']['oneOf'][branch], packet['result']):
-                        future.set_exception(PluginError('wrong result shape'))
-                        raise PluginError('wrong result shape')
-                    if method == 'initialize':
-                        c.state = 'running'
-                    future.set_result(packet['result'])
+                    self._response(c, packet)
                     continue
                 rid, method, params = packet['id'], packet['method'], packet['params']
                 if rid in c.used or len(c.used) >= 4096 or c.state != 'running' or method not in self.handlers:

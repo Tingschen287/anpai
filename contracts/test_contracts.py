@@ -48,6 +48,8 @@ class SchemaTests(unittest.TestCase):
         rpc = read('plugin.fixtures.json')['positive']
         requests = {v['id']:v['method'] for v in rpc if 'method' in v}
         expected = {'initialize':{'protocol_version','capabilities'},'action.invoke':{'output_ref'},'event.emit':{'accepted'},'task.project':{'projection','reason'}}
+        expected['dispatch.advise'] = {'request_id', 'policy_version', 'decision', 'pause_reason',
+                                       'ranked', 'unregistered_models', 'cooldowns', 'rework_notice', 'warnings'}
         for value in rpc:
             if 'result' in value:
                 self.assertEqual(set(value['result']),expected[requests[value['id']]])
