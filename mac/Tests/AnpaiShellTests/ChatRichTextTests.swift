@@ -419,4 +419,52 @@ import Testing
         #expect(views.contains("Text(verbatim: DisplayText.literal(value)).textSelection(.enabled)"))
         #expect(!views.contains("DisplayText.attributed(row.text)"))
     }
+
+    @Test func supervisorReplyTriggeredByWorkerHandoffConfirmsMarkdownWithoutWeakeningExternalBoundary() throws {
+        let workerRef = AnpaiAPI.Ref(path: "fixture", sha256: String(repeating: "c", count: 64))
+        let replyRef = AnpaiAPI.Ref(path: "fixture", sha256: String(repeating: "d", count: 64))
+        let workerHandoff = AnpaiAPI.SessionMessage(
+            seq: 55, session_id: "s", created_at: "today",
+            message: .init(mid: "m55", thread: "s", to: "bot", kind: "handoff",
+                           body_ref: workerRef, from: "orion", trust: "owner", hop: 0),
+            turn_id: "t"
+        )
+        let supervisorReply = AnpaiAPI.SessionMessage(
+            seq: 56, session_id: "s", created_at: "today",
+            message: .init(mid: "m56", thread: "s", to: "orion", kind: "handoff",
+                           body_ref: replyRef, from: "bot", trust: "owner", hop: 0),
+            turn_id: "t"
+        )
+        let handoffTurn = ConversationModel.Turn(id: "t", sessionID: "s", state: "succeeded", inputMID: nil, kind: .conversation)
+        let verified = confirmed([workerHandoff, supervisorReply], turns: [handoffTurn])
+        #expect(verified == ["m56"])
+
+        var row = ConversationModel.History(id: "m56", text: "### 汇总\n**已完成**：修复 `Markdown` 渲染。",
+                                            outgoing: false, turnID: "t", source: supervisorReply)
+        row.applyReceipt(verified)
+        #expect(row.confirmedReply)
+        let rich = try #require(row.richText)
+        #expect(rich.blocks == [
+            .heading(3, [.text("汇总")]),
+            .paragraph([.bold("已完成"), .text("：修复 "), .code("Markdown"), .text(" 渲染。")]),
+        ])
+        #expect(rich.lastPreviewLine == "已完成：修复 Markdown 渲染。")
+
+        // External / untrusted / mismatched handoffs remain unconfirmed.
+        var externalInput = workerHandoff
+        externalInput.message.trust = "external"
+        #expect(confirmed([externalInput, supervisorReply], turns: [handoffTurn]).isEmpty)
+
+        var wrongTarget = supervisorReply
+        wrongTarget.message.to = "someone-else"
+        #expect(confirmed([workerHandoff, wrongTarget], turns: [handoffTurn]).isEmpty)
+
+        var externalSession = session
+        externalSession.origin = "event"
+        #expect(confirmed([workerHandoff, supervisorReply], in: [externalSession], turns: [handoffTurn]).isEmpty)
+
+        var hoppedInput = workerHandoff
+        hoppedInput.message.hop = 1
+        #expect(confirmed([hoppedInput, supervisorReply], turns: [handoffTurn]).isEmpty)
+    }
 }

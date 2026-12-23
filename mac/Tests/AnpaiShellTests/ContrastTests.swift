@@ -311,12 +311,12 @@ struct ContrastTests {
         // shows up here.
         #expect(StableHash.fnv1a32("bot-1") == 0xCA21B948)
         #expect(StableHash.fnv1a32("工程师") == 0xC2C8C25B)
-        #expect(AvatarStyle.staff(id: "bot-1") == AvatarStyle(shape: .circle, fill: AvatarStyle.Tint.clay.hex, eyes: 0xFFFFFF))
+        #expect(AvatarStyle.staff(id: "bot-1") == AvatarStyle(shape: .circle, fill: AvatarStyle.Tint.lagoon.hex, eyes: 0xFFFFFF))
         #expect(AvatarStyle.staff(id: "worker-7") == AvatarStyle(shape: .tilt, fill: AvatarStyle.Tint.violet.hex, eyes: 0xFFFFFF))
         #expect(AvatarStyle.staff(id: "b0e4a1c2-3d5f-4a6b-8c9d-0e1f2a3b4c5d")
                 == AvatarStyle(shape: .gem, fill: AvatarStyle.Tint.jade.hex, eyes: 0xFFFFFF))
-        #expect(AvatarStyle.staff(id: "工程师") == AvatarStyle(shape: .arch, fill: AvatarStyle.Tint.plum.hex, eyes: 0xFFFFFF))
-        // The hash spreads: 60 ids cover all six outlines and all six tints, and none takes the
+        #expect(AvatarStyle.staff(id: "工程师") == AvatarStyle(shape: .arch, fill: AvatarStyle.Tint.iris.hex, eyes: 0xFFFFFF))
+        // The hash spreads: 60 ids cover all six outlines and all twelve tints, and none takes the
         // supervisor's rounded square.
         let styles = (0..<60).map { AvatarStyle.staff(id: "bot-\($0)") }
         #expect(Set(styles.map(\.shape)) == Set(AvatarShape.staff))

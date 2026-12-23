@@ -297,9 +297,10 @@ extension ConversationTests {
 
     // MARK: The roster row of a staff member
 
-    /// A staff member's second line is its live state, else the CLI and model it runs on or its
-    /// role. Its `brief`, a path in the skills directory, never reaches the row.
-    @Test func staffRowsShowTheirLiveStateAndNeverTheirBriefPath() async throws {
+    /// A staff member's second line is its clean model name + Chinese thinking effort (with brand
+    /// logo), never its CLI name, task summary or brief path. Its live activity still drives the
+    /// avatar mark (`running`, `unknown`, `failed`, or nil).
+    @Test func staffRowsShowCleanModelAndEffortAndTrackLiveStatusWithoutBriefPath() async throws {
         let transport = RunsTransport()
         let (model, token) = try Fixture.model(transport)
         defer { try? FileManager.default.removeItem(at: token) }
@@ -312,25 +313,26 @@ extension ConversationTests {
         model.selectedBotID = "lead"; model.connection = .connected
 
         let idle = model.detail(for: coder)
-        #expect(idle.line == "Codex · gpt-6.3-astra" && idle.status == nil && !idle.answering && idle.time == nil)
-        #expect(model.detail(for: reviewer).line == "验收员")
-        #expect(model.detail(for: unknownCLI).line == "some-cli")
+        #expect(idle.line == "gpt-6.3-astra · 高" && idle.modelBrand == .openai && idle.status == nil && !idle.answering && idle.time == nil)
+        #expect(!idle.line.contains("Codex"))
+        #expect(model.detail(for: reviewer).line == "验收员" && model.detail(for: reviewer).modelBrand == nil)
+        #expect(model.detail(for: unknownCLI).line == "执行员" && model.detail(for: unknownCLI).modelBrand == nil)
         #expect(!model.detail(for: coder).line.contains("ai/01.assets") && !model.detail(for: reviewer).line.contains("ai/01.assets"))
         // A supervisor keeps its own row: the last reply, never a worker line.
         #expect(model.detail(for: lead).line == path && model.workerActivity(for: "lead") == .idle)
 
-        // A busy session with no known run is work.
+        // A busy session with no known run sets status = running while line stays clean model+effort.
         model.sessions = [try session("s1", bot: "w1", state: "busy")]
         let busy = model.detail(for: coder)
-        #expect(busy.line == "正在干活" && busy.status == "running")
+        #expect(busy.line == "gpt-6.3-astra · 高" && busy.status == "running")
         #expect(model.workerActivity(for: "w1").phase == .running && model.workerActivity(for: "w1").runID == nil)
         // A starting one too.
         model.sessions = [try session("s1", bot: "w1", state: "starting")]
-        #expect(model.detail(for: coder).line == "正在干活")
-        // A session the service cannot confirm asks for attention.
+        #expect(model.detail(for: coder).status == "running")
+        // A session the service cannot confirm asks for attention via status without polluting line 2.
         model.sessions = [try session("s1", bot: "w1", state: "unknown")]
         let unknown = model.detail(for: coder)
-        #expect(unknown.line == "超时待确认" && unknown.status == "unknown")
+        #expect(unknown.line == "gpt-6.3-astra · 高" && unknown.status == "unknown")
 
         // A run the task list names: the roster reads the task's runs once per update.
         model.sessions = [try session("s1", bot: "w1", state: "busy")]
@@ -338,7 +340,7 @@ extension ConversationTests {
         model.apply(try streamEvent(1, "task.updated", taskJSON("t1", owner: "lead")))
         await model.waitForWorkerRuns()
         let running = model.detail(for: coder)
-        #expect(running.line == "正在干活 · 修好登录页" && running.status == "running")
+        #expect(running.line == "gpt-6.3-astra · 高" && running.status == "running")
         #expect(model.workerActivity(for: "w1").taskID == "t1" && model.workerActivity(for: "w1").sessionID == "s1")
         // The same task again is read once more: a new run may have started under the same revision.
         model.apply(try streamEvent(2, "task.updated", taskJSON("t1", owner: "lead")))
@@ -349,16 +351,16 @@ extension ConversationTests {
         model.apply(try streamEvent(3, "run.finished", runJSON("r1", task: "t1", executor: "w1", session: "s1", status: "failed")))
         model.sessions = []
         let failed = model.detail(for: coder)
-        #expect(failed.line == "运行失败 · 修好登录页" && failed.status == "failed")
+        #expect(failed.line == "gpt-6.3-astra · 高" && failed.status == "failed")
         // Once the supervisor moves the task on, the row is at rest again.
         model.apply(try streamEvent(4, "task.updated", taskJSON("t1", owner: "lead", state: "waiting")))
-        #expect(model.detail(for: coder).line == "Codex · gpt-6.3-astra" && model.detail(for: coder).status == nil)
+        #expect(model.detail(for: coder).line == "gpt-6.3-astra · 高" && model.detail(for: coder).status == nil)
         // A run the service could not confirm.
         model.apply(try streamEvent(5, "task.updated", taskJSON("t1", owner: "lead")))
         await model.waitForWorkerRuns()
         model.apply(try streamEvent(6, "run.finished", runJSON("r1", task: "t1", executor: "w1", session: "s1", status: "unknown")))
         let unconfirmed = model.detail(for: coder)
-        #expect(unconfirmed.line == "超时待确认 · 修好登录页" && unconfirmed.status == "unknown")
+        #expect(unconfirmed.line == "gpt-6.3-astra · 高" && unconfirmed.status == "unknown")
         // A title with line breaks and control characters is cleaned and cut for one line.
         #expect(WorkerActivity.shortTitle(String(repeating: "长", count: 60)) == String(repeating: "长", count: 40) + "…")
         #expect(WorkerActivity.shortTitle("  修好\n\t登录页  ") == "修好 登录页")
@@ -380,12 +382,12 @@ extension ConversationTests {
         model.sessions = [try session("s1", bot: "w1", state: "unknown", started: older),
                           try session("s2", bot: "w1", state: "idle", started: newer)]
         let atRest = model.detail(for: coder)
-        #expect(atRest.line == "Codex · gpt-6.3-astra" && atRest.status == nil)
+        #expect(atRest.line == "gpt-6.3-astra · 高" && atRest.status == nil)
         #expect(model.workerActivity(for: "w1") == .idle)
         // The other way round: the latest session is the one nobody confirmed.
         model.sessions = [try session("s1", bot: "w1", state: "idle", started: older),
                           try session("s2", bot: "w1", state: "unknown", started: newer)]
-        #expect(model.detail(for: coder).line == "超时待确认" && model.detail(for: coder).status == "unknown")
+        #expect(model.detail(for: coder).line == "gpt-6.3-astra · 高" && model.detail(for: coder).status == "unknown")
         // The latest session busy without a known run is work; a busy one that is not the latest is not,
         // until its run is known.
         model.sessions = [try session("s1", bot: "w1", state: "busy", started: older),
@@ -393,13 +395,13 @@ extension ConversationTests {
         #expect(model.detail(for: coder).status == nil)
         model.sessions = [try session("s1", bot: "w1", state: "idle", started: older),
                           try session("s2", bot: "w1", state: "busy", started: newer)]
-        #expect(model.detail(for: coder).line == "正在干活" && model.detail(for: coder).status == "running")
+        #expect(model.detail(for: coder).line == "gpt-6.3-astra · 高" && model.detail(for: coder).status == "running")
         model.sessions = [try session("s1", bot: "w1", state: "busy", started: older),
                           try session("s2", bot: "w1", state: "idle", started: newer)]
         await transport.stage([runJSON("r1", task: "t1", executor: "w1", session: "s1", status: "running")], for: "t1")
         model.apply(try streamEvent(1, "task.updated", taskJSON("t1", owner: "bot")))
         await model.waitForWorkerRuns()
-        #expect(model.detail(for: coder).line == "正在干活 · 修好登录页" && model.detail(for: coder).status == "running")
+        #expect(model.detail(for: coder).line == "gpt-6.3-astra · 高" && model.detail(for: coder).status == "running")
     }
 
     // MARK: The supervisor's live bar
@@ -465,11 +467,17 @@ extension ConversationTests {
         model.openWorker(botID: "w2", sessionID: "not-there")
         #expect(model.selectedBotID == "w2" && model.selectedSessionID == "s2")
 
-        // The bar draws one control per run and a toggle; nothing while nothing runs.
+        // The minimal tile strip draws one tile per run with no verbose header toggle; nothing while empty.
         model.selectedBotID = "bot"
+        let tiles = model.supervisorWorkerTiles(dark: false)
+        #expect(tiles.map(\.id) == ["r1", "r2", "r5", "r3"])
+        #expect(tiles.map(\.name) == ["员工w1", "员工w2", "员工w1", "员工w1"])
+        #expect(tiles.map(\.statusMark) == ["running", "failed", "unknown", nil])
+        #expect(tiles.allSatisfy { $0.summary == "修好登录页" && $0.fullTitle == "修好登录页" })
         let ids = identifiers(barHost(model))
-        #expect(ids.isSuperset(of: ["supervisor-workers", "supervisor-workers-toggle", "supervisor-worker-r1",
+        #expect(ids.isSuperset(of: ["supervisor-workers", "supervisor-worker-r1",
                                     "supervisor-worker-r5", "supervisor-worker-r2", "supervisor-worker-r3"]))
+        #expect(!ids.contains("supervisor-workers-toggle"))
         model.selectedBotID = "w1"
         #expect(identifiers(barHost(model)).isEmpty)
     }
@@ -581,5 +589,129 @@ extension ConversationTests {
         await model.waitForWorkerRuns()
         #expect(await transport.runReads == ["t1"])
         #expect(model.supervisorRuns().map(\.id) == ["r1"])
+    }
+
+    // MARK: Grok Bot internal notices & supervisor Markdown replies
+
+    /// Worker handoff to supervisor (`from = worker, to = supervisor, kind = handoff`) is NOT outgoing
+    /// and renders as a centered minimal notice (`消息来自 <小弟名>`). Supervisor dispatch renders as
+    /// `已派任务给 <小弟名>`. Supervisor's reply triggered by the worker handoff (`to = worker`) renders
+    /// left-aligned with full Markdown and updates the sidebar preview without raw `**`.
+    @Test func botInternalMessagesRenderAsCenteredNoticesAndSupervisorHandoffReplyParsesMarkdown() async throws {
+        actor LedgerTransport: APITransport {
+            let bodies: [String: String] = [
+                String(repeating: "1", count: 64): "帮我查一下今天的日志",
+                String(repeating: "2", count: 64): "派工说明原文",
+                String(repeating: "3", count: 64): String(repeating: "小弟汇报详情内容", count: 60),
+                String(repeating: "4", count: 64): "### 巡检结论\n**已完成**：核对 `Orion` 的汇报，无异常。",
+            ]
+            func socket(for request: URLRequest) async throws -> any APIEventSocket { throw URLError(.notConnectedToInternet) }
+            func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                let url = request.url!
+                let ok = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                func ref(_ ch: String) -> [String: Any] { ["path": "content/" + ch, "sha256": String(repeating: ch, count: 64)] }
+                if url.path == "/v1/sessions/s-sup/messages" {
+                    let items: [[String: Any]] = [
+                        ["seq": 53, "session_id": "s-sup", "created_at": "2026-12-23T14:00:00Z", "turn_id": "t53",
+                         "message": ["mid": "m53", "thread": "s-sup", "from": "local", "to": "felix", "kind": "question",
+                                     "trust": "owner", "hop": 0, "body_ref": ref("1")]],
+                        ["seq": 54, "session_id": "s-sup", "created_at": "2026-12-23T14:01:00Z", "turn_id": NSNull(),
+                         "message": ["mid": "m54", "thread": "s-sup", "from": "felix", "to": "orion", "kind": "dispatch",
+                                     "trust": "owner", "hop": 0, "body_ref": ref("2")]],
+                        ["seq": 55, "session_id": "s-sup", "created_at": "2026-12-23T14:02:00Z", "turn_id": "t55",
+                         "message": ["mid": "m55", "thread": "s-sup", "from": "orion", "to": "felix", "kind": "handoff",
+                                     "trust": "owner", "hop": 0, "body_ref": ref("3")]],
+                        ["seq": 56, "session_id": "s-sup", "created_at": "2026-12-23T14:03:00Z", "turn_id": "t55",
+                         "message": ["mid": "m56", "thread": "s-sup", "from": "felix", "to": "orion", "kind": "handoff",
+                                     "trust": "owner", "hop": 0, "body_ref": ref("4")]],
+                    ]
+                    return (try JSONSerialization.data(withJSONObject: ["items": items, "next_after": NSNull()]), ok)
+                }
+                if url.path == "/v1/sessions/s-sup/turns/t53" {
+                    return (try JSONSerialization.data(withJSONObject: [
+                        "id": "t53", "session_id": "s-sup", "state": "succeeded", "started_at": "2026-12-23T14:00:00Z",
+                    ]), ok)
+                }
+                if url.path == "/v1/sessions/s-sup/turns/t55" {
+                    return (try JSONSerialization.data(withJSONObject: [
+                        "id": "t55", "session_id": "s-sup", "state": "succeeded", "started_at": "2026-12-23T14:02:00Z",
+                    ]), ok)
+                }
+                if url.path.hasPrefix("/v1/content/") {
+                    let sha = url.lastPathComponent
+                    let ch = String(sha.prefix(1))
+                    return (try JSONSerialization.data(withJSONObject: [
+                        "body_ref": ref(ch), "media_type": "text/plain", "text": bodies[sha] ?? "",
+                    ]), ok)
+                }
+                throw URLError(.badServerResponse)
+            }
+        }
+
+        let (model, token) = try Fixture.model(LedgerTransport())
+        defer { try? FileManager.default.removeItem(at: token) }
+        var felix = try bot("felix", type: "supervisor")
+        felix.name = "Felix"
+        var orion = try bot("orion", type: "worker")
+        orion.name = "Orion"
+        orion.avatar = "arch:emerald"
+        model.bots = [felix, orion]
+        let supSession = try decoded(AnpaiAPI.Session.self, [
+            "id": "s-sup", "bot_id": "felix", "bot_version": 1, "cli": "claude-code", "cli_session_id": "native",
+            "state": "idle", "origin": "human", "workdir": "fixture", "started_at": "2026-12-23T14:00:00Z",
+        ])
+        let workerSession = try session("s-orion", bot: "orion", state: "idle")
+        model.sessions = [supSession, workerSession]
+        model.selectedBotID = "felix"
+        model.selectedSessionID = "s-sup"
+        model.connection = .connected
+
+        #expect(await model.loadHistory("s-sup"))
+        #expect(model.history.count == 4)
+
+        // seq=53: local user question -> outgoing right bubble
+        let m53 = model.history[0]
+        #expect(m53.outgoing && m53.botNotice == nil)
+
+        // seq=54: supervisor dispatch -> centered notice "已派任务给 Orion", NOT outgoing
+        let m54 = model.history[1]
+        #expect(!m54.outgoing && m54.botNotice == .dispatched(botID: "orion"))
+        #expect(m54.botNotice?.prefix == "已派任务给")
+
+        // seq=55: worker handoff -> centered notice "消息来自 Orion", NOT outgoing
+        let m55 = model.history[2]
+        #expect(!m55.outgoing && m55.botNotice == .received(botID: "orion"))
+        #expect(m55.botNotice?.prefix == "消息来自")
+        #expect(m55.triggersTurn)
+
+        // seq=56: supervisor summary reply (to == orion) -> left-aligned Markdown reply!
+        let m56 = model.history[3]
+        #expect(!m56.outgoing && m56.botNotice == nil && m56.isReply)
+        #expect(m56.confirmedReply)
+        #expect(m56.richText != nil)
+
+        // Sidebar preview extracts clean plain text without raw "**" or backticks.
+        let preview = model.detail(for: felix)
+        #expect(preview.line == "已完成：核对 Orion 的汇报，无异常。")
+        #expect(!preview.line.contains("**") && !preview.line.contains("`"))
+
+        // Windowless BotNoticeRow renders exact centered notice identifiers and labels (never human bubbles).
+        NSApplication.shared.setValue(true, forKey: "accessibilityEnhancedUserInterface")
+        let dispatchNotice = try #require(m54.botNotice)
+        let handoffNotice = try #require(m55.botNotice)
+        let host = NSHostingView(rootView: VStack {
+            BotNoticeRow(row: m54, notice: dispatchNotice, model: model)
+            BotNoticeRow(row: m55, notice: handoffNotice, model: model)
+        }.frame(width: 640, height: 120))
+        host.frame = NSRect(x: 0, y: 0, width: 640, height: 120)
+        let ids = identifiers(host)
+        #expect(ids.contains("conversation-bot-notice-m54"))
+        #expect(ids.contains("conversation-bot-notice-m55"))
+        #expect(label("conversation-bot-notice-m54", in: host) == "已派任务给 Orion")
+        #expect(label("conversation-bot-notice-m55", in: host) == "消息来自 Orion")
+
+        // Clicking a notice jumps directly to the peer worker's session.
+        model.openWorker(botID: handoffNotice.peerBotID, sessionID: nil)
+        #expect(model.selectedBotID == "orion" && model.selectedSessionID == "s-orion")
     }
 }

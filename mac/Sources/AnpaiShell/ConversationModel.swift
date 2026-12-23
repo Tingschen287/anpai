@@ -15,6 +15,24 @@ private final class StreamMailbox: @unchecked Sendable {
 @MainActor @Observable
 final class ConversationModel {
     struct History: Identifiable, Equatable {
+        enum BotNotice: Equatable, Sendable {
+            case received(botID: String)
+            case dispatched(botID: String)
+
+            var peerBotID: String {
+                switch self {
+                case .received(let id), .dispatched(let id): id
+                }
+            }
+
+            var prefix: String {
+                switch self {
+                case .received: "消息来自"
+                case .dispatched: "已派任务给"
+                }
+            }
+        }
+
         let id: String
         var text: String
         let outgoing: Bool
@@ -22,12 +40,27 @@ final class ConversationModel {
         var failedBody: AnpaiAPI.Ref? = nil
         var dayStart: String? = nil
         var source: AnpaiAPI.SessionMessage? = nil
+        var botNotice: BotNotice? = nil
         private(set) var confirmedReply = false
         private(set) var richText: ChatRichText? = nil
 
+        var isReply: Bool { !outgoing && botNotice == nil }
+        var triggersTurn: Bool {
+            if outgoing { return true }
+            if case .received = botNotice { return true }
+            return false
+        }
+
+        static func isLocalSender(_ message: AnpaiAPI.Message, knownBotIDs: Set<String>) -> Bool {
+            guard message.hop == 0, message.trust == "owner", message.kind != "dispatch" else { return false }
+            if message.from == "local" { return true }
+            // Legacy unit-test fixtures spell the local human sender as "human".
+            return message.from == "human" && !knownBotIDs.contains("human") && message.kind == "question"
+        }
+
         // Parse once on receipt (or body retry), never on each streamed chunk or SwiftUI redraw.
         mutating func applyReceipt(_ confirmed: Set<String>) {
-            confirmedReply = !outgoing && source?.message.mid == id && source?.turn_id == turnID
+            confirmedReply = isReply && source?.message.mid == id && source?.turn_id == turnID
                 && turnID != nil && confirmed.contains(id)
             richText = confirmedReply && failedBody == nil ? ChatRichText.parse(text) : nil
         }
@@ -45,13 +78,15 @@ final class ConversationModel {
         let seq: Int
         let createdAt: String
 
-        init?(_ record: AnpaiAPI.SessionMessage, session: AnpaiAPI.Session) {
+        init?(_ record: AnpaiAPI.SessionMessage, session: AnpaiAPI.Session, validThreads: Set<String>? = nil) {
             let message = record.message
-            // The local window sends a question with the session as thread. The service returns
-            // a handoff on that thread. A dispatch, a forwarded message or an echo isn't a reply.
-            guard record.session_id == session.id, message.thread == session.id,
+            // The local window sends a question, or a worker hands back to its supervisor, and the
+            // bot writes a handoff reply on that thread. A dispatch, a forwarded message or an echo
+            // isn't a reply.
+            let threadMatches = validThreads?.contains(message.thread) ?? (message.thread == session.id)
+            guard record.session_id == session.id, threadMatches,
                   message.kind == "handoff", message.from == session.bot_id,
-                  message.to == "local", message.from != message.to else { return nil }
+                  !message.to.isEmpty, message.from != message.to else { return nil }
             botID = session.bot_id
             sessionID = session.id
             seq = record.seq
@@ -71,7 +106,7 @@ final class ConversationModel {
     private func recordPreview(_ stamp: ReplyStamp, text: String?) {
         let key = DraftKey(botID: stamp.botID, sessionID: stamp.sessionID)
         if let old = previews[key], old.stamp.seq > stamp.seq { return }
-        let line = text.flatMap { DecisionRow.lastLine($0)?.text }
+        let line = text.flatMap { ChatRichText.parse($0)?.lastPreviewLine ?? DecisionRow.lastLine($0)?.text }
         let sentence = line.map { line in
             let first = line.range(of: #"[。！？!?]|\.(?=\s|$)"#, options: .regularExpression)
             return String(line[..<(first?.upperBound ?? line.endIndex)].prefix(120))
@@ -85,15 +120,19 @@ final class ConversationModel {
         let answering: Bool
         /// The avatar's live mark: `running`, `unknown` or `failed`; nil at rest.
         var status: String? = nil
+        /// The staff member's detected model brand logo; nil for supervisors or unrecognized models.
+        var modelBrand: ModelBrand? = nil
     }
 
     /// The roster row of a supervisor: the reply it is writing, else the last one's first sentence.
-    /// A staff member's row shows what it is running instead (see `WorkerActivity`); its `brief` is a
-    /// file path and never reaches the list.
+    /// A staff member's row shows its clean model name and thinking effort (with brand logo), never
+    /// its CLI name, task summary or brief path.
     func detail(for bot: AnpaiAPI.Bot) -> PersonDetail {
         if !BotAvatarStyle.supervisorTypes.contains(bot.type) {
             let activity = workerActivity(for: bot.id)
-            return PersonDetail(line: activity.line(for: bot), time: nil, answering: false, status: activity.status)
+            let subtitle = StaffModelSubtitle.resolve(for: bot)
+            return PersonDetail(line: subtitle.text, time: nil, answering: false,
+                                status: activity.status, modelBrand: subtitle.brand)
         }
         let fallback = PersonDetail(line: DisplayText.clean(bot.brief), time: nil, answering: false)
         let id = bot.id == selectedBotID ? selectedSessionID : preferredSession(for: bot.id)?.id
@@ -1514,10 +1553,10 @@ final class ConversationModel {
         timelineReading = .none
     }
     func outputIsInHistory(_ turn: Turn) -> Bool {
-        if history.contains(where: { !$0.outgoing && $0.turnID == turn.id }) { return true }
+        if history.contains(where: { $0.isReply && $0.turnID == turn.id }) { return true }
         guard !["running", "cancel_pending"].contains(turn.state), !turn.text.isEmpty,
               let mid = turn.inputMID, let start = history.firstIndex(where: { $0.id == mid }) else { return false }
-        let replies = history.dropFirst(start + 1).prefix { !$0.outgoing }.map(\.text).joined()
+        let replies = history.dropFirst(start + 1).prefix { $0.isReply }.map(\.text).joined()
         return replies == turn.text
     }
     func startSession() async {
@@ -1623,20 +1662,37 @@ final class ConversationModel {
                     switch record.message.kind {
                     case "dispatch": kind = .background
                     case "question" where record.message.to == bot: kind = .conversation
+                    case "handoff" where record.message.to == bot && record.message.from != bot && record.message.trust == "owner":
+                        kind = .conversation
                     default: kind = .unknown
                     }
                     restored.append((status, kind))
                 }
             }
+            let knownBotIDs = Set(bots.map(\.id))
             var rows: [History] = []
             var previousDay: Date?
             for record in records {
                 try Task.checkCancellation()
                 let ref = record.message.body_ref
                 let text = try? await readHistoryBody(ref)
+                let isOutgoing = History.isLocalSender(record.message, knownBotIDs: knownBotIDs)
+                let notice: History.BotNotice?
+                if let bot {
+                    if !isOutgoing && record.message.from != "local" && record.message.from != bot {
+                        notice = .received(botID: record.message.from)
+                    } else if record.message.from == bot && record.message.kind == "dispatch" {
+                        notice = .dispatched(botID: record.message.to)
+                    } else {
+                        notice = nil
+                    }
+                } else {
+                    notice = nil
+                }
                 rows.append(History(id: record.message.mid, text: text ?? "",
-                                    outgoing: record.message.to == bot, turnID: record.turn_id,
-                                    failedBody: text == nil ? ref : nil, source: record))
+                                    outgoing: isOutgoing, turnID: record.turn_id,
+                                    failedBody: text == nil ? ref : nil, source: record,
+                                    botNotice: notice))
                 if let date = SessionDate.parse(record.created_at) {
                     let day = Calendar.current.startOfDay(for: date)
                     if day != previousDay { rows[rows.count - 1].dayStart = record.created_at }
@@ -1672,8 +1728,10 @@ final class ConversationModel {
                 unreadPreview = nil
                 if let owner = selectedSession, owner.bot_id == selectedBotID {
                     // Resumes can share the timeline. A preview belongs to the exact session only.
+                    let threadIDs = Set(conversationSessions(id).map(\.id))
+                    let validThreads = threadIDs.isEmpty ? Set([owner.id]) : threadIDs
                     for index in records.indices.reversed() {
-                        guard let stamp = ReplyStamp(records[index], session: owner) else { continue }
+                        guard let stamp = ReplyStamp(records[index], session: owner, validThreads: validThreads) else { continue }
                         let row = rows[index]
                         if row.failedBody != nil { unreadPreview = (row.id, stamp) }
                         recordPreview(stamp, text: row.failedBody == nil ? row.text : nil)
