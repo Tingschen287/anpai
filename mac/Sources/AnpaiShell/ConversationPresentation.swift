@@ -395,6 +395,72 @@ struct WorkerActivity: Equatable {
     }
 }
 
+/// The second line of a staff row in the sidebar: brand logo + clean model name + Chinese effort
+/// suffix (omitting `default`). Never shows CLI names, task summaries, or file paths.
+public struct StaffModelSubtitle: Equatable, Sendable {
+    public let brand: ModelBrand?
+    public let model: String
+    public let effort: String?
+    public let text: String
+
+    public static func resolve(for bot: AnpaiAPI.Bot) -> StaffModelSubtitle {
+        if let executor = bot.executors.first {
+            let cleanModel = clean(ModelBrand.stripProviderPrefix(executor.model))
+            if !cleanModel.isEmpty {
+                let brand = ModelBrand.detect(model: executor.model, cli: executor.cli)
+                let effortLabel = effortSuffix(executor.effort)
+                let text = effortLabel.map { "\(cleanModel) · \($0)" } ?? cleanModel
+                return StaffModelSubtitle(brand: brand, model: cleanModel, effort: effortLabel, text: text)
+            }
+        }
+        let fallback: String = switch bot.type {
+        case "worker": "执行员"
+        case "reviewer": "验收员"
+        default: "员工"
+        }
+        return StaffModelSubtitle(brand: nil, model: "", effort: nil, text: fallback)
+    }
+
+    public static func effortSuffix(_ raw: String) -> String? {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !value.isEmpty, value != "default" else { return nil }
+        switch value {
+        case "low": return "低"
+        case "medium": return "中"
+        case "high": return "高"
+        case "xhigh": return "更高"
+        case "max": return "最高"
+        default: return clean(raw)
+        }
+    }
+
+    private static func clean(_ value: String) -> String {
+        DisplayText.clean(value)
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+    }
+}
+
+/// Compact tile model for the supervisor's top live workers strip: name above avatar, top-left status
+/// dot on the avatar, and a single-line task summary below.
+struct SupervisorWorkerTile: Identifiable, Equatable {
+    let id: String
+    let botID: String
+    let sessionID: String
+    let name: String
+    let summary: String
+    let fullTitle: String
+    let statusMark: String?
+    let kind: SupervisorRun.Kind
+    let style: AvatarStyle
+    let accessibilityLabel: String
+    let offline: Bool
+
+    var helpText: String {
+        offline ? "\(fullTitle)（离线前的状态）" : fullTitle
+    }
+}
+
 /// One run under the supervisor whose conversation is open, for the live bar above the timeline.
 struct SupervisorRun: Identifiable, Equatable {
     enum Kind: Equatable { case running, unknown, failed, done }
@@ -464,6 +530,28 @@ struct SupervisorRun: Identifiable, Equatable {
         if done > 0 { parts.append("\(done) 项刚完成") }
         return (["手下动态"] + parts).joined(separator: " · ")
     }
+
+    /// Compact tile representation for the minimal avatar strip above the supervisor's timeline.
+    func tile(bot: AnpaiAPI.Bot?, dark: Bool, offline: Bool = false) -> SupervisorWorkerTile {
+        let name = bot.map { DisplayText.clean($0.name) } ?? "执行员"
+        let fullTitle = DisplayText.clean(task.title)
+        let summary = WorkerActivity.shortTitle(fullTitle)
+        let style = BotAvatarStyle.resolve(id: run.executor, type: bot?.type ?? "worker",
+                                           avatar: bot?.avatar ?? BotAvatarStyle.defaultAvatar, dark: dark)
+        return SupervisorWorkerTile(
+            id: run.id,
+            botID: run.executor,
+            sessionID: run.session_id,
+            name: name,
+            summary: summary,
+            fullTitle: fullTitle,
+            statusMark: mark,
+            kind: kind,
+            style: style,
+            accessibilityLabel: "\(name)，\(status.text)，\(summary)",
+            offline: offline
+        )
+    }
 }
 
 extension ConversationModel.Turn {
@@ -500,13 +588,23 @@ enum ConversationRow: Identifiable, Equatable {
 }
 
 extension ConversationModel {
-    /// Only a unique local question and its durable handoff can authorize formatting.
-    /// Resumed conversations share a timeline, but each pair must belong to one human session.
+    func supervisorWorkerTiles(dark: Bool) -> [SupervisorWorkerTile] {
+        let offline = connection == .unavailable
+        return supervisorRuns().map { item in
+            let bot = bots.first { $0.id == item.run.executor }
+            return item.tile(bot: bot, dark: dark, offline: offline)
+        }
+    }
+
+    /// Only a unique local question (or an owner worker handoff into a human supervisor session)
+    /// and its durable handoff reply can authorize formatting. Resumed conversations share a
+    /// timeline, but each pair must belong to one human session.
     static func confirmedReplies(_ records: [AnpaiAPI.SessionMessage], sessions: [AnpaiAPI.Session],
                                  statuses: [AnpaiAPI.SessionTurn], turns: [Turn], excluded: Set<String>) -> Set<String> {
         let pairs = Dictionary(grouping: records, by: \.turn_id)
         let bySession = Dictionary(grouping: sessions, by: \.id)
         let byTurn = Dictionary(grouping: turns, by: \.id)
+        let validThreads = Set(sessions.map(\.id))
         var result = Set<String>()
         for status in statuses {
             guard !status.id.isEmpty, status.state == "succeeded",
@@ -517,10 +615,22 @@ extension ConversationModel {
                   let pair = pairs[status.id], pair.count == 2 else { continue }
             let input = pair[0], reply = pair[1]
             guard input.seq < reply.seq, !excluded.contains(input.message.mid), !excluded.contains(reply.message.mid),
-                  turn.inputMID == nil || turn.inputMID == input.message.mid,
-                  input.isDirectOwnerMessage(in: session, kind: "question", from: "local", to: session.bot_id),
-                  reply.isDirectOwnerMessage(in: session, kind: "handoff", from: session.bot_id, to: "local")
-            else { continue }
+                  turn.inputMID == nil || turn.inputMID == input.message.mid else { continue }
+            let isDirectHumanTurn =
+                input.isDirectOwnerMessage(in: session, kind: "question", from: "local", to: session.bot_id)
+                && reply.isDirectOwnerMessage(in: session, kind: "handoff", from: session.bot_id, to: "local")
+            let isWorkerHandoffTurn =
+                session.origin == "human" && !session.id.isEmpty
+                && input.session_id == session.id && reply.session_id == session.id
+                && !input.message.mid.isEmpty && !reply.message.mid.isEmpty
+                && input.message.hop == 0 && reply.message.hop == 0
+                && input.message.trust == "owner" && reply.message.trust == "owner"
+                && input.message.kind == "handoff" && reply.message.kind == "handoff"
+                && !input.message.from.isEmpty && input.message.from != "local" && input.message.from != session.bot_id
+                && input.message.to == session.bot_id
+                && reply.message.from == session.bot_id && reply.message.to == input.message.from
+                && input.message.thread == reply.message.thread && validThreads.contains(input.message.thread)
+            guard isDirectHumanTurn || isWorkerHandoffTurn else { continue }
             result.insert(reply.message.mid)
         }
         return result
@@ -535,7 +645,7 @@ extension ConversationModel {
         }
         for message in history {
             rows.append(.message(message))
-            guard message.outgoing else { continue }
+            guard message.triggersTurn else { continue }
             attach(message.id, turnID: message.turnID)
         }
         // A message just sent sits at the bottom under its own mid until history carries it.
@@ -555,7 +665,7 @@ extension ConversationModel {
         for row in conversationRows {
             switch row {
             case .turn(let turn): owner = outputIsInHistory(turn) ? turn : nil
-            case .message(let message) where !message.outgoing:
+            case .message(let message) where message.isReply:
                 if let turn = owner, message.turnID == nil || message.turnID == turn.id { result[turn.id, default: []].append(message) }
                 else { owner = nil }
             default: owner = nil

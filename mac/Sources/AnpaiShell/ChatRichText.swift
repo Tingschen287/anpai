@@ -828,4 +828,36 @@ struct ChatRichText: Equatable {
             }
         }
     }
+
+    static func plainText(_ spans: [Span]) -> String {
+        spans.map { span in
+            switch span {
+            case .text(let value), .bold(let value), .italic(let value), .boldItalic(let value),
+                 .strike(let value), .boldStrike(let value), .code(let value), .boldCode(let value):
+                value
+            case .link(let label, _, _):
+                label
+            }
+        }.joined()
+    }
+
+    /// Plain text of the last non-empty block, stripped of inline Markdown markers for sidebar previews.
+    var lastPreviewLine: String? {
+        for block in blocks.reversed() {
+            let candidate: String
+            switch block {
+            case .paragraph(let spans), .heading(_, let spans), .item(_, let spans),
+                 .indentedItem(_, _, let spans), .quote(_, let spans):
+                candidate = Self.plainText(spans)
+            case .table(_, let rows):
+                candidate = rows.last?.map { Self.plainText($0) }.joined(separator: " ") ?? ""
+            case .fencedCode(_, let text):
+                candidate = text
+            case .divider:
+                continue
+            }
+            if let line = DecisionRow.lastLine(candidate)?.text { return line }
+        }
+        return nil
+    }
 }

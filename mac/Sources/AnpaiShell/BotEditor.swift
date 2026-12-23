@@ -224,6 +224,7 @@ final class BotEditorModel {
     }
     private struct Draft: Equatable {
         let name: String
+        let avatar: String
         let role: String
         let studio: String
         let brief: String
@@ -243,6 +244,7 @@ final class BotEditorModel {
     let client: APIClient
     private(set) var original: AnpaiAPI.Bot?
     var name: String
+    var avatar: String
     var role: String
     var studio: String
     var brief: String
@@ -280,12 +282,45 @@ final class BotEditorModel {
 
     init(client: APIClient, bot: AnpaiAPI.Bot?) {
         self.client = client; original = bot
-        name = bot?.name ?? ""; role = bot?.type ?? "supervisor"
+        name = bot?.name ?? ""; avatar = bot?.avatar ?? BotAvatarStyle.defaultAvatar
+        role = bot?.type ?? "supervisor"
         studio = bot.map { WorkspacePath.display($0.studio) } ?? "~/ai"
         brief = bot?.brief ?? ""
         executors = bot?.executors.map { ExecutorRow(cli: $0.cli, model: $0.model, effort: $0.effort, source: $0) }
             ?? [ExecutorRow(cli: Self.defaultCLI, model: "sonnet", effort: "high")]
         baseline = draft
+    }
+
+    var selectedAvatarPair: (shape: AvatarShape, tint: AvatarStyle.Tint)? {
+        BotAvatarStyle.parseExplicit(avatar)
+    }
+
+    func selectAvatarAuto() {
+        avatar = BotAvatarStyle.defaultAvatar
+    }
+
+    func selectAvatarShape(_ shape: AvatarShape) {
+        guard AvatarShape.staff.contains(shape) else { return }
+        let tint = selectedAvatarPair?.tint ?? resolvedDefaultTint
+        avatar = BotAvatarStyle.token(shape: shape, tint: tint)
+    }
+
+    func selectAvatarTint(_ tint: AvatarStyle.Tint) {
+        let shape = selectedAvatarPair?.shape ?? resolvedDefaultShape
+        avatar = BotAvatarStyle.token(shape: shape, tint: tint)
+    }
+
+    private var resolvedDefaultStyle: AvatarStyle {
+        AvatarStyle.staff(id: original?.id ?? (Self.trimmed(name).isEmpty ? "preview" : Self.trimmed(name)))
+    }
+
+    private var resolvedDefaultShape: AvatarShape {
+        let candidate = resolvedDefaultStyle.shape
+        return AvatarShape.staff.contains(candidate) ? candidate : .circle
+    }
+
+    private var resolvedDefaultTint: AvatarStyle.Tint {
+        AvatarStyle.Tint.allCases.first { $0.hex == resolvedDefaultStyle.fill } ?? .violet
     }
 
     // MARK: choices
@@ -506,7 +541,7 @@ final class BotEditorModel {
         return value.isEmpty || EffortLevel(rawValue: value) != nil ? nil : DisplayText.clean(value)
     }
     private var draft: Draft {
-        Draft(name: Self.trimmed(name), role: role, studio: WorkspacePath.relative(studio) ?? Self.trimmed(studio),
+        Draft(name: Self.trimmed(name), avatar: avatar, role: role, studio: WorkspacePath.relative(studio) ?? Self.trimmed(studio),
               brief: Self.trimmed(brief),
               executors: executors.map { [Self.trimmed($0.cli), Self.trimmed($0.model), Self.trimmed($0.effort)] })
     }
@@ -543,7 +578,7 @@ final class BotEditorModel {
             }
             let directory = WorkspacePath.relative(studio) ?? studio
             let values = executors.map { AnpaiAPI.Executor(cli: Self.trimmed($0.cli), model: Self.trimmed($0.model), effort: Self.trimmed($0.effort), reasoning: $0.reasoning) }
-            let input = AnpaiAPI.BotInput(name: Self.trimmed(name), avatar: original?.avatar ?? "circle", type: role,
+            let input = AnpaiAPI.BotInput(name: Self.trimmed(name), avatar: avatar, type: role,
                                          mode: original?.mode ?? (role == "supervisor" ? "resident" : "oneshot"), executors: values,
                                          studio: directory, brief: Self.trimmed(brief),
                                          listen: original?.listen ?? .init(version: 1, rules: []), trust: original?.trust ?? "owner")
@@ -585,7 +620,7 @@ final class BotEditorModel {
         do {
             let bot = try await client.get(["v1", "bots", id], as: AnpaiAPI.Bot.self)
             original = bot
-            name = bot.name; role = bot.type; brief = bot.brief; studio = WorkspacePath.display(bot.studio)
+            name = bot.name; avatar = bot.avatar; role = bot.type; brief = bot.brief; studio = WorkspacePath.display(bot.studio)
             executors = bot.executors.map { ExecutorRow(cli: $0.cli, model: $0.model, effort: $0.effort, source: $0) }
             baseline = draft
             submitted = false; leftExecutorBoxes = []; rowNotice = nil
@@ -1097,6 +1132,10 @@ struct BotEditor: View {
                 .frame(width: 134)
             }
 
+            if !BotAvatarStyle.supervisorTypes.contains(editor.role) {
+                avatarPicker
+            }
+
             field("工作目录") {
                 HStack(spacing: Space.xs) {
                     input(focused: focus == .studio) {
@@ -1319,6 +1358,86 @@ struct BotEditor: View {
                 .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
                 .accessibilityHidden(true)
             content()
+        }
+    }
+
+    private var avatarPicker: some View {
+        let previewStyle = BotAvatarStyle.resolve(
+            id: editor.original?.id ?? (editor.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "preview" : editor.name),
+            type: editor.role,
+            avatar: editor.avatar,
+            dark: dark
+        )
+        let activePair = editor.selectedAvatarPair
+        let isAuto = editor.avatar == BotAvatarStyle.defaultAvatar
+        return field("头像") {
+            VStack(alignment: .leading, spacing: Space.xs) {
+                HStack(spacing: Space.s) {
+                    BotAvatar(style: previewStyle, size: 36)
+                    Button {
+                        editor.selectAvatarAuto()
+                    } label: {
+                        Text("自动")
+                            .font(.system(size: Metrics.chatCaption, weight: isAuto ? .semibold : .regular))
+                            .padding(.horizontal, Space.xs)
+                            .frame(height: 26)
+                    }
+                    .buttonStyle(ChatButtonStyle(selected: isAuto, radius: 7))
+                    .accessibilityIdentifier("bot-avatar-auto")
+
+                    HStack(spacing: 4) {
+                        ForEach(AvatarShape.staff, id: \.rawValue) { shape in
+                            let chosen = activePair?.shape == shape
+                            Button {
+                                editor.selectAvatarShape(shape)
+                            } label: {
+                                BotAvatar(style: AvatarStyle(shape: shape, fill: previewStyle.fill, eyes: AvatarStyle.white), size: 22)
+                                    .frame(width: 28, height: 28)
+                            }
+                            .buttonStyle(ChatButtonStyle(selected: chosen, radius: 7))
+                            .accessibilityIdentifier("bot-avatar-shape-\(shape.rawValue)")
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                HStack(spacing: 6) {
+                    ForEach(AvatarStyle.Tint.allCases, id: \.rawValue) { tint in
+                        let chosen = activePair?.tint == tint
+                        Button {
+                            editor.selectAvatarTint(tint)
+                        } label: {
+                            Circle()
+                                .fill(Color(hex: tint.hex))
+                                .frame(width: 18, height: 18)
+                                .overlay {
+                                    if chosen {
+                                        Circle()
+                                            .strokeBorder(ChatPalette.surface(.paper, dark: dark), lineWidth: 2)
+                                            .padding(1)
+                                    }
+                                }
+                                .padding(2)
+                                .overlay {
+                                    if chosen {
+                                        Circle()
+                                            .strokeBorder(ChatPalette.control(dark), lineWidth: 1.5)
+                                    }
+                                }
+                        }
+                        .buttonStyle(ChatButtonStyle(radius: 12))
+                        .accessibilityLabel(tint.rawValue)
+                        .accessibilityIdentifier("bot-avatar-tint-\(tint.rawValue)")
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+            .padding(Space.s)
+            .background(ChatPalette.surface(.card, dark: dark), in: RoundedRectangle(cornerRadius: 12))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12).strokeBorder(ChatPalette.edge(dark))
+                    .allowsHitTesting(false).accessibilityHidden(true)
+            }
         }
     }
 
