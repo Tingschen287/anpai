@@ -2138,7 +2138,14 @@ class PolicyAdapter:
         banned_models = {models[n] for n in banned_specs}
         # A hard-disabled executor covers its model only without an enabled peer.
         hard_models = {models[n] for n in hard_disabled if n in models}
-        hard_models -= {m for n, m in models.items() if n not in disabled}
+        role = info["resolved_role"]
+        hard_models -= {
+            m for n, m in models.items()
+            if m in hard_models and n not in disabled and m not in banned_models
+            and _roles_only_ok(n, executors_map[n], role)
+            and _capability_ok(n, executors_map[n], snap.routing["roles"].get(role, {}))
+            and not (role in ("code", "code-hard") and executors_map[n].get("can_run_commands") is False)
+        }
 
         def candidate_bans(candidate: Mapping[str, Any]) -> tuple[bool, bool]:
             bot = candidate["bot_id"].strip().lower()
@@ -2256,7 +2263,7 @@ class PolicyAdapter:
                              and executors_map[n].get("can_run_commands") is False)
                 ]
                 model_ban, disable_banned = candidate_bans(target_cand)
-                disable_banned |= bool(pool and all(n in disabled for n in pool))
+                disable_banned |= bool(pool and all(n in disabled for n in pool_role_ok))
                 if not pool:
                     disable_banned |= _norm_model(target_cand["model"], model_aliases) in dis_lower
                 if pool and not pool_role_ok:
@@ -2275,7 +2282,7 @@ class PolicyAdapter:
                     decision = "pause"
                     pause_reason = "续派/点名钉住的员工在本次已尝试列表中，已暂停且不自动换人"
                 else:
-                    spec = executors_map[pool[0]] if pool else spec_for_candidate(target_cand)
+                    spec = next((executors_map[n] for n in pool_role_ok if n not in disabled), None)
                     route = route_for(target_cand, spec, pin_host)
                     if pin_host == "PINNED_FIELD" and route.decision == "allow":
                         route = replace(route, route_reason="resume_pinned")

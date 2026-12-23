@@ -1435,6 +1435,22 @@ class PinnedAdmissionAndBanRegressionTests(PluginTestCase):
                 self.assertEqual(result["decision"], "pause")
                 self.assertEqual(result["ranked"], [])
 
+    def test_pinned_ineligible_peer_cannot_lift_hard_model_ban(self):
+        owner = {"rules": [rule("ban-a", hard=True, disable=["exec-a"])]}
+        for restriction in ({"roles_only": ["review"]}, {"can_run_commands": False}):
+            routing = base_routing()
+            routing["executors"]["exec-a-review"] = dict(routing["executors"]["exec-a"], **restriction)
+            adapter = self.snapshot_adapter(routing=routing, owner=owner)
+            for bot in ("uuid-1", "exec-b"):
+                with self.subTest(restriction=restriction, bot=bot):
+                    params = make_params(
+                        role="code", candidates=[dict(base_candidates()[0], bot_id=bot, model="DeepSeek-A")],
+                        pinned_executor={"bot_id": bot, "host": "mac"},
+                    )
+                    result = adapter.advise(params)
+                    self.assertEqual(result["decision"], "pause")
+                    self.assertEqual(result["ranked"], [])
+
     def test_disabled_identity_cannot_fill_shared_model_slot(self):
         routing = base_routing()
         routing["executors"]["exec-b"] = dict(routing["executors"]["exec-a"])
