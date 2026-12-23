@@ -61,8 +61,11 @@ def _reject_unknown_restrictions(data, location, *, known=()):
     for key in data:
         spaced = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", key)
         words = re.split(r"[_\-\s]+", spaced.strip("_- ").casefold())
+        compact = "".join(words)
         if key not in known and (
-            words[0] in {"hard", "ban", "bans"} or "".join(words).startswith(_RESTRICTION_PREFIXES)
+            "blacklist" in compact or "requireownernod" in compact
+            or words[-1] in {"forbid", "deny", "block"} or words[0] in {"hard", "ban", "bans"}
+            or compact.startswith(_RESTRICTION_PREFIXES)
         ):
             raise HardRuleError(f"{location} 含未知硬限制字段 {key}")
 
@@ -81,15 +84,16 @@ def _invalid_json_constant(_value):
 
 
 def _read_object(path):
-    path = Path(path)
+    # Committed Git blobs can be checked directly without a writable checkout.
+    name = "policy" if isinstance(path, bytes) else Path(path).name
     try:
-        raw = path.read_bytes()
+        raw = path if isinstance(path, bytes) else Path(path).read_bytes()
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=_json_object,
                           parse_constant=_invalid_json_constant)
     except (OSError, ValueError, RecursionError) as exc:
-        raise HardRuleError(f"无法读取或解析 {path.name}") from exc
+        raise HardRuleError(f"无法读取或解析 {name}") from exc
     if not isinstance(data, dict):
-        raise HardRuleError(f"{path.name} 必须是 JSON 对象")
+        raise HardRuleError(f"{name} 必须是 JSON 对象")
     return raw, data
 
 
@@ -185,11 +189,11 @@ def _routing_models(routing):
         declared = [spec["model"]]
         # The dispatch CLI also accepts an explicit model in its launch args.
         for index, arg in enumerate(argv):
-            if arg == "--model":
+            if arg in ("--model", "-m"):
                 declared.append(argv[index + 1] if index + 1 < len(argv) else "")
-            elif arg.startswith("--model="):
-                declared.append(arg.removeprefix("--model="))
-        if any(not _nonblank(model) or model.startswith("--") for model in declared):
+            elif arg.startswith(("--model=", "-m=")):
+                declared.append(arg.split("=", 1)[1])
+        if any(not _nonblank(model) or model.startswith("-") for model in declared):
             raise HardRuleError("routing.json 的执行者缺少 --model 的值")
         models[name] = tuple(model.strip().casefold() for model in declared)
     return MappingProxyType(models)
@@ -250,7 +254,7 @@ def _active_at(rule, at):
 def evaluate_hard_bans(
     snapshot: HardRuleSnapshot, *, role: str, executor_name: str, model: str,
     at: datetime, explicit: bool = False, override_reason: str | None = None,
-    prior_approval_used: bool = False,
+    prior_approval_used: bool = False, match_registered_model: bool = False, unscoped: bool = False,
 ) -> HardBanDecision:
     """Return the hard-ban decision. Date bounds use the calendar day of at."""
     if not isinstance(at, datetime):
@@ -259,12 +263,18 @@ def evaluate_hard_bans(
         raise HardRuleError("评估禁令需要非空的角色、执行者名和模型名")
     role = role.strip()
     executor_names = _related_names({executor_name.strip().casefold()}, snapshot._executor_aliases)
-    names = executor_names | {model.strip().casefold()}
+    models = _related_names({model.strip().casefold()}, snapshot.model_aliases)
+    if match_registered_model:
+        # Ledger IDs may be unrelated to routing names. In ambiguous cases
+        # enforce every matching ban, including model flags in launch argv.
+        matches = {key for key, declared in snapshot._executor_models.items() if models.intersection(declared)}
+        executor_names |= _related_names(matches, snapshot._executor_aliases)
+    names = executor_names | models
     for name in executor_names:
         names.update(snapshot._executor_models.get(name, ()))
     names = _related_names(names, snapshot.model_aliases)
     hits = tuple(rule.id for rule in snapshot.rules
-                 if (role in rule.roles or "*" in rule.roles)
+                 if (unscoped or role in rule.roles or "*" in rule.roles)
                  and not rule.disable.isdisjoint(names) and _active_at(rule, at))
     model_banned = any(re.search(pattern, name, re.IGNORECASE)
                        for pattern in snapshot.forbidden_model_patterns for name in names)

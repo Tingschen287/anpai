@@ -31,7 +31,9 @@ def valid(s, v, root=RPC):
     if isinstance(v, str) and (not s.get('minLength', 0) <= len(v) <= s.get('maxLength', len(v))
                                or not re.search(s.get('pattern', ''), v)):
         return False
-    if isinstance(v, str) and s.get('format') == 'date-time' and v.endswith('Z'):
+    if isinstance(v, str) and s.get('format') == 'date-time':
+        if v != v.strip():
+            return False
         try:
             datetime.fromisoformat(v)
         except ValueError:

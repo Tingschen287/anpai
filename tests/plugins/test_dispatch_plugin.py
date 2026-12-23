@@ -7,6 +7,7 @@ or GUI applications.
 from __future__ import annotations
 
 import ast
+import importlib.util
 import copy
 import json
 import os
@@ -26,7 +27,10 @@ PLUGIN_DIR = ROOT / "plugins" / "dispatch"
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from plugins.dispatch import policy_adapter as pa  # noqa: E402
+_spec = importlib.util.spec_from_file_location("dispatch_test_adapter", PLUGIN_DIR / "policy_adapter.py")
+pa = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = pa
+_spec.loader.exec_module(pa)
 
 RESULT_KEYS = {
     "request_id", "policy_version", "decision", "pause_reason", "ranked",

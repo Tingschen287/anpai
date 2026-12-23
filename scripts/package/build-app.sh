@@ -42,6 +42,9 @@ fi
 sed 's/choices=("offline", "real")/choices=("offline",)/' \
     "$root/plugins/dingtalk/plugin.py" > "$plugin/plugin.py"
 : > "$plugin/synthetic.ndjson"
+plugin="$app/Contents/Resources/plugins/dispatch"
+mkdir -p "$plugin"
+cp "$root/plugins/dispatch/"{manifest.json,plugin.py,policy_adapter.py} "$plugin/"
 plugin="$app/Contents/Resources/plugins/schedule"
 mkdir -p "$plugin"
 cp "$root/plugins/schedule/manifest.json" "$root/plugins/schedule/plugin.py" "$plugin/"

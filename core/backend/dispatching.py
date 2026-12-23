@@ -17,6 +17,7 @@ from core.store import StoreError
 from core.store.sqlite import SUPERVISOR_TYPES
 
 from . import briefs, dispatch_rules, graph_dispatch, graph_handoff
+from ._dispatch_advisory import trial
 from .events import atomic, rows
 from .registry import validate
 from .redact import redact
@@ -335,13 +336,16 @@ class _StartedUnconfirmed(Exception):
 
 def _commit(backend, who, body, selected=None, fresh_session=False, previous_run=None, *,
             choice=None, launch_brief='', prepared_sid=None, role_context=None, expected_graph=None,
-            start_reason=None):
+            start_reason=None, advice=None):
     prepared = []
     try:
-        return _commit_impl(backend, who, body, selected, fresh_session, previous_run,
+        value = _commit_impl(backend, who, body, selected, fresh_session, previous_run,
                             choice=choice, launch_brief=launch_brief, prepared_sid=prepared_sid,
                             role_context=role_context, prepared=prepared, expected_graph=expected_graph,
-                            start_reason=start_reason)
+                            start_reason=start_reason, advice=advice)
+        if advice:
+            advice.selected(value['run'])
+        return value
     except Exception:
         if prepared:
             _discard_prepared(backend, prepared[0])
@@ -349,7 +353,7 @@ def _commit(backend, who, body, selected=None, fresh_session=False, previous_run
 
 
 def _commit_impl(backend, who, body, selected, fresh_session, previous_run, *,
-                 choice, launch_brief, prepared_sid, role_context, prepared, expected_graph, start_reason):
+                 choice, launch_brief, prepared_sid, role_context, prepared, expected_graph, start_reason, advice):
     _authorize_reasons(backend, who, body)
     active(backend, who)
     store = backend.store
@@ -415,6 +419,8 @@ def _commit_impl(backend, who, body, selected, fresh_session, previous_run, *,
             spec['effort'] = next(k for k, v in EFFORTS.items() if v == choice.effort['effort'])
         require_executor(backend, spec)
         prepare_session = True
+    if advice:
+        advice.check(selected, spec['model'], final=True)
     if prepare_session:
         sid = prepared_sid or uuid.uuid4().hex
         prepared.append(sid)
@@ -617,62 +623,79 @@ def _watch(backend, run_id, handle, acquired):
 
 def _fallback(backend, old):
     pending = []
-    with atomic(backend.store):
-        failure = backend.store.confirmed_dispatch_failure(old['id'])
-        if failure not in QUOTA:
+    try:
+        with trial(backend, old['task_id'], 'fallback', previous=old['id']) as advice, atomic(backend.store):
+            _retry(backend, old, pending, advice)
+    except DispatchBlocked:
+        return
+    if pending:
+        _activate(backend, pending[0])
+
+
+def _retry(backend, old, pending, advice):
+    failure = backend.store.confirmed_dispatch_failure(old['id'])
+    if failure not in QUOTA:
+        return
+    reason = {'QUOTA_EXHAUSTED': 'quota', 'RATE_LIMIT': 'rate_limit',
+              'RATE_LIMITED': 'rate_limit'}.get(failure, failure.lower())
+    # Reasoning runs never silently change executor or effort after a quota failure.
+    bot = backend.store.get_bot(old['executor'])
+    original = _old_spec(backend.store, bot, backend.store.get_session(old['session_id']))
+    if original.get('reasoning'):
+        return
+    task = backend.store.get_task(old['task_id'])
+    if task.get('graph_ref') is not None:
+        # A new executor needs an explicit Graph attempt; never start it implicitly.
+        return
+    attempted = [row['executor'] for row in rows(backend.store, 'SELECT executor FROM runs WHERE task_id=?', task['id'])]
+    context = old.get('dispatch_context')
+    if not context:
+        return
+    principal = context['principal']
+    who = {'principal': principal, 'bot_id': context['bot_id'],
+           'session_id': principal.removeprefix('session:') if context['bot_id'] else None}
+    role = backend.dispatch_ledger.role(old['id'])
+    brief, role_context = '', None
+    if role:
+        try:
+            active(backend, who)
+            backend.store.require_task_supervisor(task, principal)
+            name, choice, revision, brief = _choose_role(backend, task, who, {'role': role}, exhausted=attempted, advice=advice)
+        except (APIError, StoreError):
             return
-        reason = {'QUOTA_EXHAUSTED': 'quota', 'RATE_LIMIT': 'rate_limit',
-                  'RATE_LIMITED': 'rate_limit'}.get(failure, failure.lower())
-        # Reasoning runs never silently change executor or effort after a quota failure.
-        bot = backend.store.get_bot(old['executor'])
-        original = _old_spec(backend.store, bot, backend.store.get_session(old['session_id']))
-        if original.get('reasoning'):
-            return
-        task = backend.store.get_task(old['task_id'])
-        if task.get('graph_ref') is not None:
-            # A new executor needs an explicit Graph attempt; never start it implicitly.
-            return
-        attempted = [row['executor'] for row in rows(backend.store, 'SELECT executor FROM runs WHERE task_id=?', task['id'])]
-        context = old.get('dispatch_context')
-        if not context:
-            return
-        principal = context['principal']
-        who = {'principal': principal, 'bot_id': context['bot_id'],
-               'session_id': principal.removeprefix('session:') if context['bot_id'] else None}
-        role = backend.dispatch_ledger.role(old['id'])
-        brief, role_context = '', None
-        if role:
-            try:
-                active(backend, who)
-                backend.store.require_task_supervisor(task, principal)
-                name, choice, revision, brief = _choose_role(backend, task, who, {'role': role}, exhausted=attempted)
-            except (APIError, StoreError):
-                return
-            role_context = (role, revision)
-        else:
+        role_context = (role, revision)
+    else:
+        while True:
             settings, choice = _selection(backend, task, old['executor'], exhausted=attempted, explicit=False)
             if not choice.candidates:
                 return
             name = choice.candidates[0]
-        history = [{'stopped': True, 'state': 'failed', 'final_received': True,
-                    'reason': reason, 'handoff': False}]
-        bot = backend.store.get_bot(name)
-        spec = bot['definition']['executors'][0]
-        if fallback(history, _policy_spec(spec, backend.probe) if role else settings.executors[name]) != 'next':
-            return
-        if executor_error(backend, spec):
-            return
-        body = {'task_id': task['id'], 'executor': name, 'model': spec['model'], 'effort': spec['effort'],
-                'session_id': old['session_id'], 'bot_version': bot['version'], 'task_revision': task['revision']}
-        def commit():
-            value = _commit(backend, who, body, selected=name, fresh_session=True, previous_run=old['id'],
-                            choice=choice if role else None, launch_brief=brief, role_context=role_context)
-            pending.append(value)
-            return 201, value['run']
+            if not advice:
+                break
+            try:
+                advice.check(name, settings.executors[name]['model'], final=True)
+                break
+            except DispatchBlocked as exc:
+                if exc.reason != 'HARD_BAN':
+                    raise
+                attempted.append(name)
+    history = [{'stopped': True, 'state': 'failed', 'final_received': True,
+                'reason': reason, 'handoff': False}]
+    bot = backend.store.get_bot(name)
+    spec = bot['definition']['executors'][0]
+    if fallback(history, _policy_spec(spec, backend.probe) if role else settings.executors[name]) != 'next':
+        return
+    if executor_error(backend, spec):
+        return
+    body = {'task_id': task['id'], 'executor': name, 'model': spec['model'], 'effort': spec['effort'],
+            'session_id': old['session_id'], 'bot_version': bot['version'], 'task_revision': task['revision']}
+    def commit():
+        value = _commit(backend, who, body, selected=name, fresh_session=True, previous_run=old['id'],
+                        choice=choice if role else None, launch_brief=brief, role_context=role_context, advice=advice)
+        pending.append(value)
+        return 201, value['run']
 
-        backend.store.execute_idempotent(INTERNAL, 'INTERNAL', '/dispatch/fallback/' + old['id'], 'once', body, commit)
-    if pending:
-        _activate(backend, pending[0])
+    backend.store.execute_idempotent(INTERNAL, 'INTERNAL', '/dispatch/fallback/' + old['id'], 'once', body, commit)
 
 
 def create(backend, params, query, body, headers):
@@ -685,12 +708,13 @@ def create(backend, params, query, body, headers):
             _authorize_reasons(backend, who, body)
         reason = _start_reason(who, '/v1/runs', headers, body)
         def commit():
-            value = _commit(backend, who, body, start_reason=reason)
+            value = _commit(backend, who, body, start_reason=reason, advice=advice)
             pending.append(value)
             return 201, value['run']
         request = {**body, **{key: redact(body[key], secrets=backend.intake.files.secrets)
                               for key in REASONS if key in body}}
-        result = once(backend, who, 'POST', '/v1/runs', headers, request, commit)
+        with trial(backend, body['task_id'], 'explicit', pinned=body['executor']) as advice:
+            result = once(backend, who, 'POST', '/v1/runs', headers, request, commit)
     except PolicyError as exc:
         raise APIError(409, 'CONFLICT', redact(str(exc), secrets=backend.intake.files.secrets)) from None
     except APIError as exc:
@@ -723,7 +747,7 @@ def _role_policy(backend, task, role):
     return config['revision'], dispatch_rules.settings(config, executors, allow_unavailable=True), bots
 
 
-def _choose_role(backend, task, who, request, *, exhausted=()):
+def _choose_role(backend, task, who, request, *, exhausted=(), advice=None):
     role = request['role']
     revision, settings, bots = _role_policy(backend, task, role)
     routing = settings.bots.get(role)
@@ -731,6 +755,11 @@ def _choose_role(backend, task, who, request, *, exhausted=()):
     quota = getattr(backend.probe, 'dispatch_quota', None)
     excluded = set(exhausted)
     candidate_block = None
+    best = None
+    roster_checked = False
+    if advice:
+        advice.verify(revision, bots)
+    order = list(advice.ranked) if advice and advice.active else []
 
     # Read ordering first. An unavailable connector, unusable studio/brief, or
     # quota failure disqualifies just this candidate and preserves that order.
@@ -744,8 +773,12 @@ def _choose_role(backend, task, who, request, *, exhausted=()):
                                                   '请核实模型额度或调整分工表后重新派工。')
                 excluded.add(exc.executor)
                 continue
+            if order and not roster_checked and choice.candidates and not set(order).issubset(choice.candidates):
+                advice.discard('ineligible_candidate')
+                order = []
             if not choice.candidates:
                 break
+            roster_checked = True
             bot_id = choice.candidates[0]
             bot, spec = bots[bot_id], settings.executors[bot_id]
             excluded.add(bot_id)
@@ -762,7 +795,30 @@ def _choose_role(backend, task, who, request, *, exhausted=()):
                 candidate_block = DispatchBlocked('session', 'BRIEF_UNAVAILABLE', exc.message,
                                                  '请检查执行者的岗位说明并保存 Bot 设置。')
                 continue
-            return bot_id, choice, revision, brief
+            if advice:
+                try:
+                    advice.check(bot_id, spec['model'])
+                except DispatchBlocked as exc:
+                    candidate_block = exc
+                    continue
+            candidate = (bot_id, choice, revision, brief)
+            if best is None:
+                best = candidate
+                if advice and advice.safe(bot_id):
+                    advice.audit['legacy_choice'] = bot_id
+            if not order:
+                return candidate
+            # Each iteration evaluates quota and effort for its own head.
+            # Keep scanning only while a higher-ranked employee could qualify.
+            if bot_id in order:
+                best = candidate
+                order = order[:order.index(bot_id)]
+                if not order:
+                    return candidate
+    if best:
+        return best
+    if advice and advice.gap:
+        raise DispatchBlocked('selection', 'UNREGISTERED_MODEL', advice.gap, '请登记该岗位的执行者。')
     if candidate_block:
         raise candidate_block
     raise DispatchBlocked('selection', 'NO_ELIGIBLE_EXECUTOR', '没有可派出的合格执行者。',
@@ -788,9 +844,9 @@ def _check_studio(backend, who, bot, executor):
                               '请在执行者的 Bot 设置中登记独立工作目录。') from None
 
 
-def _record_block(backend, task, request, exc):
+def _record_block(backend, task, request, exc, advice=None):
     stage = 'admission'
-    request_id = uuid.uuid4().hex
+    request_id = advice.audit['request_id'] if advice else uuid.uuid4().hex
     if isinstance(exc, DispatchBlocked):
         stage, reason, summary, next_action = exc.stage, exc.reason, exc.message, exc.next_action
     elif isinstance(exc, graph_dispatch.ControllerTimeout):
@@ -865,11 +921,11 @@ def create_for_role(backend, params, query, body, headers):
                     raise DispatchBlocked('admission', 'TASK_REVISION_CONFLICT', '任务修订或状态已变更。',
                                           '请读取最新任务修订和状态，再用新请求派工。')
                 store._check_task_run_available(task_id)
-                selected, choice, revision, brief = _choose_role(backend, task, who, body)
+                selected, choice, revision, brief = _choose_role(backend, task, who, body, advice=advice)
                 value = _commit(backend, who, {'task_id': task_id, **body},
                                 selected=selected, fresh_session=True, choice=choice,
                                 launch_brief=brief, prepared_sid=sid, role_context=(body['role'], revision),
-                                start_reason=reason)
+                                start_reason=reason, advice=advice)
         except (APIError, StoreError, ChannelError) as exc:
             _discard_prepared(backend, sid)
             if exc.code == 'FORBIDDEN':
@@ -877,12 +933,13 @@ def create_for_role(backend, params, query, body, headers):
             tagged = _tagged_start(backend, task, reason)
             if isinstance(exc, graph_dispatch.ControllerTimeout) or tagged is not False:
                 raise _StartedUnconfirmed(isinstance(exc, graph_dispatch.ControllerTimeout)) from None
-            return _record_block(backend, task, body, exc)
+            return _record_block(backend, task, body, exc, advice)
         pending.append(value)
         return 201, {'run': value['run']}
 
     try:
-        result = once(backend, who, 'POST', '/v1/tasks/' + task_id + '/dispatch', headers, body, commit)
+        with trial(backend, task_id, body['role']) as advice:
+            result = once(backend, who, 'POST', '/v1/tasks/' + task_id + '/dispatch', headers, body, commit)
     except Exception as exc:
         if pending:
             turn = pending[0]['turn'] if not pending[0].get('held') else None

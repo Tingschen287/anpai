@@ -61,10 +61,23 @@ class AdviceTests(unittest.IsolatedAsyncioTestCase):
     async def test_base_roundtrip_and_invalid_input(self):
         await self.start(PluginHost)
         for change in (dict(task='extra'), dict(attempted=['x'] * 129),
-                       dict(at_utc='2026-02-30T00:00:00Z')):
+                       dict(at_utc='2026-02-30T00:00:00Z'), dict(at_utc='2026-02-30T00:00:00Z\n')):
             with self.assertRaisesRegex(PluginError, 'invalid request'):
                 await self.host.advise_dispatch('policy', PARAMS | change)
         self.assertEqual(await self.ask(), RESULT)
+
+    async def test_policy_environment_and_error_envelope(self):
+        key = 'ANPAI_DISPATCH_POLICY_SUBDIR'
+        for path in ('/abs', '../bad', 'a/../b', '-bad', 'a\\b', 'skills/dispatch'):
+            host = PluginHost(authorize=None, emit=None, plugin_env={'dispatch': {key: path}})
+            self.assertEqual(key in host._plugin_env['dispatch'], path == 'skills/dispatch')
+        await self.start()
+        for packet in ({'jsonrpc': '1.0'}, {'jsonrpc': '2.0', 'result': RESULT}):
+            future = asyncio.get_running_loop().create_future()
+            self.c.pending[999] = ('dispatch.advise', future)
+            self.host._response(self.c, dict(packet, id=999, error={}))
+            with self.assertRaisesRegex(PluginError, 'wrong error shape'):
+                await future
 
     async def test_binding_and_success_resets(self):
         await self.start()

@@ -43,7 +43,7 @@ KILL_GRACE = 1.0
 CLOSE_TIMEOUT = 5.0
 
 _PLUGIN_RELEASE_FILES = frozenset({
-    'manifest.json', 'mapping.py', 'plugin.py', 'upstream.py', 'synthetic.ndjson',
+    'manifest.json', 'mapping.py', 'policy_adapter.py', 'plugin.py', 'upstream.py', 'synthetic.ndjson',
 })
 
 
@@ -171,7 +171,11 @@ class M3Runtime:
                                     configured_secrets=config.get('secrets', ()),
                                     issued_secrets=backend.issued_redaction_values)
         self.intake.work = self.work
-        self.host = ServicePluginHost(authorize=self.authorize, emit=self.emit, panel=self.panel,
+        policy = config.get('dispatch_policy') or {}
+        env = {'ANPAI_DISPATCH_' + key.upper(): str(policy[key])
+               for key in ('policy_dir', 'policy_repo', 'policy_subdir', 'policy_path') if policy.get(key)}
+        self.host = ServicePluginHost(plugin_env={'dispatch': env},
+                                      authorize=self.authorize, emit=self.emit, panel=self.panel,
                                       project=self.project, gate=self.action_gate.plugin_gate)
         self.bindings = ThreadBindings(self)
         self.plans = ScheduleLedger(backend.store)
@@ -209,6 +213,10 @@ class M3Runtime:
         try:
             access = self.backend.store.get_plugin_access(plugin_id)
             declared = set(access['declared_permissions'] or ())
+            if plugin_id == 'dispatch' and (
+                    (self.config.get('dispatch_policy') or {}).get('enabled') is not True
+                    or 'dispatch.advise' not in declared.intersection(access['grants'])):
+                return Authorization()
             sources = set(self.config.get('plugin_sources', {}).get(plugin_id, ())) - {'graph'}
             if (plugin_id == 'graph' and self.graph_builtin is not None
                     and self.host.connections.get(plugin_id) is self.graph_builtin):

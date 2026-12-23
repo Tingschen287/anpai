@@ -16,7 +16,8 @@ MAX_REQUESTS = 4096
 DEFAULT_PERMISSIONS = {'event.emit': 'events.emit', 'panel.update': 'panels.update',
                        'task.project': 'tasks.project', 'lifecycle.deliver': 'lifecycle.read',
                        'action.invoke': 'actions.invoke', 'dispatch.advise': 'dispatch.advise'}
-DISPATCH_PATHS = {'ANPAI_DISPATCH_CONFIG_PATH', 'ANPAI_DISPATCH_POLICY_PATH',
+DISPATCH_PATHS = {'ANPAI_DISPATCH_POLICY_DIR', 'ANPAI_DISPATCH_POLICY_REPO',
+                  'ANPAI_DISPATCH_CONFIG_PATH', 'ANPAI_DISPATCH_POLICY_PATH',
                   'ANPAI_DISPATCH_REGISTRY_PATH', 'ANPAI_DISPATCH_MODELS_PATH'}
 
 
@@ -68,8 +69,11 @@ class PluginHost:
         self.permissions = dict(DEFAULT_PERMISSIONS if permissions is None else permissions)
         self._plugin_env = {
             pid: {name: path for name, path in values.items()
-                  if name in DISPATCH_PATHS and isinstance(path, str)
-                  and Path(path).is_absolute() and '\0' not in path}
+                  if isinstance(path, str) and path and '\0' not in path and (
+                      (name in DISPATCH_PATHS and Path(path).is_absolute()) or
+                      (name == 'ANPAI_DISPATCH_POLICY_SUBDIR' and '\\' not in path
+                       and all(part not in ('', '.', '..') and not part.startswith('-')
+                               for part in path.split('/'))))}
             for pid, values in (plugin_env or {}).items()
         }
         self.connections = {}
@@ -320,6 +324,10 @@ class PluginHost:
             raise PluginError('unexpected response id')
         method, future = pending
         if 'error' in packet:
+            if method == 'dispatch.advise' and (packet.get('jsonrpc') != '2.0'
+                    or set(packet) != {'jsonrpc', 'id', 'error'}):
+                future.set_exception(PluginError('wrong error shape'))
+                return
             future.set_exception(PluginError('plugin RPC error'))
             return
         branch = {'initialize': 0, 'shutdown': 1, 'lifecycle.deliver': 1,

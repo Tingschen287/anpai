@@ -599,7 +599,7 @@ def graph_rerun(backend, body, headers, gate):
                     gate.disarm_local(packet)
 
             existing = None
-            with atomic(store):
+            with dispatching.trial(backend, lambda: binding()['id'], 'code') as advice, atomic(store):
                 root = authorization()
                 task = binding()
                 # Another process may have committed a Run while this caller
@@ -610,12 +610,12 @@ def graph_rerun(backend, body, headers, gate):
                     if not recovering:
                         state(root)
                     phase = 'selection'
-                    selected, choice, revision, brief = dispatching._choose_role(backend, task, who, {'role': 'code'})
+                    selected, choice, revision, brief = dispatching._choose_role(backend, task, who, {'role': 'code'}, advice=advice)
                     phase = 'dispatch'
                     pending = dispatching._commit(backend, who,
                         {'task_id': task['id'], 'task_revision': task['revision'], 'role': 'code'},
                         selected=selected, fresh_session=True, choice=choice, launch_brief=brief,
-                        role_context=('code', revision), start_reason='anpai-graph-rerun:' + action_id,
+                        role_context=('code', revision), advice=advice, start_reason='anpai-graph-rerun:' + action_id,
                         expected_graph={'expected_status': args['expected_status'],
                                         'expected_attempt': args['expected_attempt']})
                     phase = 'checks'

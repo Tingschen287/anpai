@@ -40,6 +40,14 @@ class HardRulesTest(unittest.TestCase):
                    "at": datetime.fromisoformat("2026-12-23T09:00:00+08:00"), **kwargs}
         return evaluate_hard_bans(snapshot, **request)
 
+    def test_short_model_flags_and_unknown_restrictions(self):
+        for args in (["-m", "Opus"], ["-m=Opus"]):
+            snapshot = self.load(routing={"executors": {"builder": {"model": "safe", "argv": args}}})
+            self.assertFalse(self.evaluate(snapshot).allowed)
+        for key in ("blacklist", "model_forbid", "model_deny", "model_block", "require_owner_nod"):
+            with self.subTest(key=key), self.assertRaises(HardRuleError):
+                self.load(**{key: True})
+
     def test_new_ranking_fields_and_project_preferences_cannot_change_bans(self):
         snapshot = self.load(
             rule(primary=["builder", "fast"], overflow=["backup"], add=["external"],
