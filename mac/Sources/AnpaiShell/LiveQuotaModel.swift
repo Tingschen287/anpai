@@ -37,8 +37,8 @@ public final class LiveQuotaModel: QuotaDataSource {
     }
 
     public convenience init() {
-        let snapshotURL = Self.snapshotURL(in: FileManager.default.homeDirectoryForCurrentUser)
-        Self.preserveLegacySnapshotIfNeeded(at: snapshotURL)
+        let configuredURL = Self.snapshotURL(in: FileManager.default.homeDirectoryForCurrentUser)
+        let snapshotURL = Self.resolvedSnapshotURL(for: configuredURL)
         self.init(core: QuotaModel(snapshots: LastSuccessfulSnapshots(url: snapshotURL)))
     }
 
@@ -53,38 +53,72 @@ public final class LiveQuotaModel: QuotaDataSource {
 
     // v0.8.0 drops old employee-plan entries that lack its API marker and rewrites the file.
     // Keep one untouched byte-for-byte backup first; never modify the source or overwrite a backup.
-    static func preserveLegacySnapshotIfNeeded(at snapshotURL: URL) {
-        let backupURL = legacySnapshotBackupURL(for: snapshotURL)
-        guard !fileOrSymlinkExists(at: backupURL.path),
-              let data = try? Data(contentsOf: snapshotURL, options: []), !data.isEmpty,
-              containsLegacySnapshotFormat(data) else { return }
+    // Returns the URL that is safe to load, or nil when a needed backup could not be secured
+    // (the caller then uses an in-memory store so the original file is never rewritten).
+    static func resolvedSnapshotURL(for configuredURL: URL) -> URL? {
+        guard let data = try? Data(contentsOf: configuredURL, options: []), !data.isEmpty,
+              containsLegacySnapshotFormat(data) else {
+            return configuredURL
+        }
+        let backupURL = legacySnapshotBackupURL(for: configuredURL)
+        if fileOrSymlinkExists(at: backupURL.path) {
+            return isOwnedNonEmptyRegularFile(at: backupURL.path) ? configuredURL : nil
+        }
 
-        let tempURL = snapshotURL.deletingLastPathComponent()
+        let tempURL = configuredURL.deletingLastPathComponent()
             .appendingPathComponent(".quota-snapshots-backup-\(UUID().uuidString).tmp")
         let fd = open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
-        guard fd >= 0 else { return }
+        guard fd >= 0 else {
+            return backupFailedResult(configuredURL: configuredURL, backupURL: backupURL, failureErrno: errno)
+        }
         var closed = false
         defer {
             if !closed { close(fd) }
             unlink(tempURL.path)
         }
-        _ = fchmod(fd, mode_t(0o600))
+        guard fchmod(fd, mode_t(0o600)) == 0 else {
+            return backupFailedResult(configuredURL: configuredURL, backupURL: backupURL, failureErrno: errno)
+        }
         do {
             let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
             try handle.write(contentsOf: data)
             try handle.synchronize()
         } catch {
-            return
+            return nil
         }
-        close(fd)
+        guard close(fd) == 0 else {
+            closed = true
+            return nil
+        }
         closed = true
         // link(2) 只在目标路径不存在时成功：不覆盖已有备份，也不写入符号链接指向的目标。
-        _ = link(tempURL.path, backupURL.path)
+        guard link(tempURL.path, backupURL.path) == 0 else {
+            return backupFailedResult(configuredURL: configuredURL, backupURL: backupURL, failureErrno: errno)
+        }
+        return configuredURL
+    }
+
+    @discardableResult
+    static func preserveLegacySnapshotIfNeeded(at snapshotURL: URL) -> Bool {
+        resolvedSnapshotURL(for: snapshotURL) != nil
+    }
+
+    private static func backupFailedResult(configuredURL: URL, backupURL: URL, failureErrno: Int32) -> URL? {
+        guard failureErrno == EEXIST, isOwnedNonEmptyRegularFile(at: backupURL.path) else { return nil }
+        return configuredURL
     }
 
     private static func fileOrSymlinkExists(at path: String) -> Bool {
         var info = Darwin.stat()
         return lstat(path, &info) == 0
+    }
+
+    private static func isOwnedNonEmptyRegularFile(at path: String) -> Bool {
+        var info = Darwin.stat()
+        guard lstat(path, &info) == 0 else { return false }
+        return (mode_t(info.st_mode) & S_IFMT) == S_IFREG
+            && info.st_uid == geteuid()
+            && info.st_size > 0
     }
 
     private static func containsLegacySnapshotFormat(_ data: Data) -> Bool {
@@ -98,7 +132,9 @@ public final class LiveQuotaModel: QuotaDataSource {
             let providerId = (entry["providerId"] as? String)
                 ?? key.split(separator: "@", maxSplits: 1).first.map(String.init) ?? key
             guard providerId == "jwipc" else { return false }
-            return (entry["jwipcSubscriptionAPI"] as? Bool) != true
+            guard let raw = entry["jwipcSubscriptionAPI"] as? NSNumber,
+                  CFGetTypeID(raw) == CFBooleanGetTypeID(), raw.boolValue else { return true }
+            return false
         }
     }
 
