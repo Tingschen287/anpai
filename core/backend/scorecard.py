@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import stat
+import time
 from pathlib import Path
 
 from .events import atomic, rows
@@ -51,44 +52,89 @@ def _dirfd(backend, workdir):
         raise
 
 
-def _files(fd, prefix=''):
-    """Hash regular, non-linked files under the already opened directory."""
+_IGNORED_DIRS = frozenset({
+    '.git', '.hg', '.svn', '.worktrees', 'node_modules', '.venv', 'venv', '__pycache__',
+    '.build', 'DerivedData', 'target', 'dist', '.pytest_cache', '.mypy_cache', '.tox',
+})
+MAX_SCAN_FILES = 2000
+MAX_SCAN_BYTES = 16 * 1024 * 1024
+MAX_SCAN_SECONDS = 0.25
+
+
+class _ScanBudgetExceeded(OSError):
+    pass
+
+
+class _ScanBudget:
+    def __init__(self):
+        self.deadline = time.monotonic() + MAX_SCAN_SECONDS
+        self.files = self.bytes = 0
+
+    def check(self):
+        if time.monotonic() >= self.deadline:
+            raise _ScanBudgetExceeded()
+
+
+def _digest(fd, name, budget=None):
+    filefd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd)
+    try:
+        current = os.fstat(filefd)
+        if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1:
+            raise OSError('invalid artifact')
+        if budget and budget.bytes + current.st_size > MAX_SCAN_BYTES:
+            raise _ScanBudgetExceeded()
+        digest = hashlib.sha256()
+        while True:
+            if budget:
+                budget.check()
+            chunk = os.read(filefd, 1024 * 1024)
+            if not chunk:
+                break
+            if budget:
+                budget.check()
+                budget.bytes += len(chunk)
+                if budget.bytes > MAX_SCAN_BYTES:
+                    raise _ScanBudgetExceeded()
+            digest.update(chunk)
+        after = os.fstat(filefd)
+        named = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        for info in (after, named):
+            if ((info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size) !=
+                    (current.st_dev, current.st_ino, current.st_mode, current.st_nlink, current.st_size)
+                    or info.st_mtime_ns != current.st_mtime_ns
+                    or info.st_ctime_ns != current.st_ctime_ns):
+                raise OSError('file changed during hash')
+        return digest.hexdigest()
+    finally:
+        os.close(filefd)
+
+
+def _files(fd, prefix='', *, budget=None):
+    """Stream entries so even a single wide directory obeys the shared deadline."""
+    budget = budget or _ScanBudget()
+    budget.check()
     found = {}
-    for name in sorted(os.listdir(fd)):
-        if name in ('.', '..') or '/' in name:
-            continue
-        path = prefix + name
-        try:
-            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            budget.check()
+            name = entry.name
+            path = prefix + name
+            info = entry.stat(follow_symlinks=False)
             if stat.S_ISDIR(info.st_mode):
-                child = os.open(name, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) |
-                                getattr(os, 'O_NOFOLLOW', 0), dir_fd=fd)
+                if name in _IGNORED_DIRS:
+                    continue
+                budget.check()
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
                 try:
-                    found.update(_files(child, path + '/'))
+                    found.update(_files(child, path + '/', budget=budget))
                 finally:
                     os.close(child)
             elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                filefd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd)
-                try:
-                    current = os.fstat(filefd)
-                    if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1:
-                        continue
-                    digest = hashlib.sha256()
-                    with os.fdopen(filefd, 'rb', closefd=False) as source:
-                        for chunk in iter(lambda: source.read(1024 * 1024), b''):
-                            digest.update(chunk)
-                    after = os.fstat(filefd)
-                    named = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                    if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (
-                            after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) or (
-                            named.st_dev, named.st_ino) != (current.st_dev, current.st_ino):
-                        raise OSError('file changed during hash')
-                    found[path] = digest.hexdigest()
-                finally:
-                    os.close(filefd)
-        except (OSError, ValueError):
-            # A partial before-snapshot cannot prove that a later file is new.
-            raise
+                budget.files += 1
+                if budget.files > MAX_SCAN_FILES:
+                    raise _ScanBudgetExceeded()
+                found[path] = _digest(fd, name, budget)
+    budget.check()
     return found
 
 
@@ -123,35 +169,54 @@ def capture(backend, initial):
         return None
     prefix = '' if initial['workdir'] == '.' else initial['workdir'] + '/'
     artifacts = [{'path': prefix + path, 'sha256': digest}
-                 for path, digest in current.items() if initial['files'].get(path) != digest]
+                 for path, digest in sorted(current.items()) if initial['files'].get(path) != digest]
     if not artifacts:
         return None
     return {'dir': initial['workdir'], 'identity': list(initial['identity']), 'artifacts': artifacts}
+
+
+def _artifact_digest(fd, relative):
+    parts = relative.split('/')
+    if any(part in ('', '.', '..') for part in parts):
+        raise ValueError('invalid artifact path')
+    parent = os.dup(fd)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        return _digest(parent, parts[-1])
+    finally:
+        os.close(parent)
 
 
 def _artifacts(backend, evidence):
     if not isinstance(evidence, dict) or not isinstance(evidence.get('artifacts'), list):
         return None, []
     workdir = evidence.get('dir')
+    artifacts = []
     try:
         fd = _dirfd(backend, workdir)
         try:
             info = os.fstat(fd)
             if [info.st_dev, info.st_ino] != evidence.get('identity'):
                 return None, []
-            current = _files(fd)
+            prefix = '' if workdir == '.' else workdir + '/'
+            for ref in evidence['artifacts']:
+                if not isinstance(ref, dict):
+                    continue
+                path, digest = ref.get('path'), ref.get('sha256')
+                if not isinstance(path, str) or not path.startswith(prefix) or not isinstance(digest, str):
+                    continue
+                try:
+                    if _artifact_digest(fd, path[len(prefix):]) == digest:
+                        artifacts.append({'path': path, 'sha256': digest})
+                except (OSError, ValueError):
+                    continue
         finally:
             os.close(fd)
     except (OSError, ValueError, TypeError, RecursionError):
         return None, []
-    prefix = '' if workdir == '.' else workdir + '/'
-    artifacts = []
-    for ref in evidence['artifacts']:
-        if not isinstance(ref, dict) or not isinstance(ref.get('path'), str):
-            continue
-        path, digest = ref['path'], ref.get('sha256')
-        if path.startswith(prefix) and current.get(path[len(prefix):]) == digest and isinstance(digest, str):
-            artifacts.append({'path': path, 'sha256': digest})
     return (workdir if artifacts else None), artifacts
 
 
@@ -294,12 +359,12 @@ def read(backend, params, query, body, headers):
                 model, model_ref = payload['model'], {'turn_id': run['id'], 'event_seq': event['seq']}
             if artifact_evidence is None:
                 artifact_evidence = payload.get('_a19_artifacts')
-        directory, artifacts = _artifacts(backend, artifact_evidence)
         previous, reason = _predecessor(store, run)
         result = {'run_id': run['id'], 'requested_model': requested if isinstance(requested, str) else None,
                   'actual_model': model, 'actual_model_ref': model_ref, 'previous_run_id': previous,
-                  'change_reason': reason, 'artifact_dir': directory, 'artifacts': artifacts,
+                  'change_reason': reason,
                   'usage': _usage(store, run)}
+    result['artifact_dir'], result['artifacts'] = _artifacts(backend, artifact_evidence)
     return 200, result
 
 

@@ -293,7 +293,9 @@ def exchange(host, port, method, path, token, session, timeout, body=None, key=N
             response = conn.getresponse()
             raw = response.read(1024 * 1024 + 1)
             status = response.status
-        except (TimeoutError, OSError, http.client.HTTPException) as exc:
+        except TimeoutError as exc:
+            raise CliError('UNAVAILABLE', '本机服务响应超时') from exc
+        except (OSError, http.client.HTTPException) as exc:
             raise CliError('UNAVAILABLE', '连不上本机服务') from exc
     finally:
         conn.close()

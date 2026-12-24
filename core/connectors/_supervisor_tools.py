@@ -205,7 +205,7 @@ def call_tool(name, arguments):
     token = session_value(True)
     path = '/v1/runs' if name == 'run' else '/v1/supervisor/tools'
     body = values['input'] if name == 'run' else {'tool': name, **values}
-    return exchange(host, port, 'POST', path, token, token, 10, body, idempotency_key(key))
+    return exchange(host, port, 'POST', path, token, token, 30, body, idempotency_key(key))
 
 
 def reply(message):
