@@ -462,18 +462,25 @@ struct WorkerActivity: Equatable {
 
     private static func stripPathClauses(_ source: String) -> String {
         var text = source
-        let pathBody = #"[^\s，。；、：！？)）】\]」"'`]*"#
-        let prepositionalPath = "(?:^|(?<=\\s))在\\s+(?:~/|\\.\\.?/|/[A-Za-z0-9._-]|[0-9]{2}\\.[A-Za-z0-9_-]+/|[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/)"
-            + pathBody + "(?:\\s*(?:目录|仓库|仓里|仓中|里|中|内|下|路径))?(?=\\s|$|[，。；、：！？])"
+        // Stop path tokens before whitespace, CJK characters, or punctuation so glued paths like
+        // "核查/Users/demo/project配置" strip only the path and keep adjacent Chinese words intact.
+        let pathBody = #"[^\s\p{Han}，。；、：！？)）】\]」"'`]*"#
+        let leadingBoundary = #"(?:^|(?<=[\s\p{Han}，。；、：:（(【\[「"']))"#
+        let trailingBoundary = #"(?=$|[\s\p{Han}，。；、：！？)）】\]」"'`])"#
+
+        let prepositionalPath = #"(?:^|(?<=[\s，。；、：:（(【\[「"']))在\s*(?:~/|\.\.?/|/[A-Za-z0-9._-]|[0-9]{2}\.[A-Za-z0-9_-]+/|[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/)"#
+            + pathBody + #"(?:\s*(?:目录|仓库|仓里|仓中|里|中|内|下|路径))?"# + trailingBoundary
         text = text.replacingOccurrences(of: prepositionalPath, with: " ", options: .regularExpression)
 
-        let anchoredPath = #"(?:^|(?<=[\s，。；、：:（(【\[「"']))(?:~/|\.\.?/|/[A-Za-z0-9._-])"# + pathBody
+        let anchoredPath = leadingBoundary + #"(?:~/|\.\.?/|/[A-Za-z0-9._-])"# + pathBody
         text = text.replacingOccurrences(of: anchoredPath, with: " ", options: .regularExpression)
 
-        let numberedDirPath = #"(?:^|(?<=[\s，。；、：:（(【\[「"']))[0-9]{2}\.[A-Za-z0-9_-]+/"# + pathBody
+        let numberedDirPath = leadingBoundary + #"[0-9]{2}\.[A-Za-z0-9_-]+/"# + pathBody
         text = text.replacingOccurrences(of: numberedDirPath, with: " ", options: .regularExpression)
 
-        let relativePath = #"(?:^|(?<=[\s，。；、：:（(【\[「"']))[A-Za-z0-9_][A-Za-z0-9._-]*/(?:[A-Za-z0-9._-]+/[A-Za-z0-9._/-]*|[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,8})(?=$|[\s，。；、：！？)）】\]」"'`])"#
+        let relativePath = leadingBoundary
+            + #"[A-Za-z0-9_][A-Za-z0-9._-]*/(?:[A-Za-z0-9._-]+/[A-Za-z0-9._/-]*|[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,8})"#
+            + trailingBoundary
         text = text.replacingOccurrences(of: relativePath, with: " ", options: .regularExpression)
 
         return text
@@ -493,7 +500,8 @@ struct WorkerActivity: Equatable {
         while text != previous {
             previous = text
             text = text.replacingOccurrences(of: "^[：:，,、\\-—·/|\\s]+", with: "", options: .regularExpression)
-            for prefix in ["请帮我", "麻烦帮我", "请帮忙", "帮我", "请你", "请先", "麻烦", "请"] {
+            // Only strip full polite phrases; never strip bare "请" so words like "请求日志排查" stay intact.
+            for prefix in ["请帮我", "请你", "帮我"] {
                 if text.hasPrefix(prefix) && text.count > prefix.count {
                     text = String(text.dropFirst(prefix.count))
                 }

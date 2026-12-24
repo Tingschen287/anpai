@@ -394,12 +394,12 @@ extension LayoutTests {
             "brief": "负责实现与验证", "listen": ["version": 1, "rules": []], "trust": "owner"
         ]))
         model.bots.append(worker)
-        var selection: StaffSelection? = .bot("orion")
-        let binding = Binding(get: { selection }, set: { selection = $0 })
+        let pageState = StaffPageState(selection: .bot("orion"))
+        pageState.reconcile(client: model.client, bots: model.bots)
         let view = HStack(spacing: 0) {
-            StaffListView(model: model, selection: binding, railWidth: Metrics.rail)
+            StaffListView(model: model, pageState: pageState, railWidth: Metrics.rail)
                 .frame(width: 250)
-            StaffDetailView(model: model, selection: binding)
+            StaffDetailView(model: model, pageState: pageState)
                 .frame(width: max(0, width - 250))
         }
         let host = Self.host(view, width: width, height: 760)

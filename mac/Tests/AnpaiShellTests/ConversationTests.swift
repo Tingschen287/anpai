@@ -3212,33 +3212,156 @@ extension ConversationTests {
         #expect(StaffDirectory(model.bots, query: "sol").items.map(\.id) == ["atlas"])
 
         // StaffListView renders staff rows and "+" create button, and switches selection into StaffDetailView.
-        var selection: StaffSelection? = .bot("orion")
-        let binding = Binding(get: { selection }, set: { selection = $0 })
-        let staffList = chatHost(StaffListView(model: model, selection: binding, railWidth: 56))
+        let pageState = StaffPageState(selection: .bot("orion"))
+        pageState.reconcile(client: model.client, bots: model.bots)
+        let staffList = chatHost(StaffListView(model: model, pageState: pageState, railWidth: 56))
         let listElements = chatElements(staffList)
         #expect(listElements["staff-orion"] != nil && listElements["staff-atlas"] != nil)
         #expect(listElements["staff-bot"] == nil)
         #expect(listElements["staff-search"] != nil && listElements["staff-add"] != nil)
 
         try #require(listElements["staff-atlas"]?.accessibilityPerformPress?() == true)
-        #expect(selection == .bot("atlas"))
+        #expect(pageState.selection == .bot("atlas"))
 
-        let detailEdit = chatHost(StaffDetailView(model: model, selection: binding))
+        let detailEdit = chatHost(StaffDetailView(model: model, pageState: pageState))
         let editElements = chatElements(detailEdit)
         #expect(editElements["staff-editor-title"] != nil && editElements["bot-name"] != nil
                 && editElements["bot-save"] != nil && editElements["bot-avatar-auto"] != nil)
 
         // Clicking "+" enters create mode on the right pane without touching conversation selection.
         try #require(listElements["staff-add"]?.accessibilityPerformPress?() == true)
-        guard case .creating = selection else {
+        guard case .creating = pageState.selection else {
             Issue.record("点击新建员工应切换到创建模式")
             return
         }
         #expect(model.selectedBotID == "bot")
-        let detailCreate = chatHost(StaffDetailView(model: model, selection: binding))
+        let detailCreate = chatHost(StaffDetailView(model: model, pageState: pageState))
         let createElements = chatElements(detailCreate)
         #expect(createElements["staff-editor-title"] != nil && createElements["bot-cancel"] != nil
                 && createElements["bot-save"] != nil)
+    }
+
+    @Test func staffSwitchGuardProtectsUnsavedEditsInFlightSavesAndRefreshesOnSave() async throws {
+        actor StaffSaveTransport: APITransport {
+            enum Behavior { case holdThenNetworkError, succeed(version: Int) }
+            private var behaviors: [Behavior]
+            let parked = TestLatch()
+            private let release = TestLatch()
+
+            init(behaviors: [Behavior]) { self.behaviors = behaviors }
+            func releaseParked() { release.open() }
+            func socket(for request: URLRequest) async throws -> any APIEventSocket { throw URLError(.notConnectedToInternet) }
+            func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                let url = request.url!
+                let ok = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                if request.httpMethod == "PUT", url.path.hasPrefix("/v1/bots/") {
+                    let next = behaviors.isEmpty ? Behavior.succeed(version: 2) : behaviors.removeFirst()
+                    switch next {
+                    case .holdThenNetworkError:
+                        parked.open()
+                        try await release.wait()
+                        throw URLError(.networkConnectionLost)
+                    case .succeed(let version):
+                        var payload = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+                        payload["id"] = url.lastPathComponent
+                        payload["version"] = version
+                        return (try JSONSerialization.data(withJSONObject: payload), ok)
+                    }
+                }
+                if url.path == "/v1/connectors" {
+                    return (try JSONSerialization.data(withJSONObject: ["items": []]), ok)
+                }
+                if url.path == "/v1/bots" {
+                    return (try JSONSerialization.data(withJSONObject: ["items": []]), ok)
+                }
+                throw URLError(.badServerResponse)
+            }
+        }
+
+        let transport = StaffSaveTransport(behaviors: [.holdThenNetworkError, .succeed(version: 2)])
+        let token = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("fixture-token\n".utf8).write(to: token)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: token.path)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token, transport: transport)
+        let model = ConversationModel(client: client, proof: ProofStub())
+
+        let lead = try decoded(AnpaiAPI.Bot.self, bot())
+        var orion = lead
+        orion.id = "orion"; orion.name = "Orion"; orion.type = "worker"; orion.studio = "ai"; orion.brief = "原说明"
+        orion.executors = [AnpaiAPI.Executor(cli: "codex", model: "gpt-6.3-astra", effort: "high")]
+        var atlas = orion
+        atlas.id = "atlas"; atlas.name = "Atlas"; atlas.type = "reviewer"; atlas.brief = "验收说明"
+        atlas.executors = [AnpaiAPI.Executor(cli: "codex", model: "gpt-6.2-sol", effort: "low")]
+        model.bots = [lead, orion, atlas]
+
+        let pageState = StaffPageState(selection: .bot("orion"))
+        pageState.reconcile(client: client, bots: model.bots)
+        let orionEditor = try #require(pageState.editor)
+
+        // 1. Edit A -> try switching to B -> confirmation guard triggers and draft stays intact.
+        orionEditor.name = "Orion-草稿"
+        #expect(orionEditor.isDirty)
+        let dirtySwitch = pageState.requestSelect(.bot("atlas"), client: client, bots: model.bots)
+        #expect(dirtySwitch == .needsConfirmation(.selection(.bot("atlas"))))
+        #expect(pageState.showsDiscardAlert && pageState.selection == .bot("orion"))
+        #expect(pageState.editor === orionEditor && pageState.editor?.name == "Orion-草稿")
+
+        // 2. Cancel keeps A and its unsaved draft intact.
+        pageState.cancelSwitch()
+        #expect(!pageState.showsDiscardAlert && pageState.selection == .bot("orion"))
+        #expect(pageState.editor === orionEditor && pageState.editor?.name == "Orion-草稿")
+
+        // 3. Trying "+" create while dirty is also guarded.
+        let createToken = UUID()
+        #expect(pageState.requestSelect(.creating(createToken), client: client, bots: model.bots)
+                == .needsConfirmation(.selection(.creating(createToken))))
+        #expect(pageState.selection == .bot("orion") && pageState.editor?.name == "Orion-草稿")
+
+        // 4. Confirming discard switches to B cleanly.
+        #expect(pageState.requestSelect(.bot("atlas"), client: client, bots: model.bots)
+                == .needsConfirmation(.selection(.bot("atlas"))))
+        pageState.confirmDiscardAndSwitch(client: client, bots: model.bots)
+        #expect(!pageState.showsDiscardAlert && pageState.selection == .bot("atlas"))
+        let atlasEditor = try #require(pageState.editor)
+        #expect(atlasEditor.original?.id == "atlas" && !atlasEditor.isDirty)
+
+        // 5. While saving (busy) -> switch is blocked with gentle notice, no discard alert.
+        atlasEditor.name = "Atlas-新版"
+        let saveTask = Task { await atlasEditor.save() }
+        try await transport.parked.wait()
+        #expect(atlasEditor.busy)
+        if case .blocked(let reason) = pageState.requestSelect(.bot("orion"), client: client, bots: model.bots) {
+            #expect(reason.contains("正在保存"))
+        } else {
+            Issue.record("保存中应阻止切换")
+        }
+        #expect(!pageState.showsDiscardAlert && pageState.selection == .bot("atlas"))
+        #expect(pageState.blockedNotice != nil)
+
+        // Render StaffDetailView while blocked to verify the warning notice is visible in UI.
+        let blockedHost = chatHost(StaffDetailView(model: model, pageState: pageState))
+        #expect(chatElements(blockedHost)["staff-switch-blocked"] != nil)
+
+        // 6. Save fails with network error -> retryAvailable also blocks switching.
+        await transport.releaseParked()
+        let firstAttempt = await saveTask.value
+        #expect(firstAttempt == nil && atlasEditor.retryAvailable)
+        if case .blocked(let reason) = pageState.requestSelect(.bot("orion"), client: client, bots: model.bots) {
+            #expect(reason.contains("尚未确认"))
+        } else {
+            Issue.record("待重试时应阻止切换")
+        }
+        #expect(!pageState.showsDiscardAlert && pageState.selection == .bot("atlas"))
+
+        // 7. Retry save succeeds -> model.bots refreshes, dirty & notice clear, switching to A succeeds directly.
+        let saved = try #require(await atlasEditor.save())
+        pageState.handleSaved(saved, model: model)
+        #expect(!atlasEditor.isDirty && !atlasEditor.retryAvailable && pageState.blockedNotice == nil)
+        #expect(model.bots.first { $0.id == "atlas" }?.name == "Atlas-新版")
+        #expect(model.bots.first { $0.id == "atlas" }?.version == 2)
+        #expect(pageState.requestSelect(.bot("orion"), client: client, bots: model.bots) == .switched)
+        #expect(pageState.selection == .bot("orion"))
     }
 
     @Test func historySelectorLeavesEscapeToTheNativeMenu() throws {

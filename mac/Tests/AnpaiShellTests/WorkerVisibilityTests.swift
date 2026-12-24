@@ -917,30 +917,45 @@ extension ConversationTests {
     }
 
     /// `WorkerActivity.shortTitle` keeps only the concise first-line brief, strips absolute/relative
-    /// and backticked paths plus filler prefixes, never leaks `/Users/`, while `helpText` keeps the full title.
+    /// and backticked paths (including paths glued to CJK characters) plus polite prefixes without
+    /// stripping real words like `请求`, never leaks `/Users/`, while `helpText` keeps the full title.
     @Test func workerShortTitleStripsPathsAndMultilineDetailsWhileTooltipKeepsFullTitle() async throws {
-        let absPathTitle = "在 /Users/joy/ai/01.assets 串行合入 230e960 和 9b3ce70 分支"
+        let absPathTitle = "在 /Users/demo/workspace/01.assets 串行合入 230e960 和 9b3ce70 分支"
         let absShort = WorkerActivity.shortTitle(absPathTitle)
         #expect(!absShort.contains("/Users/") && !absShort.contains("01.assets"))
         #expect(absShort.hasPrefix("串行合入"))
         #expect(absShort.count <= 16)
 
-        let exactAbs = WorkerActivity.shortTitle("在 /Users/joy/ai/01.assets 串行合入 230e960")
+        let exactAbs = WorkerActivity.shortTitle("在 /Users/demo/workspace/01.assets 串行合入 230e960")
         #expect(exactAbs == "串行合入 230e960")
 
-        let multiline = "核查 Felix 看板\n详细要求：请检查 /Users/joy/ai/00.projects/board.md 的全部新增条目与状态"
+        let multiline = "核查 Felix 看板\n详细要求：请检查 /Users/demo/workspace/00.projects/board.md 的全部新增条目与状态"
         #expect(WorkerActivity.shortTitle(multiline) == "核查 Felix 看板")
 
-        let backticked = "只读核查 `/Users/joy/ai/01.assets/skills/dispatch/routing.json` 中的路由规则"
+        let backticked = "只读核查 `/Users/demo/workspace/01.assets/skills/dispatch/routing.json` 中的路由规则"
         let backtickShort = WorkerActivity.shortTitle(backticked)
         #expect(!backtickShort.contains("/Users/") && !backtickShort.contains("`"))
         #expect(backtickShort == "核查路由规则")
 
-        let prefixed = "请帮我在 ~/ai/mac/Sources/AnpaiShell 巡检采集器，并输出详细报告"
+        let prefixed = "请帮我在 ~/workspace/mac/Sources/AnpaiShell 巡检采集器，并输出详细报告"
         #expect(WorkerActivity.shortTitle(prefixed) == "巡检采集器")
 
         let relPath = "在 01.assets/skills/dispatch 合入路由分支"
         #expect(WorkerActivity.shortTitle(relPath) == "合入路由分支")
+
+        // Glued paths next to CJK characters without spaces are stripped cleanly without eating Chinese text.
+        #expect(WorkerActivity.shortTitle("核查/Users/demo/project 配置") == "核查配置")
+        #expect(WorkerActivity.shortTitle("核查/Users/demo/project配置") == "核查配置")
+        #expect(WorkerActivity.shortTitle("在/Users/demo/workspace/01.assets合入路由分支") == "合入路由分支")
+        #expect(WorkerActivity.shortTitle("查看~/workspace/app.py 日志") == "查看日志")
+        #expect(WorkerActivity.shortTitle("核查01.assets/routing.json配置") == "核查配置")
+
+        // Only full polite prefixes ("请帮我"/"请你"/"帮我") are stripped; real words starting with "请" stay intact.
+        #expect(WorkerActivity.shortTitle("请求日志排查") == "请求日志排查")
+        #expect(WorkerActivity.shortTitle("请示审批流异常") == "请示审批流异常")
+        #expect(WorkerActivity.shortTitle("请你核查 Felix 看板") == "核查 Felix 看板")
+        #expect(WorkerActivity.shortTitle("帮我修好登录页") == "修好登录页")
+        #expect(WorkerActivity.shortTitle("核查 CI/CD 流程") == "核查 CI/CD 流程")
 
         // Verify tile carries both concise summary and full cleaned tooltip.
         let transport = RunsTransport()

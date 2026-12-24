@@ -1057,20 +1057,37 @@ struct BotSaveFace: View {
 struct BotEditor: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
-    @State private var editor: BotEditorModel
+    @State private var ownedEditor: BotEditorModel?
+    private let externalEditor: BotEditorModel?
     @State private var confirmsDiscard = false
     /// Which floating layer is open, so two never show at once.
     @State private var openPicker: String?
     @FocusState private var focus: BotEditorModel.Field?
     let embedded: Bool
+    let blockedNotice: String?
     let onCancel: (() -> Void)?
     let onSave: (AnpaiAPI.Bot) -> Void
 
+    private var editor: BotEditorModel { externalEditor ?? ownedEditor! }
+
     init(client: APIClient, bot: AnpaiAPI.Bot?, defaultRole: String = "supervisor",
-         embedded: Bool = false, onCancel: (() -> Void)? = nil,
+         embedded: Bool = false, blockedNotice: String? = nil,
+         onCancel: (() -> Void)? = nil,
          onSave: @escaping (AnpaiAPI.Bot) -> Void) {
-        _editor = State(initialValue: BotEditorModel(client: client, bot: bot, defaultRole: defaultRole))
+        _ownedEditor = State(initialValue: BotEditorModel(client: client, bot: bot, defaultRole: defaultRole))
+        self.externalEditor = nil
         self.embedded = embedded
+        self.blockedNotice = blockedNotice
+        self.onCancel = onCancel
+        self.onSave = onSave
+    }
+
+    init(editor: BotEditorModel, embedded: Bool = true, blockedNotice: String? = nil,
+         onCancel: (() -> Void)? = nil, onSave: @escaping (AnpaiAPI.Bot) -> Void) {
+        _ownedEditor = State(initialValue: nil)
+        self.externalEditor = editor
+        self.embedded = embedded
+        self.blockedNotice = blockedNotice
         self.onCancel = onCancel
         self.onSave = onSave
     }
@@ -1167,10 +1184,22 @@ struct BotEditor: View {
                     VStack(alignment: .leading, spacing: Space.m) {
                         form.disabled(editor.busy || editor.retryAvailable)
                         feedback
+                        if let blockedNotice {
+                            Text(blockedNotice)
+                                .font(.caption)
+                                .foregroundStyle(ChatTone.warning.text(dark: dark))
+                                .padding(Space.xs)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(ChatTone.warning.hint(dark: dark) ?? .clear,
+                                            in: RoundedRectangle(cornerRadius: 9))
+                                .accessibilityIdentifier("staff-switch-blocked")
+                                .transition(Motion.insert(.micro))
+                        }
                     }
                     .frame(maxWidth: 720, alignment: .leading)
                     .padding(.horizontal, Space.l).padding(.vertical, Space.m)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .animation(Motion.animation(.standard), value: blockedNotice)
                 }
                 .onChange(of: editor.focusTick) { _, _ in
                     guard let field = editor.focusRequest else { return }
@@ -1230,7 +1259,7 @@ struct BotEditor: View {
     }
 
     private var form: some View {
-        @Bindable var editor = editor
+        @Bindable var editor = self.editor
         return VStack(alignment: .leading, spacing: Space.s) {
             HStack(alignment: .top, spacing: Space.s) {
                 field("名称") {

@@ -34,7 +34,7 @@ public struct ShellView: View {
     @State private var buttonsRight: CGFloat = 72
     @State private var decisionsShown = false
     @State private var eventsShown = false
-    @State private var staffSelection: StaffSelection?
+    @State private var staffPage = StaffPageState()
     @State private var workContextOverride: Bool?
     @State private var settingsPresentation = SettingsPresentation()
     @State private var manualSnapshotCount: Int?
@@ -88,7 +88,7 @@ public struct ShellView: View {
                                                          model: conversation, decisionsShown: $decisionsShown, eventsShown: $eventsShown,
                                                          railWidth: layout.rail, shellBrand: brand)
                                     } else if state.route.section == .staff {
-                                        StaffListView(model: conversation, selection: $staffSelection,
+                                        StaffListView(model: conversation, pageState: staffPage,
                                                       railWidth: layout.rail, shellBrand: brand)
                                     } else {
                                         ListColumn(store: store, preferences: preferences, state: state)
@@ -306,7 +306,7 @@ public struct ShellView: View {
                      showsContext: showsContext,
                      toggleContext: { setContext(!showsContext) })
         } else if state.route.section == .staff {
-            StaffDetailView(model: conversation, selection: $staffSelection)
+            StaffDetailView(model: conversation, pageState: staffPage)
         } else if eventsShown && state.route.section == .conversation {
             EventCenterView(model: conversation.events, decisions: conversation.decisions, bots: conversation.bots,
                             compactWindow: compactWindow, openSettings: { settingsPresentation.open($0, state: state) }) { id in
