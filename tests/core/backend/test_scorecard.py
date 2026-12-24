@@ -296,3 +296,160 @@ class ScorecardTests(TaskFixture):
             turn.finish('succeeded')
         run = self.dispatch(session, owner, send)
         self.assertEqual([ref['path'] for ref in self.score(run)['artifacts']], ['test/visible.txt'])
+
+    def test_scan_skips_caches_and_checks_only_registered_files(self):
+        import os
+        from unittest.mock import patch
+        from core.backend import scorecard
+
+        root = self.directory.parent / 'workspace' / 'test'
+        for name in scorecard._IGNORED_DIRS:
+            (root / name).mkdir()
+            (root / name / 'cache').write_bytes(b'old')
+        initial = scorecard.snapshot(self.backend, {'workdir': 'test'})
+        self.assertEqual(initial['files'], {})
+        for name in scorecard._IGNORED_DIRS:
+            (root / name / 'cache').write_bytes(b'new')
+        (root / 'sub').mkdir()
+        for name in ('result', 'sub/result', 'changed', 'linked'):
+            (root / name).write_bytes(b'ok')
+        evidence = scorecard.capture(self.backend, initial)
+        digest = hashlib.sha256(b'ok').hexdigest()
+        expected = [{'path': 'test/' + name, 'sha256': digest}
+                    for name in ('changed', 'linked', 'result', 'sub/result')]
+        self.assertEqual(evidence['artifacts'], expected)
+        (root / 'changed').write_bytes(b'bad')
+        os.link(root / 'linked', root / 'alias')
+        (root / 'link').symlink_to(root / 'result')
+        (root / 'dirlink').symlink_to(root / 'sub')
+        (root.parent / 'outside').write_bytes(b'ok')
+        for path in ('', 'test/', 'test/link', 'test/dirlink/result', 'test/../outside',
+                     'test/sub/../result', 'test/missing', str(root / 'result'), 'test/' + str(root / 'result')):
+            evidence['artifacts'].append({'path': path, 'sha256': digest})
+        with patch.object(scorecard, '_files', side_effect=AssertionError):
+            self.assertEqual(scorecard._artifacts(self.backend, evidence), ('test', expected[2:]))
+
+    def test_scan_budgets_discard_partial_evidence_and_allow_dispatch(self):
+        from unittest.mock import patch
+        from core.backend import scorecard
+
+        owner, bot = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(bot)
+        root = self.directory.parent / 'workspace' / 'test'
+        initial = scorecard.snapshot(self.backend, {'workdir': 'test'})
+        (root / 'a').write_bytes(b'ab')
+        (root / 'sub').mkdir()
+        (root / 'sub/b').write_bytes(b'cd')
+        for key, limit in [('MAX_SCAN_FILES', 1), ('MAX_SCAN_BYTES', 3), ('MAX_SCAN_SECONDS', 0)]:
+            with self.subTest(key=key), patch.object(scorecard, key, limit):
+                self.assertIsNone(scorecard.snapshot(self.backend, {'workdir': 'test'}))
+                self.assertIsNone(scorecard.capture(self.backend, initial))
+                run = self.dispatch(session, owner, lambda turn, text: turn.finish('succeeded'))
+                self.assertEqual(self.store.get_run(run['id'])['status'], 'done')
+                self.assertIsNone(self.score(run)['artifact_dir'])
+
+            def finish_over_budget(turn, text):
+                (root / 'new').write_text(key)
+                with patch.object(scorecard, key, limit):
+                    turn.finish('succeeded')
+
+            run = self.dispatch(session, owner, finish_over_budget)
+            self.assertEqual(self.store.get_run(run['id'])['status'], 'done')
+            self.assertIsNone(self.score(run)['artifact_dir'])
+
+    def test_finish_and_scorecard_verify_without_writer(self):
+        import sqlite3
+        import threading
+        from unittest.mock import patch
+        from core.backend import scorecard
+
+        owner, bot = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(bot)
+        observed = []
+
+        def checked(function):
+            def check(*args):
+                available = []
+                def probe():
+                    if not self.store._lock.acquire(timeout=0.5):
+                        return
+                    try:
+                        conn = sqlite3.connect(self.directory / 'ledger.sqlite3', timeout=0)
+                        try:
+                            conn.execute('BEGIN IMMEDIATE')
+                            conn.rollback()
+                            available.append(True)
+                        finally:
+                            conn.close()
+                    finally:
+                        self.store._lock.release()
+                thread = threading.Thread(target=probe)
+                thread.start()
+                thread.join()
+                observed.append((function.__name__, self.store.in_transaction(), bool(available)))
+                return function(*args)
+            return check
+
+        for state in ('succeeded', 'failed'):
+            observed.clear()
+            def send(turn, text):
+                (self.directory.parent / 'workspace/test/result').write_text(state)
+                turn.finish(state)
+            with patch.object(scorecard, 'capture', checked(scorecard.capture)), \
+                    patch.object(scorecard, '_artifacts', checked(scorecard._artifacts)):
+                run = self.dispatch(session, owner, send)
+                self.assertEqual(self.score(run)['artifacts'][0]['path'], 'test/result')
+            self.assertEqual(observed, [('capture', False, True), ('_artifacts', False, True)])
+
+    def test_supervisor_timeout_and_connection_errors(self):
+        from unittest.mock import patch
+        from core.cli.command import CliError, exchange
+        from core.connectors import _supervisor_tools as tools
+
+        with patch.object(tools, 'session_value', return_value=''), patch.object(tools, 'exchange') as call:
+            tools.call_tool('status', {})
+            self.assertEqual(call.call_args.args[6], 30)
+        for error, message in [(TimeoutError, '本机服务响应超时'), (ConnectionRefusedError, '连不上本机服务')]:
+            with patch('http.client.HTTPConnection') as connection:
+                connection.return_value.request.side_effect = error
+                with self.assertRaises(CliError) as caught:
+                    exchange('localhost', 1, 'GET', '/', '', '', 1)
+                self.assertEqual((caught.exception.code, caught.exception.message), ('UNAVAILABLE', message))
+
+    def test_cancel_pending_unknown_preserves_artifact_evidence(self):
+        owner, bot = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(bot)
+
+        def send(turn, text):
+            (self.directory.parent / 'workspace/test/result.txt').write_bytes(b'result')
+            self.store.transition_turn(turn.id, 'cancel_pending')
+            turn.finish('unknown', {'code': 'CONNECTOR_ERROR'})
+
+        run = self.dispatch(session, owner, send)
+        self.assertEqual(self.store.get_run(run['id'])['status'], 'unknown')
+        evidence = self.backend.run_resolution.evidence(run['id'])['artifacts']
+        self.assertEqual(evidence['artifacts'], [
+            {'path': 'test/result.txt', 'sha256': hashlib.sha256(b'result').hexdigest()}])
+
+    def test_supervisor_http_timeout_default_override_and_validation(self):
+        import os
+        from unittest.mock import patch
+        from core.cli.command import CliError, http_timeout
+        from core.connectors import _supervisor_tools as tools
+
+        with patch.dict(os.environ), patch.object(tools, 'session_value', return_value=''), \
+                patch.object(tools, 'exchange') as call:
+            os.environ.pop('ANPAI_HTTP_TIMEOUT', None)
+            self.assertEqual(http_timeout(None), 10)
+            tools.call_tool('status', {})
+            self.assertEqual(call.call_args.args[6], 30)
+            os.environ['ANPAI_HTTP_TIMEOUT'] = '12.5'
+            tools.call_tool('status', {})
+            self.assertEqual(call.call_args.args[6], 12.5)
+            for invalid in ('nan', 'inf', '-inf', '0', '121'):
+                with self.assertRaises(CliError):
+                    http_timeout(invalid)
+                os.environ['ANPAI_HTTP_TIMEOUT'] = invalid
+                with self.assertRaises(CliError):
+                    tools.call_tool('status', {})
+            self.assertEqual(call.call_count, 2)

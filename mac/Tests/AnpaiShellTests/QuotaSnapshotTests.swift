@@ -2,10 +2,12 @@ import DataSources
 import Foundation
 import LiangCore
 import LiangSupport
+import LiangUI
 import Observation
 import Providers
 import Quotas
 import Testing
+@testable import Anpai
 @testable import AnpaiShell
 
 /// Synthetic file sources exercise the public LiangCore model and the actual
@@ -159,6 +161,286 @@ struct QuotaSnapshotTests {
         #expect(shell.plan(for: "opencode-go")?.quota == nil)
     }
 
+    @Test func offlineFixtureExposesSharedJWIPCPlanAndKeepsKnownRings() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("anpai-jwipc-fixture-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let core = OfflineQuotaFixture.makeModel(home: home, samples: OfflineQuotaFixture.screenshotSamples())
+        let shell = LiveQuotaModel(core: core)
+        await shell.refresh()
+
+        for id in ["opencode-go", "kimi"] {
+            let plan = try #require(shell.plan(for: id))
+            #expect(plan.quotas.count == 1)
+            #expect(abs((plan.quota?.percentRemaining ?? 0) - 86) < 0.001)
+            #expect(plan.quota?.currency == "CNY")
+            #expect(!plan.isStale)
+        }
+        #expect(shell.plan(for: "claude") == nil)
+        #expect(shell.plan(for: QuotaModel.minimaxId) != nil)
+        #expect(shell.shownPersonal.contains { $0.id == QuotaModel.minimaxId && $0.isModelFamily })
+        for id in ["claude", "codex", "grok", "kimi", "opencode-go"] {
+            #expect(shell.shownPersonal.contains { $0.id == id })
+        }
+        #expect(shell.showsCompany && !shell.companyRows.isEmpty)
+        #expect(shell.channelReadings(for: "opencode-go").isEmpty)
+        #expect(shell.channelPrimary(for: "opencode-go") == "auto")
+        #expect(!shell.usesChannelLayout(for: "opencode-go"))
+    }
+
+    @Test func legacyJWIPCSnapshotBackupKeepsBytesPermissionsAndOriginal() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("anpai-legacy-snap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let snapshotURL = dir.appendingPathComponent("quota-snapshots.json")
+        let backupURL = LiveQuotaModel.legacySnapshotBackupURL(for: snapshotURL)
+        #expect(backupURL.lastPathComponent == "quota-snapshots.v070.backup.json")
+        #expect(backupURL.deletingLastPathComponent() == snapshotURL.deletingLastPathComponent())
+
+        let legacy = try JSONSerialization.data(withJSONObject: [
+            "jwipc": ["providerId": "jwipc", "capturedAt": Date().timeIntervalSinceReferenceDate,
+                      "quotas": [["percentRemaining": 72.0, "quotaKey": "weekly", "providerId": "jwipc"]]],
+            "grok": ["providerId": "grok", "capturedAt": Date().timeIntervalSinceReferenceDate,
+                     "quotas": [["percentRemaining": 40.0, "quotaKey": "weekly", "providerId": "grok"]]],
+        ], options: [.sortedKeys])
+        try legacy.write(to: snapshotURL)
+
+        LiveQuotaModel.preserveLegacySnapshotIfNeeded(at: snapshotURL)
+        #expect(try Data(contentsOf: snapshotURL) == legacy)
+        #expect(try Data(contentsOf: backupURL) == legacy)
+        let attrs = try FileManager.default.attributesOfItem(atPath: backupURL.path)
+        #expect((attrs[.posixPermissions] as? Int) == 0o600)
+
+        let updated = Data(#"{"grok":{"providerId":"grok"}}"#.utf8)
+        try updated.write(to: snapshotURL)
+        LiveQuotaModel.preserveLegacySnapshotIfNeeded(at: snapshotURL)
+        #expect(try Data(contentsOf: backupURL) == legacy)
+        #expect(try Data(contentsOf: snapshotURL) == updated)
+    }
+
+    @Test func legacySnapshotBackupNeverFollowsSymlinkOrOverwritesExisting() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("anpai-sym-snap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let snapshotURL = dir.appendingPathComponent("quota-snapshots.json")
+        let backupURL = LiveQuotaModel.legacySnapshotBackupURL(for: snapshotURL)
+        let legacy = Data(#"{"jwipc":{"providerId":"jwipc","quotas":[]}}"#.utf8)
+        try legacy.write(to: snapshotURL)
+
+        let sentinel = dir.appendingPathComponent("sentinel.json")
+        try Data("sentinel-unchanged".utf8).write(to: sentinel)
+        try FileManager.default.createSymbolicLink(at: backupURL, withDestinationURL: sentinel)
+        LiveQuotaModel.preserveLegacySnapshotIfNeeded(at: snapshotURL)
+        #expect(try Data(contentsOf: sentinel) == Data("sentinel-unchanged".utf8))
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: backupURL.path) == sentinel.path)
+
+        try FileManager.default.removeItem(at: backupURL)
+        let dangling = dir.appendingPathComponent("must-not-exist.json")
+        try FileManager.default.createSymbolicLink(at: backupURL, withDestinationURL: dangling)
+        LiveQuotaModel.preserveLegacySnapshotIfNeeded(at: snapshotURL)
+        #expect(!FileManager.default.fileExists(atPath: dangling.path))
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: backupURL.path) == dangling.path)
+        #expect(try Data(contentsOf: snapshotURL) == legacy)
+    }
+
+    @Test func backupFailureReturnsNilAndLeavesOriginalBytes() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("anpai-fail-snap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let snapshotURL = dir.appendingPathComponent("quota-snapshots.json")
+        let backupURL = LiveQuotaModel.legacySnapshotBackupURL(for: snapshotURL)
+        let legacy = Data(#"{"jwipc":{"providerId":"jwipc","quotas":[]}}"#.utf8)
+        try legacy.write(to: snapshotURL)
+
+        let dangling = dir.appendingPathComponent("must-not-exist.json")
+        try FileManager.default.createSymbolicLink(at: backupURL, withDestinationURL: dangling)
+        #expect(LiveQuotaModel.resolvedSnapshotURL(for: snapshotURL) == nil)
+        _ = LastSuccessfulSnapshots(url: nil)
+        #expect(try Data(contentsOf: snapshotURL) == legacy)
+
+        try FileManager.default.removeItem(at: backupURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
+        #expect(LiveQuotaModel.resolvedSnapshotURL(for: snapshotURL) == nil)
+        _ = LastSuccessfulSnapshots(url: nil)
+        #expect(try Data(contentsOf: snapshotURL) == legacy)
+    }
+
+    @Test func unreadableLegacySnapshotReturnsNilWithoutBackupOrOverwrite() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("anpai-unreadable-snap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let snapshotURL = dir.appendingPathComponent("quota-snapshots.json")
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: snapshotURL.path)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let backupURL = LiveQuotaModel.legacySnapshotBackupURL(for: snapshotURL)
+        let legacy = Data(#"{"jwipc":{"providerId":"jwipc","quotas":[]}}"#.utf8)
+        try legacy.write(to: snapshotURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o200], ofItemAtPath: snapshotURL.path)
+
+        #expect(LiveQuotaModel.resolvedSnapshotURL(for: snapshotURL) == nil)
+        #expect(!FileManager.default.fileExists(atPath: backupURL.path))
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: snapshotURL.path)
+        #expect(try Data(contentsOf: snapshotURL) == legacy)
+    }
+
+    @Test func numericAPIMarkerTriggersLegacyBackup() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("anpai-num-snap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let snapshotURL = dir.appendingPathComponent("quota-snapshots.json")
+        let backupURL = LiveQuotaModel.legacySnapshotBackupURL(for: snapshotURL)
+        let legacy = Data(#"{"jwipc":{"providerId":"jwipc","jwipcSubscriptionAPI":1,"quotas":[]}}"#.utf8)
+        try legacy.write(to: snapshotURL)
+
+        #expect(LiveQuotaModel.resolvedSnapshotURL(for: snapshotURL) == snapshotURL)
+        #expect(try Data(contentsOf: backupURL) == legacy)
+        #expect(try Data(contentsOf: snapshotURL) == legacy)
+    }
+
+    @Test func incompatibleTopLevelStructureTriggersLegacyBackup() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("anpai-bad-snap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cases: [(String, Data)] = [
+            ("array", Data(#"[{"providerId":"jwipc"}]"#.utf8)),
+            ("entry", Data(#"{"jwipc":"not-an-object"}"#.utf8)),
+        ]
+        for (name, data) in cases {
+            let sub = dir.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+            let snapshotURL = sub.appendingPathComponent("quota-snapshots.json")
+            try data.write(to: snapshotURL)
+
+            #expect(LiveQuotaModel.resolvedSnapshotURL(for: snapshotURL) == snapshotURL)
+            let backupURL = LiveQuotaModel.legacySnapshotBackupURL(for: snapshotURL)
+            #expect(try Data(contentsOf: backupURL) == data)
+        }
+    }
+
+    @Test func upgradedOrNonJWIPCSnapshotSkipsLegacyBackup() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("anpai-new-snap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let snapshotURL = dir.appendingPathComponent("quota-snapshots.json")
+        let backupURL = LiveQuotaModel.legacySnapshotBackupURL(for: snapshotURL)
+
+        let upgraded = try JSONSerialization.data(withJSONObject: [
+            "jwipc@abc": ["providerId": "jwipc", "jwipcSubscriptionAPI": true,
+                          "capturedAt": Date().timeIntervalSinceReferenceDate, "quotas": []],
+        ], options: [.sortedKeys])
+        try upgraded.write(to: snapshotURL)
+        LiveQuotaModel.preserveLegacySnapshotIfNeeded(at: snapshotURL)
+        #expect(!FileManager.default.fileExists(atPath: backupURL.path))
+
+        let grokOnly = Data(#"{"grok":{"providerId":"grok","quotas":[]}}"#.utf8)
+        try grokOnly.write(to: snapshotURL)
+        LiveQuotaModel.preserveLegacySnapshotIfNeeded(at: snapshotURL)
+        #expect(!FileManager.default.fileExists(atPath: backupURL.path))
+
+        try FileManager.default.removeItem(at: snapshotURL)
+        LiveQuotaModel.preserveLegacySnapshotIfNeeded(at: snapshotURL)
+        #expect(!FileManager.default.fileExists(atPath: backupURL.path))
+    }
+
+    @Test func multiChannelRingAndCardShareSelectedSourceStaleness() {
+        let now = Date()
+        let freshChannel = ChannelReading(id: "ch-a", name: "渠道A", status: .ok,
+                                          tiers: [ChannelTier(label: "档", left: 25)], stale: false)
+        let staleChannel = ChannelReading(id: "ch-a", name: "渠道A", status: .failed,
+                                          tiers: [ChannelTier(label: "档", left: 25)], stale: true)
+        let otherChannel = ChannelReading(id: "ch-b", name: "渠道B", status: .ok,
+                                          tiers: [ChannelTier(label: "档", left: 60)], stale: false)
+
+        func model(channels: [ChannelReading], primary: String, officialStale: Bool,
+                   officialLeft: Double = 50, plan: QuotaPlan? = nil) -> StubChannelQuotaModel {
+            var row = QuotaRow(id: "opencode-go")
+            row.available = true
+            row.snapshot = UsageSnapshot(providerId: "opencode-go",
+                                         quotas: [UsageQuota(percentRemaining: officialLeft, quotaType: .session, providerId: "opencode-go")],
+                                         capturedAt: now)
+            if officialStale {
+                row.staleness = QuotaStaleness(reason: .network, lastSuccessAt: now.addingTimeInterval(-120))
+            }
+            return StubChannelQuotaModel(row: row, channels: channels, primary: primary, plan: plan)
+        }
+
+        @MainActor func assertSelection(_ m: StubChannelQuotaModel, left: Double?, stale: Bool,
+                             value: String, currentLeft: Double?) {
+            let selection = m.shellRingSelection("opencode-go")
+            #expect(selection.left == left)
+            #expect(selection.stale == stale)
+            #expect(m.shellRingIsStale("opencode-go") == stale)
+            let rail = RailQuota(id: "opencode-go", number: 1, left: selection.left,
+                                 available: selection.available, stale: selection.stale)
+            #expect(rail.value == value)
+            #expect(rail.currentLeft == currentLeft)
+        }
+
+        // 固定已过期渠道：侧栏圆环与卡片提示同时过期。
+        assertSelection(model(channels: [staleChannel, otherChannel], primary: "ch-a:0", officialStale: false),
+                        left: 25, stale: true, value: "已过期", currentLeft: nil)
+        // 固定新鲜渠道：官方行过期不串到选中的渠道上。
+        assertSelection(model(channels: [freshChannel, otherChannel], primary: "ch-a:0", officialStale: true),
+                        left: 25, stale: false, value: "25%", currentLeft: 25)
+        // 固定已过期官方额度：上游 ChannelRingPick 给官方返回 stale:false，这里按官方行修正，侧栏不再显示旧百分比。
+        assertSelection(model(channels: [freshChannel, otherChannel], primary: "official:0", officialStale: true, officialLeft: 50),
+                        left: 50, stale: true, value: "已过期", currentLeft: nil)
+        // 自动模式选中更紧的过期渠道。
+        let tightStale = ChannelReading(id: "ch-a", name: "渠道A", status: .failed,
+                                        tiers: [ChannelTier(label: "档", left: 20)], stale: true)
+        assertSelection(model(channels: [tightStale, otherChannel], primary: "auto", officialStale: false, officialLeft: 50),
+                        left: 20, stale: true, value: "已过期", currentLeft: nil)
+        // 自动模式选中已过期官方行：官方更紧时侧栏圆环与卡片提示一起报过期。
+        let looseB = ChannelReading(id: "ch-b", name: "渠道B", status: .ok,
+                                    tiers: [ChannelTier(label: "档", left: 60)], stale: false)
+        let looseC = ChannelReading(id: "ch-c", name: "渠道C", status: .ok,
+                                    tiers: [ChannelTier(label: "档", left: 70)], stale: false)
+        assertSelection(model(channels: [looseB, looseC], primary: "auto", officialStale: true, officialLeft: 50),
+                        left: 50, stale: true, value: "已过期", currentLeft: nil)
+        // 非多渠道：套餐被选中时按套餐新鲜度，官方窗口被选中时按行新鲜度。
+        let freshPlan = QuotaPlan(title: "员工订阅", quota: UsageQuota(percentRemaining: 30, quotaType: .weekly, providerId: "jwipc"),
+                                  unknown: "套餐未知", hover: "", isStale: false)
+        assertSelection(model(channels: [], primary: "auto", officialStale: true, officialLeft: 80, plan: freshPlan),
+                        left: 30, stale: false, value: "30%", currentLeft: 30)
+        let stalePlan = QuotaPlan(title: "员工订阅", quota: UsageQuota(percentRemaining: 70, quotaType: .weekly, providerId: "jwipc"),
+                                  unknown: "套餐未知", hover: "", isStale: true)
+        assertSelection(model(channels: [], primary: "auto", officialStale: false, officialLeft: 10, plan: stalePlan),
+                        left: 10, stale: false, value: "10%", currentLeft: 10)
+    }
+
+}
+
+@MainActor
+private final class StubChannelQuotaModel: QuotaDataSource {
+    let row: QuotaRow
+    let channels: [ChannelReading]
+    let primary: String
+    let planValue: QuotaPlan?
+
+    init(row: QuotaRow, channels: [ChannelReading], primary: String, plan: QuotaPlan?) {
+        self.row = row
+        self.channels = channels
+        self.primary = primary
+        self.planValue = plan
+    }
+
+    var rows: [QuotaRow] { [row] }
+    var shownPersonal: [QuotaRow] { [row] }
+    var showsCompany: Bool { false }
+    var companyRows: [QuotaRow] { [] }
+    var companyTightest: UsageQuota? { nil }
+    var lastRefresh: Date? { nil }
+    var isRefreshing: Bool { false }
+    var wantsYear: Bool { false }
+
+    func plan(for id: String) -> QuotaPlan? { id == row.id ? planValue : nil }
+    func channelReadings(for id: String) -> [ChannelReading] { id == row.id ? channels : [] }
+    func channelPrimary(for id: String) -> String { id == row.id ? primary : "auto" }
+    func refresh() async {}
+    func showYear() async {}
 }
 
 /// Virtual time controls refresh intervals without depending on the machine's scheduling speed.

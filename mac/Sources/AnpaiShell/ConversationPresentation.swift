@@ -382,11 +382,203 @@ struct WorkerActivity: Equatable {
         }
     }
 
-    /// A task title for one line: external text cleaned, white space folded, cut to 40 characters.
+    /// A concise action phrase for a worker tile or status line (6–10 CJK chars / ~12–16 half-width
+    /// units): prefers the first non-empty line, strips absolute/relative/backticked paths and
+    /// filler prefixes, and truncates gracefully when needed. The full cleaned title stays in tooltip.
     static func shortTitle(_ title: String) -> String {
-        let value = clean(title)
-        guard value.count > 40 else { return value }
-        return String(value.prefix(40)) + "…"
+        let cleaned = DisplayText.clean(title)
+        let firstLine = firstMeaningfulLine(cleaned)
+        guard !firstLine.isEmpty else { return "" }
+
+        var text = stripBacktickTokens(firstLine)
+        text = stripPathClauses(text)
+        text = stripRedundantPrefixes(text)
+
+        if text.isEmpty {
+            text = fallbackSummary(from: firstLine)
+        }
+        return compressPhrase(text, maxUnits: 16)
+    }
+
+    private static func firstMeaningfulLine(_ cleaned: String) -> String {
+        for raw in cleaned.split(whereSeparator: \.isNewline) {
+            var line = String(raw)
+                .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespaces)
+            line = line.replacingOccurrences(
+                of: "^(?:(?:#{1,6}(?=\\s|$)|>|[-*+](?=\\s|$)|[0-9]{1,3}[.)](?=\\s|$))\\s*)+",
+                with: "", options: .regularExpression
+            ).trimmingCharacters(in: .whitespaces)
+            if !line.isEmpty { return line }
+        }
+        return ""
+    }
+
+    private static func stripBacktickTokens(_ source: String) -> String {
+        guard source.contains("`"),
+              let regex = try? NSRegularExpression(pattern: "`([^`]+)`") else { return source }
+        let ns = source as NSString
+        let matches = regex.matches(in: source, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return source }
+        var output = ""
+        var cursor = 0
+        for match in matches {
+            let full = match.range(at: 0)
+            let inner = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespaces)
+            if full.location > cursor {
+                output += ns.substring(with: NSRange(location: cursor, length: full.location - cursor))
+            }
+            if looksLikePath(inner) {
+                output += " "
+            } else {
+                output += inner
+            }
+            cursor = full.location + full.length
+        }
+        if cursor < ns.length {
+            output += ns.substring(from: cursor)
+        }
+        return output
+    }
+
+    private static func looksLikePath(_ token: String) -> Bool {
+        guard !token.isEmpty else { return false }
+        if token.hasPrefix("/") || token.hasPrefix("~/") || token.hasPrefix("./") || token.hasPrefix("../") {
+            return true
+        }
+        if token.contains("\\") { return true }
+        let slashCount = token.filter { $0 == "/" }.count
+        if slashCount >= 2 { return true }
+        if slashCount == 1 {
+            if token.range(of: "^[0-9]{2}\\.[A-Za-z0-9_-]+/", options: .regularExpression) != nil {
+                return true
+            }
+            if token.range(of: "\\.[A-Za-z0-9]{1,8}$", options: .regularExpression) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func stripPathClauses(_ source: String) -> String {
+        var text = source
+        // Stop path tokens before whitespace, CJK characters, or punctuation so glued paths like
+        // "核查/Users/demo/project配置" strip only the path and keep adjacent Chinese words intact.
+        let pathBody = #"[^\s\p{Han}，。；、：！？)）】\]」"'`]*"#
+        let leadingBoundary = #"(?:^|(?<=[\s\p{Han}，。；、：:（(【\[「"']))"#
+        let trailingBoundary = #"(?=$|[\s\p{Han}，。；、：！？)）】\]」"'`])"#
+
+        let prepositionalPath = #"(?:^|(?<=[\s，。；、：:（(【\[「"']))在\s*(?:~/|\.\.?/|/[A-Za-z0-9._-]|[0-9]{2}\.[A-Za-z0-9_-]+/|[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/)"#
+            + pathBody + #"(?:\s*(?:目录|仓库|仓里|仓中|里|中|内|下|路径))?"# + trailingBoundary
+        text = text.replacingOccurrences(of: prepositionalPath, with: " ", options: .regularExpression)
+
+        let anchoredPath = leadingBoundary + #"(?:~/|\.\.?/|/[A-Za-z0-9._-])"# + pathBody
+        text = text.replacingOccurrences(of: anchoredPath, with: " ", options: .regularExpression)
+
+        let numberedDirPath = leadingBoundary + #"[0-9]{2}\.[A-Za-z0-9_-]+/"# + pathBody
+        text = text.replacingOccurrences(of: numberedDirPath, with: " ", options: .regularExpression)
+
+        let relativePath = leadingBoundary
+            + #"[A-Za-z0-9_][A-Za-z0-9._-]*/(?:[A-Za-z0-9._-]+/[A-Za-z0-9._/-]*|[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,8})"#
+            + trailingBoundary
+        text = text.replacingOccurrences(of: relativePath, with: " ", options: .regularExpression)
+
+        return text
+    }
+
+    private static func stripRedundantPrefixes(_ source: String) -> String {
+        var text = source
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+
+        // Clean orphaned locative particles left behind after removing a path (e.g. "核查 中的规则").
+        text = text.replacingOccurrences(of: "\\s+(?:里|中|内|下)的(?=\\S)", with: "", options: .regularExpression)
+        text = text.replacingOccurrences(of: "\\s+(?:里|中|内|下)(?=\\s|$|[，。；、：！？])", with: "", options: .regularExpression)
+        text = text.replacingOccurrences(of: "\\s+的(?=\\S)", with: "", options: .regularExpression)
+
+        var previous = ""
+        while text != previous {
+            previous = text
+            text = text.replacingOccurrences(of: "^[：:，,、\\-—·/|\\s]+", with: "", options: .regularExpression)
+            // Only strip full polite phrases; never strip bare "请" so words like "请求日志排查" stay intact.
+            for prefix in ["请帮我", "请你", "帮我"] {
+                if text.hasPrefix(prefix) && text.count > prefix.count {
+                    text = String(text.dropFirst(prefix.count))
+                }
+            }
+            if text.hasPrefix("只读") && text.count > 2 {
+                text = String(text.dropFirst(2))
+            }
+            text = text.replacingOccurrences(of: "^(?:在|对|针对|关于|把|将|从)\\s+", with: "", options: .regularExpression)
+            text = text.trimmingCharacters(in: .whitespaces)
+        }
+
+        // Collapse spaces left between CJK characters after path removal, while keeping spaces around Latin words.
+        text = text.replacingOccurrences(of: "(?<=[\\p{Han}])\\s+(?=[\\p{Han}])", with: "", options: .regularExpression)
+        text = text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        text = text.replacingOccurrences(of: "[，,、：:；;。\\-—·/\\s]+$", with: "", options: .regularExpression)
+        return text.trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func fallbackSummary(from line: String) -> String {
+        let stripped = line.replacingOccurrences(of: "`", with: "").trimmingCharacters(in: .whitespaces)
+        if let last = stripped.split(whereSeparator: { $0 == "/" || $0 == "\\" || $0.isWhitespace }).last,
+           last != ".", last != ".." {
+            return String(last)
+        }
+        return stripped
+    }
+
+    private static func visualWidth(of character: Character) -> Int {
+        for scalar in character.unicodeScalars {
+            let v = scalar.value
+            if (0x1100...0x115F).contains(v) || (0x2E80...0xA4CF).contains(v)
+                || (0xAC00...0xD7A3).contains(v) || (0xF900...0xFAFF).contains(v)
+                || (0xFE10...0xFE6F).contains(v) || (0xFF00...0xFF60).contains(v)
+                || (0xFFE0...0xFFE6).contains(v) || (0x20000...0x2FFFD).contains(v) {
+                return 2
+            }
+        }
+        return 1
+    }
+
+    private static func visualUnits(_ text: String) -> Int {
+        text.reduce(0) { $0 + visualWidth(of: $1) }
+    }
+
+    private static func compressPhrase(_ text: String, maxUnits: Int) -> String {
+        guard visualUnits(text) > maxUnits else { return text }
+
+        // Prefer stopping at a natural clause boundary when it already forms a clear 3–8 CJK char phrase.
+        let clauseBreaks = CharacterSet(charactersIn: "，；：。（(—｜|,;")
+        var clausePrefix = ""
+        var clauseUnits = 0
+        for ch in text {
+            if ch.unicodeScalars.allSatisfy({ clauseBreaks.contains($0) }) {
+                let candidate = clausePrefix.trimmingCharacters(in: .whitespaces)
+                if clauseUnits >= 6 && clauseUnits <= maxUnits && !candidate.isEmpty {
+                    return candidate
+                }
+                break
+            }
+            let w = visualWidth(of: ch)
+            if clauseUnits + w > maxUnits { break }
+            clausePrefix.append(ch)
+            clauseUnits += w
+        }
+
+        let budget = max(2, maxUnits - 1)
+        var result = ""
+        var units = 0
+        for ch in text {
+            let w = visualWidth(of: ch)
+            if units + w > budget { break }
+            result.append(ch)
+            units += w
+        }
+        let trimmed = result.replacingOccurrences(of: "[\\s，,、：:；;。\\-—·/(\\[（【「]+$",
+                                                  with: "", options: .regularExpression)
+        return (trimmed.isEmpty ? result : trimmed) + "…"
     }
 
     private static func clean(_ value: String) -> String {
@@ -590,10 +782,12 @@ enum ConversationRow: Identifiable, Equatable {
 extension ConversationModel {
     func supervisorWorkerTiles(dark: Bool) -> [SupervisorWorkerTile] {
         let offline = connection == .unavailable
-        return supervisorRuns().map { item in
-            let bot = bots.first { $0.id == item.run.executor }
-            return item.tile(bot: bot, dark: dark, offline: offline)
-        }
+        return supervisorRuns()
+            .filter { $0.kind == .running }
+            .map { item in
+                let bot = bots.first { $0.id == item.run.executor }
+                return item.tile(bot: bot, dark: dark, offline: offline)
+            }
     }
 
     /// Only a unique local question (or an owner worker handoff into a human supervisor session)

@@ -106,11 +106,10 @@ struct RailRings: View {
     private func rows(_ personal: [QuotaRow]) -> some View {
         VStack(spacing: Self.spacing) {
             ForEach(Array(personal.enumerated()), id: \.element.id) { index, row in
-                let plan = model.plan(for: row.id)
-                let left = plan != nil ? plan?.quota?.percentRemaining : row.tightest?.percentRemaining
-                let quota = RailQuota(id: row.id, number: index + 1, left: left, available: row.available,
-                                      stale: plan?.isStale ?? row.isStale)
-                RailRingButton(quota: quota, tooltip: QuotaText.hoverText(row: row, plan: plan),
+                let selection = model.shellRingSelection(row.id)
+                let quota = RailQuota(id: row.id, number: index + 1, left: selection.left,
+                                      available: selection.available, stale: selection.stale)
+                RailRingButton(quota: quota, tooltip: QuotaText.hoverText(row: row, plan: model.plan(for: row.id)),
                                state: state, actions: actions)
                     .id(row.id)
             }

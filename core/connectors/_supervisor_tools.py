@@ -7,7 +7,7 @@ import sys
 if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from core.cli.command import CliError, base_endpoint, exchange, idempotency_key, session_value
+from core.cli.command import CliError, base_endpoint, exchange, http_timeout, idempotency_key, session_value
 
 COMMANDS = {
     'status': ('调 anpai_status 查看服务健康、自身 supervisor_bot_id（建任务时填入 owner_bot 的 32 位 bot_id）、'
@@ -60,7 +60,7 @@ INPUTS = {
         'description': 'TaskInput。',
         'properties': {
             'title': {'type': 'string', 'minLength': 1,
-                      'description': '任务标题；可以写完整的任务要求和验收标准'},
+                      'description': '任务标题；首行用 8–14 字简写任务简要（显示在小弟头像下方），换行后可写完整任务要求和验收标准'},
             'owner_bot': {'type': 'string', 'minLength': 1,
                           'description': '负责这件活的主管 bot_id（32 位十六进制），不是名字。'
                                          '填 anpai_status 返回的 supervisor_bot_id'},
@@ -205,7 +205,8 @@ def call_tool(name, arguments):
     token = session_value(True)
     path = '/v1/runs' if name == 'run' else '/v1/supervisor/tools'
     body = values['input'] if name == 'run' else {'tool': name, **values}
-    return exchange(host, port, 'POST', path, token, token, 10, body, idempotency_key(key))
+    return exchange(host, port, 'POST', path, token, token, http_timeout(None, default='30'),
+                    body, idempotency_key(key))
 
 
 def reply(message):

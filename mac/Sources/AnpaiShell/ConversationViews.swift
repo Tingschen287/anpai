@@ -691,16 +691,14 @@ private struct RichCodeBlock: View {
 
 struct ChatRoster {
     let leads: [AnpaiAPI.Bot]
-    let staff: [AnpaiAPI.Bot]
-    var ids: [String] { (leads + staff).map(\.id) }
+    var ids: [String] { leads.map(\.id) }
     let noMatch: String?
 
     init(_ bots: [AnpaiAPI.Bot], query: String) {
+        let supervisors = bots.filter { BotAvatarStyle.supervisorTypes.contains($0.type) }
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let matches = bots.filter { term.isEmpty || DisplayText.clean($0.name).localizedCaseInsensitiveContains(term) }
-        leads = matches.filter { BotAvatarStyle.supervisorTypes.contains($0.type) }
-        staff = matches.filter { !BotAvatarStyle.supervisorTypes.contains($0.type) }
-        noMatch = !term.isEmpty && matches.isEmpty ? "没找到「\(term)」" : nil
+        leads = supervisors.filter { term.isEmpty || DisplayText.clean($0.name).localizedCaseInsensitiveContains(term) }
+        noMatch = !term.isEmpty && leads.isEmpty ? "没找到「\(term)」" : nil
     }
 
     static func eventSummary(_ event: AnpaiAPI.Event?) -> String? {
@@ -753,7 +751,10 @@ struct ConversationList: View {
         return routeLeadID
     }
 
-    private var searchable: Bool { Self.showsBotSearch(count: model.bots.count) }
+    private var supervisors: [AnpaiAPI.Bot] {
+        model.bots.filter { BotAvatarStyle.supervisorTypes.contains($0.type) }
+    }
+    private var searchable: Bool { Self.showsBotSearch(count: supervisors.count) }
     private var roster: ChatRoster { ChatRoster(model.bots, query: searchable ? search.query : "") }
     private var dark: Bool { scheme == .dark }
 
@@ -796,7 +797,7 @@ struct ConversationList: View {
                             .padding(.leading, Space.xxs).lineLimit(1)
                         Spacer(minLength: 0)
                         if searchable {
-                            ChatIconButton("magnifyingglass", help: "搜索员工") { search.open = true }
+                            ChatIconButton("magnifyingglass", help: "搜索主管") { search.open = true }
                                 .accessibilityIdentifier("bot-search-open")
                         }
                     }
@@ -958,9 +959,9 @@ struct ConversationList: View {
                                     .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
                                     .padding(Space.s)
                             }
-                        } else if model.bots.isEmpty {
+                        } else if supervisors.isEmpty {
                             VStack(alignment: .leading, spacing: Space.xs) {
-                                Text("还没有员工")
+                                Text("还没有主管")
                                     .font(.system(size: Metrics.chatNote))
                                     .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
                                 Button("招人") { adding = true }
@@ -969,7 +970,6 @@ struct ConversationList: View {
                             .padding(Space.s)
                         } else {
                             people(list.leads, heading: list.leads.count > 1 ? "主管" : nil, highlighted: highlighted)
-                            people(list.staff, heading: "员工", highlighted: highlighted)
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, Space.xxs)
                         .background { OverlayScrollers().accessibilityHidden(true) }
@@ -990,11 +990,14 @@ struct ConversationList: View {
         .sheet(isPresented: $adding) {
             BotEditor(client: model.client, bot: nil) { bot in
                 model.botChanged(bot)
-                choose(bot.id)
+                if BotAvatarStyle.supervisorTypes.contains(bot.type) {
+                    choose(bot.id)
+                }
             }
         }
         .task(id: model.bots.map(\.id)) {
-            if let picked = model.leadToRestore(routeLeadID: state.route.leadID, botIDs: model.bots.map(\.id)) {
+            let leadIDs = supervisors.map(\.id)
+            if let picked = model.leadToRestore(routeLeadID: state.route.leadID, botIDs: leadIDs.isEmpty ? model.bots.map(\.id) : leadIDs) {
                 model.selectBot(picked)
             }
         }
@@ -1033,7 +1036,7 @@ private struct RosterField: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSTextField {
         let field = Field()
-        field.placeholderString = "搜索员工"
+        field.placeholderString = "搜索主管"
         // The shared field box draws the frame, the edge and the focus ring; the field only writes.
         field.isBezeled = false
         field.isBordered = false
@@ -1042,7 +1045,7 @@ private struct RosterField: NSViewRepresentable {
         field.delegate = context.coordinator
         field.onFocusChange = { context.coordinator.report($0) }
         field.setAccessibilityIdentifier("bot-search")
-        field.setAccessibilityLabel("搜索员工")
+        field.setAccessibilityLabel("搜索主管")
         return field
     }
 
@@ -1263,7 +1266,7 @@ struct SupervisorWorkersBar: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
-            .frame(width: 82)
+            .frame(width: 96)
             .padding(.horizontal, 6)
             .padding(.vertical, 4)
             .help(item.helpText)

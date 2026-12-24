@@ -15,6 +15,7 @@ struct LayoutTests {
         #expect(ChatLayout.showsProject(width: 1440, preference: true, events: false, work: true))
         #expect(ChatLayout.showsProject(width: 1100, preference: false, events: false, work: true, workOverride: true))
         #expect(!ChatLayout.showsProject(width: 2000, preference: true, events: true, work: true, workOverride: true))
+        #expect(!ChatLayout.showsProject(width: 2000, preference: true, events: false, staff: true))
         #expect(EventCenterLayout.isCompact(width: 746, compactWindow: true))
     }
 
@@ -247,7 +248,7 @@ extension LayoutTests {
         let rail = try read("AnpaiShell/RailView")
         for id in ["decisions", "event-section", "bot-search", "bot-add", "main-title", "bot-edit",
                    "toggle-context", "context-title", "conversation-history", "conversation-start", "open-settings",
-                   "section-conversation", "work-section"] {
+                   "section-conversation", "section-staff", "work-section"] {
             #expect((list + main + context + rail).contains("Identifier(\"\(id)\")"), "\(id)")
         }
         #expect(shell.contains("Identifier(\"rail-logo\")"))
@@ -381,6 +382,31 @@ extension LayoutTests {
         let ids = Self.axIdentifiers(in: host)
         #expect(ids.contains("settings-nav-appearance") && ids.contains("settings-nav-plugins")
                 && ids.contains("settings-nav-workspace"))
+    }
+
+    @MainActor @Test(arguments: [CGFloat(720), CGFloat(1100)])
+    func staffScreenFitsWithoutOverflowClippingOrHorizontalScroll(_ width: CGFloat) throws {
+        let (model, token) = try Self.makeConversationModel()
+        defer { try? FileManager.default.removeItem(at: token) }
+        let worker = try JSONDecoder().decode(AnpaiAPI.Bot.self, from: JSONSerialization.data(withJSONObject: [
+            "id": "orion", "name": "Orion", "avatar": "arch:emerald", "type": "worker", "mode": "oneshot", "version": 1,
+            "executors": [["cli": "codex", "model": "gpt-6.3-astra", "effort": "high"]], "studio": "ai",
+            "brief": "负责实现与验证", "listen": ["version": 1, "rules": []], "trust": "owner"
+        ]))
+        model.bots.append(worker)
+        let pageState = StaffPageState(selection: .bot("orion"))
+        pageState.reconcile(client: model.client, bots: model.bots)
+        let view = HStack(spacing: 0) {
+            StaffListView(model: model, pageState: pageState, railWidth: Metrics.rail)
+                .frame(width: 250)
+            StaffDetailView(model: model, pageState: pageState)
+                .frame(width: max(0, width - 250))
+        }
+        let host = Self.host(view, width: width, height: 760)
+        Self.assertNoHorizontalOverflowOrScroll(in: host, width: width, screen: "员工配置")
+        let ids = Self.axIdentifiers(in: host)
+        #expect(ids.contains("staff-orion") && ids.contains("staff-add") && ids.contains("staff-search"))
+        #expect(ids.contains("staff-editor-title") && ids.contains("bot-save"))
     }
 
     // MARK: Windowless layout test helpers

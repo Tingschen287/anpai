@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -321,6 +321,7 @@ class Turn:
         self.offset, self.pending, self.reply, self.closed = 0, '', [], False
         self.lock = threading.RLock()
         self._settling_timing = None
+        self._send_guard = None
         self.scorecard_snapshot = None
         if message and message.get('kind') == 'dispatch':
             from .scorecard import snapshot
@@ -396,32 +397,35 @@ class Turn:
             raise ValueError(state)
         hold(self.backend)
         finished = False
-        with self.lock, self.backend.store._lock:
-            collected = None
-            if precollect_unknown_artifacts and state == 'unknown':
-                evidence = None
+        with self.lock:
+            # A synchronous connector can finish inside dispatch(). Input delivery
+            # is over, so end its lease guard before doing any filesystem work.
+            if self._send_guard is not None:
+                self._send_guard.close()
+            # A synchronous interrupt may still own its caller's transaction.
+            # In that case omit optional evidence instead of scanning under it.
+            evidence, artifacts = None, ''
+            if not self.closed and not self.backend.store.in_transaction():
                 if self.scorecard_snapshot is not None:
                     from .scorecard import capture
                     evidence = capture(self.backend, self.scorecard_snapshot)
-                artifacts = ''
                 if self.artifact_callback is not None:
                     try:
                         artifacts = self.artifact_callback()
                     except Exception:
                         pass
-                collected = (evidence, artifacts)
-            with atomic(self.backend.store):
+            with self.backend.store._lock, atomic(self.backend.store):
                 self._flush()
                 record = self.backend.store.get_turn(self.id)
                 current = record['state']
                 timing = self._measure(record) if current == 'running' and state != 'unknown' else None
-                artifact_evidence = None
-                if current == 'running' and state != 'unknown' and self.scorecard_snapshot is not None:
-                    from .scorecard import capture
-                    artifact_evidence = capture(self.backend, self.scorecard_snapshot)
+                artifact_evidence = evidence if current == 'running' and state != 'unknown' else None
                 self._event('done' if state == 'succeeded' else 'error', payload or {}, timing=timing,
                             extra={'_a19_artifacts': artifact_evidence} if artifact_evidence else None)
                 if current == 'running' or (current == 'cancel_pending' and state == 'unknown'):
+                    collected = None
+                    if self.artifact_callback is not None or state == 'unknown' and evidence:
+                        collected = (evidence if state == 'unknown' else None, artifacts)
                     self._settle(state, timing, collected)
                     finished = True
             if finished:
@@ -517,11 +521,6 @@ class Turn:
     def _close(self, state, collected=None):
         store, sid = self.backend.store, self.session['id']
         if collected is None:
-            if state == 'unknown' and self.scorecard_snapshot is not None:
-                from .scorecard import capture
-                if evidence := capture(self.backend, self.scorecard_snapshot):
-                    self.backend.run_resolution.observe(
-                        self.id, 'artifacts', scrub(evidence, secrets=self.backend.intake.files.secrets))
             if self.artifact_callback is not None:
                 try:
                     artifacts = self.artifact_callback()
@@ -682,7 +681,10 @@ def dispatch(backend, turn, method, *args):
             # Preserve the process-local lease locks, but never hold a SQLite
             # writer transaction across connector probing, spawn or send.
             rerun_authorize = getattr(turn, '_rerun_authorize', None)
-            with turn.lock, backend.store._lock:
+            with turn.lock, ExitStack() as send_guard:
+                send_guard.enter_context(backend.store._lock)
+                turn._send_guard = send_guard
+                send_guard.callback(setattr, turn, '_send_guard', None)
                 # After close() began nothing would observe the CLI: the turn ends like one
                 # whose connector never started.
                 starting = not backend.closing.is_set() and (

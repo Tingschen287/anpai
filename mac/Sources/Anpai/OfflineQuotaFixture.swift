@@ -23,9 +23,7 @@ enum OfflineQuotaFixture {
             let quotaFile = home.appendingPathComponent("\(sample.id)-usage.json")
             try? Data(sample.quotaJSON.utf8).write(to: quotaFile, options: .atomic)
             let mapping: Mapping = sample.id == "jwipc"
-                ? .json(JSONMapping(quotas: [QuotaRule(
-                    kind: .weekly, left: .init(money: .value([.path("$.remaining")]),
-                                              of: .value([.path("$.cap")]), currency: "CNY"))]))
+                ? .script(ScriptMapping(file: jwipcScriptName))
                 : .usage(UsageMapping())
             let source = DataSourceDefinition(
                 kind: "fixture", label: "Fixture", credential: .environment("ANPAI_FIXTURE_ACCOUNT"),
@@ -54,6 +52,7 @@ enum OfflineQuotaFixture {
                 makeDataSource: { source, _ in
                     DataSources.make(source, providerId: definition.id, cliExecutor: NoCLI(), network: NoNetwork(),
                                      makeTransport: { _, _, _, _ in NoTransport() }, security: { _ in (1, "") },
+                                     scripts: { file in file == jwipcScriptName ? jwipcScript : nil },
                                      environment: { $0 == "ANPAI_FIXTURE_ACCOUNT" ? "fixture-account" : nil },
                                      homeDirectory: home, now: { now })
                 }, usageHistory: history, isExecutable: { _ in false }, locate: { _ in nil })
@@ -79,6 +78,26 @@ enum OfflineQuotaFixture {
         ]
     }
 }
+
+private let jwipcScriptName = "fixture-jwipc"
+
+private let jwipcScript = """
+function read(response, context) {
+    const body = response.json || {};
+    if (typeof body.remaining !== 'number' || !(body.cap > 0)) return {quotas: []};
+    return {
+        quotas: [{
+            type: 'model',
+            name: body.name || '员工周限额',
+            group: 'jwipc-subscription:' + (body.subscription || 101),
+            resetsAt: body.resetsAt || (context.now + 86400),
+            windowSeconds: 7 * 86400,
+            resetText: '重置',
+            left: {money: body.remaining, of: body.cap, currency: 'CNY'}
+        }]
+    };
+}
+"""
 
 private struct NoNetwork: NetworkClient {
     func request(_ request: URLRequest) async throws -> (Data, URLResponse) {

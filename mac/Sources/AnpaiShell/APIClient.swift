@@ -213,6 +213,12 @@ public struct APIClient: Sendable {
         try await get(["v1", "tasks", taskID, "owner-reviews"], query: ["after": "0", "limit": "100"],
                       as: AnpaiAPI.OwnerReviewPage.self)
     }
+    /// PATCH /v1/tasks/{id}. Updates a task's state with `If-Match: "<revision>"` and `Idempotency-Key`.
+    public func patchTask(taskID: String, state: String, revision: Int, key: String) async throws -> AnpaiAPI.Task {
+        struct Body: Encodable, Sendable { let state: String }
+        return try await write(["v1", "tasks", taskID], method: .patch, body: Body(state: state),
+                               key: key, version: revision, as: AnpaiAPI.Task.self)
+    }
     public func status() async throws -> AnpaiAPI.Status { try await get(["v1", "status"], as: AnpaiAPI.Status.self) }
     /// The connector list, with the read-only model catalog when the service offers it.
     public func connectors() async throws -> [AnpaiAPI.Connector] {
