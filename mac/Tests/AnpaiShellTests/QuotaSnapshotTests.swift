@@ -156,10 +156,7 @@ struct QuotaSnapshotTests {
         let core = QuotaModel(providers: [:], sourceIDs: QuotaModel.lineup,
                               snapshots: LastSuccessfulSnapshots(url: nil))
         let shell = LiveQuotaModel(core: core)
-        #expect(shell.shownPersonal.filter { !$0.isModelFamily }.allSatisfy { !$0.available && $0.snapshot == nil })
-        let familyRows = shell.shownPersonal.filter(\.isModelFamily)
-        #expect(familyRows.count == 1)
-        #expect(familyRows.allSatisfy { $0.id == QuotaModel.minimaxId && $0.isUsageOnly && $0.snapshot == nil && $0.today == nil })
+        #expect(shell.shownPersonal.allSatisfy { !$0.available && $0.snapshot == nil })
         #expect(shell.companyRows.allSatisfy { !$0.available })
         #expect(shell.plan(for: "opencode-go")?.quota == nil)
     }
@@ -267,6 +264,25 @@ struct QuotaSnapshotTests {
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
         #expect(LiveQuotaModel.resolvedSnapshotURL(for: snapshotURL) == nil)
         _ = LastSuccessfulSnapshots(url: nil)
+        #expect(try Data(contentsOf: snapshotURL) == legacy)
+    }
+
+    @Test func unreadableLegacySnapshotReturnsNilWithoutBackupOrOverwrite() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("anpai-unreadable-snap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let snapshotURL = dir.appendingPathComponent("quota-snapshots.json")
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: snapshotURL.path)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let backupURL = LiveQuotaModel.legacySnapshotBackupURL(for: snapshotURL)
+        let legacy = Data(#"{"jwipc":{"providerId":"jwipc","quotas":[]}}"#.utf8)
+        try legacy.write(to: snapshotURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o200], ofItemAtPath: snapshotURL.path)
+
+        #expect(LiveQuotaModel.resolvedSnapshotURL(for: snapshotURL) == nil)
+        #expect(!FileManager.default.fileExists(atPath: backupURL.path))
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: snapshotURL.path)
         #expect(try Data(contentsOf: snapshotURL) == legacy)
     }
 

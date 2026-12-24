@@ -56,10 +56,12 @@ public final class LiveQuotaModel: QuotaDataSource {
     // Returns the URL that is safe to load, or nil when a needed backup could not be secured
     // (the caller then uses an in-memory store so the original file is never rewritten).
     static func resolvedSnapshotURL(for configuredURL: URL) -> URL? {
-        guard let data = try? Data(contentsOf: configuredURL, options: []), !data.isEmpty,
-              containsLegacySnapshotFormat(data) else {
-            return configuredURL
+        var sourceInfo = Darwin.stat()
+        if lstat(configuredURL.path, &sourceInfo) != 0 {
+            return errno == ENOENT ? configuredURL : nil
         }
+        guard let data = try? Data(contentsOf: configuredURL, options: []) else { return nil }
+        guard !data.isEmpty, containsLegacySnapshotFormat(data) else { return configuredURL }
         let backupURL = legacySnapshotBackupURL(for: configuredURL)
         if fileOrSymlinkExists(at: backupURL.path) {
             return isOwnedNonEmptyRegularFile(at: backupURL.path) ? configuredURL : nil
@@ -148,10 +150,15 @@ public final class LiveQuotaModel: QuotaDataSource {
     public var quotaDisplayTime: Date { SyntheticRows.renderClock ?? Date() }
 
     // The shell keeps unavailable personal sources visible as unknown rings,
-    // plus Liang's model-family ring built from local logs.
+    // plus Liang's model-family ring when local logs or a shared plan give it data.
     public var shownPersonal: [QuotaRow] {
         let personal = rows.filter { QuotaModel.personal.contains($0.id) }
-        return personal + [core.minimaxRow(at: quotaDisplayTime)].compactMap { $0 }
+        guard let minimax = core.minimaxRow(at: quotaDisplayTime) else { return personal }
+        let hasUsage = minimax.today != nil || !minimax.days.isEmpty
+            || minimax.hours.contains { !$0.byModel.isEmpty || $0.total > 0 }
+        let hasPlan = !(plan(for: QuotaModel.minimaxId)?.quotas.isEmpty ?? true)
+        let hasSource = rows.contains { $0.id == "minimax" && ($0.available || $0.snapshot != nil) }
+        return (hasUsage || hasPlan || hasSource) ? personal + [minimax] : personal
     }
     public var companyRows: [QuotaRow] { rows.filter { QuotaModel.company.contains($0.id) } }
     public var showsCompany: Bool { !companyRows.isEmpty }
