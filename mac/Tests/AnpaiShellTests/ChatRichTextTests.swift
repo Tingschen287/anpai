@@ -331,6 +331,98 @@ import Testing
         #expect(!text(rendered).contains("**") && !text(rendered).contains("`"))
     }
 
+    @Test(arguments: [
+        (
+            "查到状态了：**今天这单其实已经在跑了\n**，接口报「连不上本机服务」，**没有产生重复单**（`active_runs` 里这单只有一个 run）。",
+            Rich.Block.paragraph([.text("查到状态了："), .bold("今天这单其实已经在跑了"),
+                                  .text("，接口报「连不上本机服务」，"), .bold("没有产生重复单"),
+                                  .text("（"), .code("active_runs"), .text(" 里这单只有一个 run）。")])
+        ),
+        (
+            "- **任务**: `152b794bfca5492bb110c6c2ca76d0f4`, `task_state: running`",
+            Rich.Block.item("•", [.bold("任务"), .text(": "), .code("152b794bfca5492bb110c6c2ca76d0f4"),
+                                  .text(", "), .code("task_state: running")])
+        ),
+        (
+            "- **执行者**: Dante (run `18f40f869970d7305a45ab0b44734d32`), 状态 **`running`**",
+            Rich.Block.item("•", [.bold("执行者"), .text(": Dante (run "), .code("18f40f869970d7305a45ab0b44734d32"),
+                                  .text("), 状态 "), .boldCode("running")])
+        ),
+        (
+            "昨天那个核查 run（`18f3cd07...`）实际是 **`succeeded`**（成功跑完了），只是任务状态还挂在 `running`。",
+            Rich.Block.paragraph([.text("昨天那个核查 run（"), .code("18f3cd07..."), .text("）实际是 "),
+                                  .boldCode("succeeded"), .text("（成功跑完了），只是任务状态还挂在 "),
+                                  .code("running"), .text("。")])
+        ),
+        (
+            "（**中文加粗**）与「**`加粗代码`**」和 **任务**：说明",
+            Rich.Block.paragraph([.text("（"), .bold("中文加粗"), .text("）与「"), .boldCode("加粗代码"),
+                                  .text("」和 "), .bold("任务"), .text("：说明")])
+        )
+    ])
+    func screenshotRepliesRenderEveryMarker(source: String, expected: ChatRichText.Block) throws {
+        let document = try #require(Rich.parse(source))
+        #expect(document.blocks == [expected])
+        let visible = Rich.plainText(document.blocks.flatMap { spans(of: $0) })
+        #expect(!visible.contains("**") && !visible.contains("`"))
+        #expect(document.lastPreviewLine == visible)
+    }
+
+    @Test func wrappedEmphasisAndEscapesUseCommonMark() {
+        #expect(Rich.parse("前**`行内代码`**后")?.blocks ==
+                [.paragraph([.text("前"), .boldCode("行内代码"), .text("后")])])
+        #expect(Rich.parse("run**`done`**（已完成）")?.blocks ==
+                [.paragraph([.text("run"), .boldCode("done"), .text("（已完成）")])])
+        #expect(Rich.parse("**第一行\n第二行**，后文")?.blocks ==
+                [.paragraph([.bold("第一行 第二行"), .text("，后文")])])
+        #expect(Rich.parse(#"\*\*字面\*\* 与 **~~删除~~**"#)?.blocks ==
+                [.paragraph([.text("**字面** 与 "), .boldStrike("删除")])])
+        #expect(Rich.parse("`前**` 后")?.blocks == [.paragraph([.code("前**"), .text(" 后")])])
+    }
+
+    @Test func nodeLimitCountsBlocksAndSpans() {
+        let atLimit = Array(repeating: "- 项目", count: Rich.maxNodes / 2).joined(separator: "\n")
+        #expect(Rich.parse(atLimit)?.blocks.count == Rich.maxNodes / 2)
+        let overLimit = atLimit + "\n- 项目"
+        #expect(Rich.parse(overLimit)?.blocks == [.paragraph([.text(overLimit)])])
+    }
+
+    @Test func foundationNormalizationCannotAuthorizeLinksOrControls() throws {
+        for source in ["[x](https://a\\.test)", "[x](https://a&#46;test)", "[x](https://é.test)",
+                       "[x](https://example.org/a b)", "https://bad_host.test",
+                       "<script>alert(1)</script>", "![img](https://evil.test/x.png)",
+                       "[x](javascript:alert(1))", "[x](file:///etc/passwd)",
+                       "&#x202e;", "&#13;", "&#x01;", "&#xF0000; [x](https://example.org)"] {
+            let document = try #require(Rich.parse(source))
+            #expect(document.blocks == [.paragraph([.text(source)])])
+            let rendered = Rich.attributed(document.blocks.flatMap { spans(of: $0) }, dark: false)
+            #expect(rendered.runs.compactMap(\.link).isEmpty)
+            #expect(rendered.runs.compactMap(\.imageURL).isEmpty)
+            #expect(rendered.runs.allSatisfy { $0.inlinePresentationIntent?.contains(.inlineHTML) != true })
+        }
+    }
+
+    @Test func wrappedStrongKeepsTheOriginalURLBoundary() throws {
+        let target = try #require(URL(string: "https://example.org/a"))
+        let document = try #require(Rich.parse("**见 \(target.absoluteString)\n**，后文"))
+        #expect(document.blocks == [
+            .paragraph([.bold("见 "), .link(label: target.absoluteString, url: target, host: "example.org"), .text("，后文")])
+        ])
+        #expect(Rich.attributed(document.blocks.flatMap { spans(of: $0) }, dark: false).runs.compactMap(\.link) == [target])
+        #expect(document.lastPreviewLine == "见 https://example.org/a，后文")
+    }
+
+    @Test func wrappedInlineCodeKeepsItsSoftBreakAsASpace() {
+        let source = "普通前行\n前 `abc\n**，xyz` 后\n普通后行"
+        let expected: [Rich.Block] = [
+            .paragraph([.text("普通前行")]),
+            .paragraph([.text("前 "), .code("abc **，xyz"), .text(" 后")]),
+            .paragraph([.text("普通后行")]),
+        ]
+        #expect(Rich.parse(source)?.blocks == expected)
+        #expect(Rich.parse(source.replacingOccurrences(of: "\n", with: "\r\n"))?.blocks == expected)
+    }
+
     @Test func tolerantInlineSyntaxAndChinesePunctuation() throws {
         #expect(Rich.parse("<placeholder>")?.blocks == [.paragraph([.text("<placeholder>")])])
         let comparison = try #require(Rich.parse("a < b"))
