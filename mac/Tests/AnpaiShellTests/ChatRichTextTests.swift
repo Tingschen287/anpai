@@ -147,10 +147,9 @@ import Testing
     @Test func codeKeepsWhitespaceAndHasNoLinks() throws {
         let code = "  \t**原样** [链接](https://example.org)  "
         let longLine = String(repeating: "x", count: 400)
-        let body = code + "\n\n" + longLine + "\n"
-        let source = "`" + code + "`\n```swift\n" + body + "```"
+        let body = code + "\r\n\r\n" + longLine + "\r\n"
+        let source = "`" + code + "`\n```swift\r\n" + body + "```"
         #expect(Rich.parse(source)?.blocks == [.paragraph([.code(code)]), .fencedCode(language: "swift", text: body)])
-        #expect(Rich.parse(source.replacingOccurrences(of: "\n", with: "\r\n")) == nil)
         let run = Rich.attributed([.code(code)], dark: true)
         #expect(String(run.characters) == code && run.runs.compactMap(\.link).isEmpty)
         #expect(run.font != nil)
@@ -277,12 +276,8 @@ import Testing
         let parsed = Rich.parse(source)
         let elapsed = start.duration(to: .now)
         #expect(elapsed < .milliseconds(250), "32 KiB parse took \(elapsed)")
-        let document = try #require(parsed)
-        #expect(document.blocks.count == 1)
-        let rendered = document.blocks.flatMap { spans(of: $0) }
-        #expect(rendered.contains(.bold("after")))
-        #expect(text(rendered) == "before " + tildes + " after " + angles)
-        #expect(!document.blocks.contains(where: self.containsLink))
+        #expect(parsed?.blocks == [.paragraph([.text("before "), .text(tildes), .text(" "), .bold("after")]),
+                                   .paragraph([.text(angles)])])
     }
 
     @Test func scanBudgetFallsBackToLiteralBlock() {
@@ -407,6 +402,27 @@ import Testing
         }
     }
 
+    @Test func wrappedStrongKeepsTheOriginalURLBoundary() throws {
+        let target = try #require(URL(string: "https://example.org/a"))
+        let document = try #require(Rich.parse("**见 \(target.absoluteString)\n**，后文"))
+        #expect(document.blocks == [
+            .paragraph([.bold("见 "), .link(label: target.absoluteString, url: target, host: "example.org"), .text("，后文")])
+        ])
+        #expect(Rich.attributed(document.blocks.flatMap { spans(of: $0) }, dark: false).runs.compactMap(\.link) == [target])
+        #expect(document.lastPreviewLine == "见 https://example.org/a，后文")
+    }
+
+    @Test func wrappedInlineCodeKeepsItsSoftBreakAsASpace() {
+        let source = "普通前行\n前 `abc\n**，xyz` 后\n普通后行"
+        let expected: [Rich.Block] = [
+            .paragraph([.text("普通前行")]),
+            .paragraph([.text("前 "), .code("abc **，xyz"), .text(" 后")]),
+            .paragraph([.text("普通后行")]),
+        ]
+        #expect(Rich.parse(source)?.blocks == expected)
+        #expect(Rich.parse(source.replacingOccurrences(of: "\n", with: "\r\n"))?.blocks == expected)
+    }
+
     @Test func tolerantInlineSyntaxAndChinesePunctuation() throws {
         #expect(Rich.parse("<placeholder>")?.blocks == [.paragraph([.text("<placeholder>")])])
         let comparison = try #require(Rich.parse("a < b"))
@@ -428,7 +444,7 @@ import Testing
         let url = try #require(URL(string: "https://example.com"))
         let source = "[未闭合 **加粗** [点我](\(url.absoluteString))"
         #expect(Rich.parse(source)?.blocks == [
-            .paragraph([.text("[未闭合 "), .bold("加粗"), .text(" "),
+            .paragraph([.text("["), .text("未闭合 "), .bold("加粗"), .text(" "),
                         .link(label: "点我", url: url, host: "example.com")])
         ])
     }

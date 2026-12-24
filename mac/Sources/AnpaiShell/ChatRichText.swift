@@ -28,7 +28,7 @@ struct ChatRichText: Equatable {
 
     static func parse(_ source: String) -> Self? {
         guard !source.isEmpty, source.utf8.count <= maxBytes,
-              !source.utf8.contains(13),
+              !source.contains("\r"),
               !source.contains(where: { character in
                   character.unicodeScalars.contains(where: unsafeScalar) && !joinedEmoji(character)
               }) else { return nil }
@@ -278,22 +278,7 @@ struct ChatRichText: Equatable {
                 while i < lines.count, isParagraphLine(lines[i], next: i + 1 < lines.count ? lines[i + 1] : nil) {
                     i += 1
                 }
-                let raw = source[line.startIndex..<lines[i - 1].endIndex]
-                let budget = remaining
-                do {
-                    let content = i == start + 1 ? raw : Substring(joinParagraph(lines[start..<i]))
-                    result.append(.paragraph(try inline(content)))
-                } catch Failure.nodeLimit where i > start + 1 && !raw.contains(where: { "<[`".contains($0) }) {
-                    // A long physical line can exhaust the span budget. Recover later lines
-                    // when there are no constructs that could enclose them across the break.
-                    remaining = budget
-                    for physicalLine in lines[start..<i] {
-                        result.append(.paragraph(inlineOrLiteral(physicalLine)))
-                    }
-                } catch {
-                    remaining = budget
-                    result.append(.paragraph([.text(String(raw))]))
-                }
+                result.append(contentsOf: paragraphs(lines[start..<i], source: source))
             }
             return result
         }
@@ -307,27 +292,81 @@ struct ChatRichText: Equatable {
                 && !tableCandidate(line: line, next: next)
         }
 
-        private func joinParagraph(_ lines: ArraySlice<Substring>) -> String {
-            var result = ""
-            for (line, next) in zip(lines, lines.dropFirst()) {
-                let body = line.drop(while: { $0 == " " || $0 == "\t" })
-                let tail = body.reversed().prefix { $0 == "\\" }.count
-                if body.hasSuffix("  ") || !tail.isMultiple(of: 2) {
-                    result += body + "\n"
-                    continue
+        private mutating func paragraphs(_ lines: ArraySlice<Substring>, source: String) -> [Block] {
+            let joins = (try? joinedBoundaries(lines)) ?? []
+            var result: [Block] = []
+            var start = lines.startIndex
+            for end in (start + 1)...lines.endIndex where !joins.contains(end) {
+                if start + 1 == end {
+                    result.append(.paragraph(inlineOrLiteral(lines[start])))
+                } else {
+                    let raw = source[lines[start].startIndex..<lines[end - 1].endIndex]
+                    // Normalize line endings in the inline input only. Fenced code
+                    // and the literal fallback keep the original source.
+                    let inlineSource = lines[start..<end].joined(separator: "\n")
+                    let budget = remaining
+                    do {
+                        result.append(.paragraph(try inline(inlineSource[...], foldBreaks: true)))
+                    } catch {
+                        remaining = budget
+                        result.append(.paragraph([.text(String(raw))]))
+                    }
                 }
-                result += String(body.reversed().drop(while: \.isWhitespace).reversed())
-                let continuation = next.drop(while: { $0 == " " || $0 == "\t" })
-                let stars = continuation.prefix(while: { $0 == "*" })
-                let after = continuation.dropFirst(stars.count).first
-                // A streamed closing delimiter may wrap onto its own line. Join it
-                // to the previous word so CommonMark can recognize it as a closer.
-                if !(2...3).contains(stars.count) || after.map({ !$0.isPunctuation && !$0.isWhitespace }) == true {
-                    result += " "
+                start = end
+            }
+            return result
+        }
+
+        private func wrapsStrongCloser(_ line: Substring) -> Bool {
+            let body = line.drop(while: { $0 == " " || $0 == "\t" })
+            let stars = body.prefix(while: { $0 == "*" })
+            guard (2...3).contains(stars.count) else { return false }
+            return body[stars.endIndex...].first.map { $0.isPunctuation || $0.isWhitespace } ?? true
+        }
+
+        private func isHardBreak(after line: Substring) -> Bool {
+            line.hasSuffix("  ") || !line.reversed().prefix(while: { $0 == "\\" }).count.isMultiple(of: 2)
+        }
+
+        private mutating func joinedBoundaries(_ lines: ArraySlice<Substring>) throws -> Set<Int> {
+            // A cross-line span needs delimiters on at least two physical lines.
+            guard lines.count > 1,
+                  lines.lazy.filter({ $0.contains("**") || $0.contains("`") }).prefix(2).count == 2 else { return [] }
+            let source = lines.joined(separator: "\n")
+            let original = try AttributedString(markdown: source, options: Self.markdownOptions)
+            let (code, _) = try inlinePositions(in: original, bytes: Array(source.utf8))
+            let (prepared, _) = try prepare(source[...], code: code)
+            let preparedLines = prepared.split(separator: "\n", omittingEmptySubsequences: false)
+            // A protected construct can consume a line break. Keep the original
+            // blocks if the source lines and probe no longer correspond.
+            guard preparedLines.count == lines.count else { return [] }
+
+            var probe = String(preparedLines[0])
+            var offset = probe.utf8.count
+            var breaks: [Int] = []
+            for (previous, line) in zip(preparedLines, preparedLines.dropFirst()) {
+                breaks.append(offset)
+                // A closer at the start of a line needs a non-space left edge.
+                // Probe after shielding links so that edge cannot extend a URL.
+                probe += wrapsStrongCloser(line) && !isHardBreak(after: previous) ? ">" : "\n"
+                probe += line
+                offset += 1 + line.utf8.count
+            }
+            let markdown = try AttributedString(markdown: probe, options: Self.markdownOptions)
+            var joins: Set<Int> = []
+            var next = 0
+            for run in markdown.runs {
+                guard run.link == nil, let intent = run.inlinePresentationIntent,
+                      intent.contains(.stronglyEmphasized) || intent.contains(.code),
+                      let range = sourceRange(run, byteCount: offset) else { continue }
+                while next < breaks.count, breaks[next] < range.upperBound {
+                    if range.contains(breaks[next]) {
+                        joins.insert(lines.startIndex + next + 1)
+                    }
+                    next += 1
                 }
             }
-            if let last = lines.last { result += last.drop(while: { $0 == " " || $0 == "\t" }) }
-            return result
+            return joins
         }
 
         private mutating func inlineOrLiteral(_ line: Substring) -> [Span] {
@@ -549,25 +588,34 @@ struct ChatRichText: Equatable {
         private static let markers: ClosedRange<UInt32> = 0xF0000...0xFFFFD
         private static let padding: Unicode.Scalar = "\u{2003}"
 
-        mutating func inline(_ line: Substring) throws -> [Span] {
+        mutating func inline(_ line: Substring, foldBreaks: Bool = false) throws -> [Span] {
             let source = String(line)
             let original = try AttributedString(markdown: source, options: Self.markdownOptions)
             let bytes = Array(source.utf8)
-            let (code, literalStars) = try inlinePositions(in: original, bytes: bytes)
-            let (prepared, protected, padded) = try prepare(line, code: code, literalStars: literalStars)
-            let rendered: AttributedString
-            if prepared == source {
-                rendered = original
-            } else {
-                let decoded = String(original.characters)
+            let (code, originalStars) = try inlinePositions(in: original, bytes: bytes)
+            let (prepared, protected) = try prepare(line, code: code, foldBreaks: foldBreaks)
+            var rendered = original
+            var preparedBytes = bytes
+            var literalStars = originalStars
+            if prepared != source {
                 guard !source.unicodeScalars.contains(where: { Self.markers.contains($0.value) }),
-                      !decoded.unicodeScalars.contains(where: { Self.markers.contains($0.value) }),
-                      !padded || (!source.unicodeScalars.contains(Self.padding) && !decoded.unicodeScalars.contains(Self.padding))
+                      !String(original.characters).unicodeScalars.contains(where: { Self.markers.contains($0.value) })
                 else { throw Failure.unsupported }
                 rendered = try AttributedString(markdown: prepared, options: Self.markdownOptions)
+                preparedBytes = Array(prepared.utf8)
+                (_, literalStars) = try inlinePositions(in: rendered, bytes: preparedBytes)
             }
-
-            let preparedBytes = prepared == source ? bytes : Array(prepared.utf8)
+            // Repair CJK flanking after folding. A closer on its own line can
+            // make the first parse mistake a valid opener for a literal delimiter.
+            let paddedSource = padCJKDelimiters(prepared, literalStars: literalStars)
+            let padded = paddedSource != prepared
+            if padded {
+                guard !prepared.unicodeScalars.contains(Self.padding),
+                      !String(rendered.characters).unicodeScalars.contains(Self.padding)
+                else { throw Failure.unsupported }
+                rendered = try AttributedString(markdown: paddedSource, options: Self.markdownOptions)
+                preparedBytes = Array(paddedSource.utf8)
+            }
             var spans: [Span] = []
             var nextMarker = 0
             for run in rendered.runs {
@@ -575,7 +623,8 @@ struct ChatRichText: Equatable {
                 var value = String(rendered[run.range].characters)
                 // Retain the literal spacing of code spans for copy and display.
                 if intent.contains(.code), let range = codeContent(run, bytes: preparedBytes) {
-                    value = String(decoding: preparedBytes[range], as: UTF8.self)
+                    let raw = String(decoding: preparedBytes[range], as: UTF8.self)
+                    value = raw.replacingOccurrences(of: "\n", with: " ")
                 }
                 guard run.imageURL == nil, !value.utf8.contains(13), !value.contains(where: { character in
                     character.unicodeScalars.contains(where: unsafeScalar) && !joinedEmoji(character)
@@ -700,10 +749,9 @@ struct ChatRichText: Equatable {
         // Shield constructs outside the closed AST and preserve literal URL spelling
         // before Foundation can repair it. All emphasis and code parsing stays in CommonMark.
         private mutating func prepare(_ text: Substring, code: [Int: Int],
-                                      literalStars: Set<Int>) throws -> (String, [ProtectedInline], Bool) {
+                                      foldBreaks: Bool = false) throws -> (String, [ProtectedInline]) {
             var output = ""
             var protected: [ProtectedInline] = []
-            var padded = false
             var unmatchedBackticks: Set<Int> = []
             var index = text.startIndex
             var offset = 0
@@ -728,6 +776,17 @@ struct ChatRichText: Equatable {
                 let character = text[index]
                 if let codeEnd = code[offset] {
                     end = text.utf8.index(index, offsetBy: codeEnd - offset)
+                } else if foldBreaks, character == " " || character == "\t" || character == "\n" {
+                    end = text[index...].drop(while: { $0 == " " || $0 == "\t" }).startIndex
+                    if end < text.endIndex, text[end] == "\n" {
+                        let hardBreak = isHardBreak(after: text[..<end])
+                        end = text.index(after: end)
+                        if !hardBreak {
+                            let continuation = text[end...].drop(while: { $0 == " " || $0 == "\t" })
+                            end = continuation.startIndex
+                            replace(through: end, with: wrapsStrongCloser(continuation) ? "" : " ")
+                        }
+                    }
                 } else if character == "\\", end < text.endIndex,
                           text[end].isASCII && (text[end].isPunctuation || text[end].isSymbol) {
                     end = text.index(after: end)
@@ -754,8 +813,18 @@ struct ChatRichText: Equatable {
                         end = text.index(after: close)
                         try protect(through: end)
                     }
-                } else if character == "[",
-                          let close = try scanFor("]", before: "[", in: text, from: end, limit: 513) {
+                } else if character == "~" {
+                    let run = text[index...].prefix(while: { $0 == "~" })
+                    end = run.endIndex
+                    if run.utf8.count > 2 { try protect(through: end) }
+                } else if character == "[" {
+                    guard let close = try scanFor("]", before: "[", in: text, from: end, limit: 513) else {
+                        // Keep an unmatched bracket as its own literal span.
+                        try protect(through: end)
+                        offset += text.utf8.distance(from: index, to: end)
+                        index = end
+                        continue
+                    }
                     let suffix = text.index(after: close)
                     if suffix < text.endIndex, text[suffix] == "(" {
                         if let parenEnd = try linkEnd(in: text, from: suffix) {
@@ -784,29 +853,47 @@ struct ChatRichText: Equatable {
                     }
                     let raw = String(text[index..<end])
                     try protect(through: end, label: raw, url: destination(raw))
-                } else if character == "*" {
-                    let run = text[index...].prefix(while: { $0 == "*" })
-                    end = run.endIndex
-                    if (2...3).contains(run.utf8.count), literalStars.contains(offset),
+                }
+                offset += text.utf8.distance(from: index, to: end)
+                index = end
+            }
+            output += text[copyFrom...]
+            return (output, protected)
+        }
+
+        private func padCJKDelimiters(_ text: String, literalStars: Set<Int>) -> String {
+            guard !literalStars.isEmpty else { return text }
+            var output = ""
+            var start = text.startIndex
+            var index = start
+            var offset = 0
+            while index < text.endIndex {
+                var end = text.index(after: index)
+                if text[index] == "\\", end < text.endIndex, text[end] == "*" || text[end] == "\\" {
+                    end = text.index(after: end)
+                } else if text[index] == "*" {
+                    let stars = text[index...].prefix(while: { $0 == "*" })
+                    end = stars.endIndex
+                    if (2...3).contains(stars.utf8.count), literalStars.contains(offset),
                        index > text.startIndex, end < text.endIndex {
                         let before = text[text.index(before: index)]
                         let after = text[end]
-                        // CommonMark needs whitespace or punctuation outside a delimiter
-                        // whose inside edge is punctuation (including a code backtick).
                         let padBefore = needsPadding(outside: before, inside: after)
                         let padAfter = needsPadding(outside: after, inside: before)
                         if padBefore || padAfter {
-                            let space = String(Self.padding)
-                            replace(through: end, with: (padBefore ? space : "") + String(run) + (padAfter ? space : ""))
-                            padded = true
+                            output += text[start..<index]
+                            if padBefore { output.unicodeScalars.append(Self.padding) }
+                            output += stars
+                            if padAfter { output.unicodeScalars.append(Self.padding) }
+                            start = end
                         }
                     }
                 }
                 offset += text.utf8.distance(from: index, to: end)
                 index = end
             }
-            output += text[copyFrom...]
-            return (output, protected, padded)
+            output += text[start...]
+            return output
         }
 
         private func needsPadding(outside: Character, inside: Character) -> Bool {
