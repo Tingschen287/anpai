@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import LiangCore
 import LiangUI
@@ -37,12 +38,68 @@ public final class LiveQuotaModel: QuotaDataSource {
 
     public convenience init() {
         let snapshotURL = Self.snapshotURL(in: FileManager.default.homeDirectoryForCurrentUser)
+        Self.preserveLegacySnapshotIfNeeded(at: snapshotURL)
         self.init(core: QuotaModel(snapshots: LastSuccessfulSnapshots(url: snapshotURL)))
     }
 
     static func snapshotURL(in home: URL) -> URL {
         home.appendingPathComponent("Library/Application Support/Anpai", isDirectory: true)
             .appendingPathComponent("quota-snapshots.json")
+    }
+
+    static func legacySnapshotBackupURL(for snapshotURL: URL) -> URL {
+        snapshotURL.deletingLastPathComponent().appendingPathComponent("quota-snapshots.v070.backup.json")
+    }
+
+    // v0.8.0 drops old employee-plan entries that lack its API marker and rewrites the file.
+    // Keep one untouched byte-for-byte backup first; never modify the source or overwrite a backup.
+    static func preserveLegacySnapshotIfNeeded(at snapshotURL: URL) {
+        let backupURL = legacySnapshotBackupURL(for: snapshotURL)
+        guard !fileOrSymlinkExists(at: backupURL.path),
+              let data = try? Data(contentsOf: snapshotURL, options: []), !data.isEmpty,
+              containsLegacySnapshotFormat(data) else { return }
+
+        let tempURL = snapshotURL.deletingLastPathComponent()
+            .appendingPathComponent(".quota-snapshots-backup-\(UUID().uuidString).tmp")
+        let fd = open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+        guard fd >= 0 else { return }
+        var closed = false
+        defer {
+            if !closed { close(fd) }
+            unlink(tempURL.path)
+        }
+        _ = fchmod(fd, mode_t(0o600))
+        do {
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+            try handle.write(contentsOf: data)
+            try handle.synchronize()
+        } catch {
+            return
+        }
+        close(fd)
+        closed = true
+        // link(2) 只在目标路径不存在时成功：不覆盖已有备份，也不写入符号链接指向的目标。
+        _ = link(tempURL.path, backupURL.path)
+    }
+
+    private static func fileOrSymlinkExists(at path: String) -> Bool {
+        var info = Darwin.stat()
+        return lstat(path, &info) == 0
+    }
+
+    private static func containsLegacySnapshotFormat(_ data: Data) -> Bool {
+        guard let object = try? JSONSerialization.jsonObject(with: data),
+              let entries = object as? [String: Any] else {
+            return true
+        }
+        guard entries.values.allSatisfy({ $0 is [String: Any] }) else { return true }
+        return entries.contains { key, value in
+            guard let entry = value as? [String: Any] else { return true }
+            let providerId = (entry["providerId"] as? String)
+                ?? key.split(separator: "@", maxSplits: 1).first.map(String.init) ?? key
+            guard providerId == "jwipc" else { return false }
+            return (entry["jwipcSubscriptionAPI"] as? Bool) != true
+        }
     }
 
     private var config: LocalConfig { core.config }

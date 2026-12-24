@@ -46,14 +46,55 @@ public final class ShellRingActions: QuotaRingActions {
     }
 }
 
+/// The source a sidebar ring actually draws, and whether that source's figures are stale.
+struct ShellRingSelection: Equatable {
+    let left: Double?
+    let available: Bool
+    let stale: Bool
+}
+
 extension QuotaDataSource {
-    func shellRingIsStale(_ id: String) -> Bool {
-        if id == "company" { return companyIsStale }
-        guard let row = rows.first(where: { $0.id == id }) ?? shownPersonal.first(where: { $0.id == id }) else {
-            return plan(for: id)?.isStale ?? false
+    func shellRingSelection(_ id: String) -> ShellRingSelection {
+        if id == "company" {
+            let left = companyTightest?.percentRemaining
+            return ShellRingSelection(left: left, available: true, stale: companyIsStale)
         }
+        let row = rows.first(where: { $0.id == id }) ?? shownPersonal.first(where: { $0.id == id })
+
+        if let pick = channelRingPick(for: id) {
+            let primary = channelPrimary(for: id)
+            let source = primary != "auto" ? primary : (pick.pickedSource ?? "")
+            if source.hasPrefix("official:") || source.isEmpty {
+                // Upstream ChannelPresentation marks official candidates not stale; the row owns freshness.
+                let stale = row?.isStale ?? false
+                return ShellRingSelection(left: pick.left, available: row?.available == true || pick.left != nil, stale: stale)
+            }
+            if let colon = source.lastIndex(of: ":"),
+               let channel = channelReadings(for: id).first(where: { $0.id == String(source[..<colon]) }) {
+                let stale = channel.stale || pick.stale
+                return ShellRingSelection(left: pick.left,
+                                          available: row?.available == true || pick.left != nil || channel.enabled,
+                                          stale: stale)
+            }
+            let stale = pick.stale || (row?.isStale ?? false)
+            return ShellRingSelection(left: pick.left, available: row?.available == true || pick.left != nil, stale: stale)
+        }
+
+        guard let row else { return ShellRingSelection(left: nil, available: false, stale: false) }
         let plan = plan(for: id)
-        if row.tightest == nil, let plan { return plan.isStale || row.isStale }
-        return row.isStale || (QuotaText.ringUsesPlan(row: row, plan: plan) && plan?.isStale == true)
+        if QuotaText.ringUsesPlan(row: row, plan: plan), let quota = plan?.quota {
+            return ShellRingSelection(left: quota.percentRemaining, available: true, stale: plan?.isStale ?? false)
+        }
+        if let tightest = row.tightest {
+            return ShellRingSelection(left: tightest.percentRemaining, available: true, stale: row.isStale)
+        }
+        if let plan {
+            return ShellRingSelection(left: plan.quota?.percentRemaining, available: true, stale: plan.isStale || row.isStale)
+        }
+        return ShellRingSelection(left: nil, available: row.available, stale: row.isStale)
+    }
+
+    func shellRingIsStale(_ id: String) -> Bool {
+        shellRingSelection(id).stale
     }
 }
