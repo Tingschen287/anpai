@@ -425,7 +425,7 @@ class Turn:
                 if current == 'running' or (current == 'cancel_pending' and state == 'unknown'):
                     collected = None
                     if self.artifact_callback is not None or state == 'unknown' and evidence:
-                        collected = (evidence if state == 'unknown' and current == 'running' else None, artifacts)
+                        collected = (evidence if state == 'unknown' else None, artifacts)
                     self._settle(state, timing, collected)
                     finished = True
             if finished:

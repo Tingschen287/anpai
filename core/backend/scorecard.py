@@ -175,7 +175,7 @@ def capture(backend, initial):
     return {'dir': initial['workdir'], 'identity': list(initial['identity']), 'artifacts': artifacts}
 
 
-def _artifact_digest(fd, relative):
+def _artifact_digest(fd, relative, budget):
     parts = relative.split('/')
     if any(part in ('', '.', '..') for part in parts):
         raise ValueError('invalid artifact path')
@@ -185,7 +185,7 @@ def _artifact_digest(fd, relative):
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             os.close(parent)
             parent = child
-        return _digest(parent, parts[-1])
+        return _digest(parent, parts[-1], budget)
     finally:
         os.close(parent)
 
@@ -202,14 +202,18 @@ def _artifacts(backend, evidence):
             if [info.st_dev, info.st_ino] != evidence.get('identity'):
                 return None, []
             prefix = '' if workdir == '.' else workdir + '/'
+            budget = _ScanBudget()
             for ref in evidence['artifacts']:
+                if budget.files >= MAX_SCAN_FILES or time.monotonic() >= budget.deadline:
+                    break
                 if not isinstance(ref, dict):
                     continue
                 path, digest = ref.get('path'), ref.get('sha256')
                 if not isinstance(path, str) or not path.startswith(prefix) or not isinstance(digest, str):
                     continue
                 try:
-                    if _artifact_digest(fd, path[len(prefix):]) == digest:
+                    budget.files += 1
+                    if _artifact_digest(fd, path[len(prefix):], budget) == digest:
                         artifacts.append({'path': path, 'sha256': digest})
                 except (OSError, ValueError):
                     continue

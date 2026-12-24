@@ -415,3 +415,41 @@ class ScorecardTests(TaskFixture):
                 with self.assertRaises(CliError) as caught:
                     exchange('localhost', 1, 'GET', '/', '', '', 1)
                 self.assertEqual((caught.exception.code, caught.exception.message), ('UNAVAILABLE', message))
+
+    def test_cancel_pending_unknown_preserves_artifact_evidence(self):
+        owner, bot = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(bot)
+
+        def send(turn, text):
+            (self.directory.parent / 'workspace/test/result.txt').write_bytes(b'result')
+            self.store.transition_turn(turn.id, 'cancel_pending')
+            turn.finish('unknown', {'code': 'CONNECTOR_ERROR'})
+
+        run = self.dispatch(session, owner, send)
+        self.assertEqual(self.store.get_run(run['id'])['status'], 'unknown')
+        evidence = self.backend.run_resolution.evidence(run['id'])['artifacts']
+        self.assertEqual(evidence['artifacts'], [
+            {'path': 'test/result.txt', 'sha256': hashlib.sha256(b'result').hexdigest()}])
+
+    def test_supervisor_http_timeout_default_override_and_validation(self):
+        import os
+        from unittest.mock import patch
+        from core.cli.command import CliError, http_timeout
+        from core.connectors import _supervisor_tools as tools
+
+        with patch.dict(os.environ), patch.object(tools, 'session_value', return_value=''), \
+                patch.object(tools, 'exchange') as call:
+            os.environ.pop('ANPAI_HTTP_TIMEOUT', None)
+            self.assertEqual(http_timeout(None), 10)
+            tools.call_tool('status', {})
+            self.assertEqual(call.call_args.args[6], 30)
+            os.environ['ANPAI_HTTP_TIMEOUT'] = '12.5'
+            tools.call_tool('status', {})
+            self.assertEqual(call.call_args.args[6], 12.5)
+            for invalid in ('nan', 'inf', '-inf', '0', '121'):
+                with self.assertRaises(CliError):
+                    http_timeout(invalid)
+                os.environ['ANPAI_HTTP_TIMEOUT'] = invalid
+                with self.assertRaises(CliError):
+                    tools.call_tool('status', {})
+            self.assertEqual(call.call_count, 2)
