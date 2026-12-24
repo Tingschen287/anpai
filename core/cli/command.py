@@ -2,6 +2,7 @@
 import argparse
 import http.client
 import json
+import math
 import os
 import secrets
 import stat
@@ -264,13 +265,13 @@ def idempotency_key(explicit):
     return value
 
 
-def http_timeout(explicit):
-    raw = explicit if explicit is not None else os.environ.get('ANPAI_HTTP_TIMEOUT', '10')
+def http_timeout(explicit, *, default='10'):
+    raw = explicit if explicit is not None else os.environ.get('ANPAI_HTTP_TIMEOUT', default)
     try:
         value = float(raw)
     except (TypeError, ValueError) as exc:
         raise CliError('INVALID_REQUEST', 'HTTP 超时必须是数字') from exc
-    if value <= 0 or value > 120:
+    if not math.isfinite(value) or value <= 0 or value > 120:
         raise CliError('INVALID_REQUEST', 'HTTP 超时必须大于 0 且不超过 120 秒')
     return value
 
@@ -293,7 +294,9 @@ def exchange(host, port, method, path, token, session, timeout, body=None, key=N
             response = conn.getresponse()
             raw = response.read(1024 * 1024 + 1)
             status = response.status
-        except (TimeoutError, OSError, http.client.HTTPException) as exc:
+        except TimeoutError as exc:
+            raise CliError('UNAVAILABLE', '本机服务响应超时') from exc
+        except (OSError, http.client.HTTPException) as exc:
             raise CliError('UNAVAILABLE', '连不上本机服务') from exc
     finally:
         conn.close()
