@@ -990,7 +990,7 @@ struct WorkView: View {
             }
             .id(task.id)
 
-            if model.canCloseOut(task) || model.taskActionError != nil {
+            if model.canCloseOut(task) || model.taskActionError(for: task.id) != nil {
                 detailActionFooter(task, dark: dark)
             }
         }
@@ -998,7 +998,7 @@ struct WorkView: View {
 
     private func detailActionFooter(_ task: AnpaiAPI.Task, dark: Bool) -> some View {
         VStack(alignment: .leading, spacing: Space.xs) {
-            if let actionError = model.taskActionError {
+            if let actionError = model.taskActionError(for: task.id) {
                 HStack(alignment: .top, spacing: Space.xs) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 12))
@@ -1020,21 +1020,25 @@ struct WorkView: View {
 
             if model.canCloseOut(task) {
                 HStack(spacing: Space.xs) {
-                    Button {
-                        Task { await model.updateTaskState(task, to: "done") }
-                    } label: {
-                        Label("标记已完成", systemImage: "checkmark.circle")
+                    if model.canMarkDone(task) {
+                        Button {
+                            Task { await model.updateTaskState(task, to: "done") }
+                        } label: {
+                            Label("标记已完成", systemImage: "checkmark.circle")
+                        }
+                        .buttonStyle(ChatPrimaryButtonStyle())
+                        .disabled(model.taskActionInFlight != nil)
+                        .accessibilityIdentifier("work-mark-done-\(task.id)")
                     }
-                    .buttonStyle(ChatPrimaryButtonStyle())
-                    .disabled(model.taskActionInFlight != nil)
-                    .accessibilityIdentifier("work-mark-done-\(task.id)")
 
-                    Button("取消任务") {
-                        Task { await model.updateTaskState(task, to: "dropped") }
+                    if model.canCancelTask(task) {
+                        Button("取消任务") {
+                            Task { await model.updateTaskState(task, to: "dropped") }
+                        }
+                        .buttonStyle(ChatSecondaryButtonStyle())
+                        .disabled(model.taskActionInFlight != nil)
+                        .accessibilityIdentifier("work-cancel-task-\(task.id)")
                     }
-                    .buttonStyle(ChatSecondaryButtonStyle())
-                    .disabled(model.taskActionInFlight != nil)
-                    .accessibilityIdentifier("work-cancel-task-\(task.id)")
 
                     if model.taskActionInFlight == task.id {
                         ProgressView().controlSize(.small)

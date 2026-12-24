@@ -10,29 +10,37 @@ import Testing
     @Test func cardTitleCleansMultilinePathsBackticksAndBoilerplate() {
         #expect(WorkModel.cardTitle("\n  \n修复看板布局\n第二行详细要求\n第三行") == "修复看板布局")
 
-        let screenshotPrompt = "在 /Users/joy/ai/01.assets 串行合入 230e960(97行) 与分支 dispatch-arch-upgrade 到本地 main（只合本地禁 push）"
-        let cleaned = WorkModel.cardTitle(screenshotPrompt)
+        let longPrompt = "在 /Users/demo/workspace/assets 串行合入 230e960(97行) 与分支 dispatch-arch-upgrade 到本地 main（只合本地禁 push）"
+        let cleaned = WorkModel.cardTitle(longPrompt)
         #expect(!cleaned.contains("/Users/"))
         #expect(cleaned.hasPrefix("串行合入 230e960(97行)"))
 
-        let combined = "请帮我在 `~/ai/tmp/anpai` 里修复 `mac/Sources/AnpaiShell/WorkViews.swift` 的卡片高度\n补充说明"
+        let combined = "请帮我在 `~/workspace/anpai` 里修复 `mac/Sources/AnpaiShell/WorkViews.swift` 的卡片高度\n补充说明"
         let cleanedCombined = WorkModel.cardTitle(combined)
         #expect(!cleanedCombined.contains("~/"))
         #expect(!cleanedCombined.contains("`"))
         #expect(!cleanedCombined.contains("请帮我"))
         #expect(cleanedCombined == "修复 的卡片高度")
 
-        let polite = "请你核查 /Users/joy/ai/00.projects/foo.md 并回报"
+        let polite = "请你核查 /Users/demo/workspace/docs/foo.md 并回报"
         let cleanedPolite = WorkModel.cardTitle(polite)
         #expect(!cleanedPolite.contains("请你"))
         #expect(!cleanedPolite.contains("/Users/"))
         #expect(cleanedPolite == "核查 并回报")
 
+        // Chinese word boundaries: do not strip 「下」「中」「内」 when they start a verb/noun.
+        #expect(WorkModel.cardTitle("在 ~/repo 下载文件") == "下载文件")
+        #expect(WorkModel.cardTitle("在 ~/repo 中断构建") == "中断构建")
+        #expect(WorkModel.cardTitle("在 ~/repo 内容审核") == "内容审核")
+        #expect(WorkModel.cardTitle("在 ~/repo 下，执行脚本") == "执行脚本")
+
         // Normal titles starting with 「在」 stay intact.
         #expect(WorkModel.cardTitle("在线查看工单进度") == "在线查看工单进度")
-        #expect(WorkModel.cardTitle("   \n  ") == "")
-        // Pure path falls back cleanly instead of returning empty.
-        #expect(!WorkModel.cardTitle("/Users/joy/ai/01.assets").isEmpty)
+
+        // Blank or pure-path inputs fall back to "未命名任务" without echoing raw paths.
+        #expect(WorkModel.cardTitle("   \n  ") == "未命名任务")
+        #expect(WorkModel.cardTitle("/Users/demo/workspace/assets") == "未命名任务")
+        #expect(WorkModel.cardTitle("在 ~/repo") == "未命名任务")
     }
 
     // MARK: - Status, Owner & Search Filters
@@ -47,7 +55,7 @@ import Testing
             try makeBot(id: "wrk-1", name: "后端小弟 Orion", type: "worker"),
         ]
         model.tasks = [
-            try makeTask(id: "t1", title: "在 /Users/joy/repo 合并发布分支", owner: "sup-1", state: "running"),
+            try makeTask(id: "t1", title: "在 /Users/demo/workspace/repo 合并发布分支", owner: "sup-1", state: "running"),
             try makeTask(id: "t2", title: "补齐契约回归测试", owner: "sup-2", state: "new"),
             try makeTask(id: "t3", title: "项目计划验收单", owner: "sup-1", state: "waiting", graph: true),
             try makeTask(id: "t4", title: "已完成的旧单", owner: "sup-2", state: "done"),
@@ -202,6 +210,70 @@ import Testing
         }
     }
 
+    @Test func newTaskCannotBeMarkedDoneDirectlyOnlyCancelled() async throws {
+        let transport = PatchTaskTransport(initialState: "new", initialRevision: 1)
+        let (model, token) = try makeModel(transport: transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+
+        await model.refresh()
+        await model.select("t1")
+        let fresh = try #require(model.selected)
+        #expect(!model.canMarkDone(fresh))
+        #expect(model.canCancelTask(fresh))
+        #expect(model.canCloseOut(fresh))
+
+        // Direct mark-done on a `new` task must not send an invalid PATCH request.
+        await model.updateTaskState(fresh, to: "done")
+        #expect(await transport.patches.isEmpty)
+        #expect(model.taskActionError(for: "t1")?.contains("待开始") == true)
+
+        // Cancelling a `new` task still succeeds and clears its error.
+        await model.updateTaskState(fresh, to: "dropped")
+        let patch = try #require(await transport.patches.first)
+        #expect(patch.state == "dropped")
+        #expect(patch.ifMatch == "\"1\"")
+        #expect(model.tasks.first?.state == "dropped")
+        #expect(model.taskActionError(for: "t1") == nil)
+    }
+
+    @Test func unknownOutcomeRetryReusesIdempotencyKeyAndErrorsStayScopedPerTask() async throws {
+        let transport = PatchTaskTransport(initialState: "running", initialRevision: 4,
+                                           failPatchWithTimeoutCount: 1)
+        let (model, token) = try makeModel(transport: transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+
+        model.tasks = [
+            try makeTask(id: "t1", title: "旧单甲", owner: "sup-1", state: "running", revision: 4),
+            try makeTask(id: "t2", title: "旧单乙", owner: "sup-1", state: "running", revision: 1),
+        ]
+        model.beginSelecting("t1")
+        let firstTask = try #require(model.selected)
+
+        // First attempt times out (outcome unknown) -> error recorded for t1.
+        await model.updateTaskState(firstTask, to: "done")
+        let firstError = try #require(model.taskActionError(for: "t1"))
+        #expect(!firstError.isEmpty)
+
+        // Switching to t2 and back to t1 preserves t1's unread error without leaking it onto t2.
+        model.beginSelecting("t2")
+        #expect(model.taskActionError(for: "t2") == nil)
+        #expect(model.taskActionError == nil)
+        #expect(model.taskActionError(for: "t1") == firstError)
+
+        model.beginSelecting("t1")
+        #expect(model.taskActionError == firstError)
+
+        // Retry at the same revision reuses the exact same Idempotency-Key and succeeds.
+        await model.updateTaskState(firstTask, to: "done")
+        let patches = await transport.patches
+        #expect(patches.count == 2)
+        #expect(patches[0].idempotencyKey == patches[1].idempotencyKey)
+        #expect(patches[0].ifMatch == "\"4\"")
+        #expect(patches[1].ifMatch == "\"4\"")
+        #expect(model.taskActionError(for: "t1") == nil)
+        #expect(model.tasks.first { $0.id == "t1" }?.state == "done")
+    }
+
     // MARK: - Windowless UI Structure & Compact Height Checks
 
     @Test func workListIsMinimalFilterSidebarWithoutLongPromptDump() throws {
@@ -233,7 +305,7 @@ import Testing
         let (model, token) = try makeModel(transport: PatchTaskTransport())
         defer { try? FileManager.default.removeItem(at: token) }
 
-        let hugePrompt = "在 /Users/joy/ai/01.assets " + String(repeating: "串行合入分支并跑定向测试检查回归状态确认结果 ", count: 20)
+        let hugePrompt = "在 /Users/demo/workspace/assets " + String(repeating: "串行合入分支并跑定向测试检查回归状态确认结果 ", count: 20)
         model.bots = [
             try makeBot(id: "sup-1", name: "平台工程师 Felix", type: "supervisor"),
             try makeBot(id: "wrk-1", name: "构建小弟 Orion", type: "worker"),
@@ -241,6 +313,7 @@ import Testing
         model.tasks = [
             try makeTask(id: "t1", title: hugePrompt, owner: "sup-1", state: "running"),
             try makeTask(id: "t2", title: "已经完成的活", owner: "sup-1", state: "done"),
+            try makeTask(id: "t3", title: "刚建好的待开始任务", owner: "sup-1", state: "new"),
         ]
         model.boardRuns["t1"] = try makeRun(id: "r1", taskID: "t1", executor: "wrk-1", status: "running")
         model.listPhase = .loaded
@@ -253,7 +326,8 @@ import Testing
         let ids = Set(nodes.compactMap { $0.accessibilityIdentifier?() })
         #expect(ids.contains("work-card-t1"))
         #expect(ids.contains("work-card-t2"))
-        // Empty columns (`new` and `waiting`) show gentle placeholder instead of bare 0.
+        #expect(ids.contains("work-card-t3"))
+        // Empty column (`waiting`) shows gentle placeholder instead of bare 0.
         let texts = nodes.compactMap(accessibilityText)
         #expect(texts.contains("暂无"))
 
@@ -262,13 +336,20 @@ import Testing
         let cardSize = try #require(measuredCards["t1"], "未测到看板卡片尺寸")
         #expect(cardSize.height > 0 && cardSize.height <= 96, "看板卡片过高：\(cardSize.height)pt")
 
-        // Open card t1 -> detail drawer shows full prompt and closeout buttons.
+        // Open card t1 -> detail drawer shows full prompt and both closeout buttons.
         #expect(cardNode.accessibilityPerformPress?() == true)
         settle(host)
         let detailIDs = Set(accessibilityNodes(host).compactMap { $0.accessibilityIdentifier?() })
         #expect(detailIDs.contains("work-detail-full-body"))
         #expect(detailIDs.contains("work-mark-done-t1"))
         #expect(detailIDs.contains("work-cancel-task-t1"))
+
+        // Switch to `new` task t3 -> only cancel button appears; mark-done is hidden.
+        model.beginSelecting("t3")
+        settle(host)
+        let newIDs = Set(accessibilityNodes(host).compactMap { $0.accessibilityIdentifier?() })
+        #expect(!newIDs.contains("work-mark-done-t3"))
+        #expect(newIDs.contains("work-cancel-task-t3"))
 
         // Switch to completed task t2 -> closeout buttons must NOT appear.
         model.beginSelecting("t2")
@@ -374,13 +455,16 @@ private actor PatchTaskTransport: APITransport {
     private var state: String
     private var revision: Int
     private let patchError: (status: Int, code: String)?
+    private var remainingTimeouts: Int
     private(set) var patches: [RecordedPatch] = []
 
     init(initialState: String = "running", initialRevision: Int = 1,
-         patchError: (status: Int, code: String)? = nil) {
+         patchError: (status: Int, code: String)? = nil,
+         failPatchWithTimeoutCount: Int = 0) {
         self.state = initialState
         self.revision = initialRevision
         self.patchError = patchError
+        self.remainingTimeouts = failPatchWithTimeoutCount
     }
 
     func socket(for request: URLRequest) async throws -> any APIEventSocket {
@@ -402,6 +486,10 @@ private actor PatchTaskTransport: APITransport {
                 idempotencyKey: request.value(forHTTPHeaderField: "Idempotency-Key") ?? "",
                 state: targetState
             ))
+            if remainingTimeouts > 0 {
+                remainingTimeouts -= 1
+                throw URLError(.timedOut)
+            }
             if let patchError {
                 let errorJSON: [String: Any] = ["error": ["code": patchError.code, "message": patchError.code]]
                 return (try JSONSerialization.data(withJSONObject: errorJSON),

@@ -103,7 +103,17 @@ final class WorkModel {
     var displayMode: DisplayMode = .board
     /// Task state closeout (`PATCH /v1/tasks/{id}`) state.
     private(set) var taskActionInFlight: String? = nil
-    private(set) var taskActionError: String? = nil
+    /// Unread closeout errors keyed by task ID so switching cards or closing the drawer never drops them.
+    private(set) var taskActionErrors: [String: String] = [:]
+    var taskActionError: String? { selectedID.flatMap { taskActionErrors[$0] } }
+    func taskActionError(for taskID: String) -> String? { taskActionErrors[taskID] }
+    private struct PendingActionKey: Hashable, Sendable {
+        let taskID: String
+        let targetState: String
+        let revision: Int
+    }
+    /// Retains the same Idempotency-Key across retries when the previous write's outcome was unknown.
+    private var pendingActionKeys: [PendingActionKey: String] = [:]
 
     /// How far a read has got. The view shows a progress line in place of an empty
     /// state only after `progressDelay`, so a quick read does not flash.
@@ -167,19 +177,22 @@ final class WorkModel {
     /// Produces a clean, compact card title from a raw task title or multi-line prompt:
     /// picks the first non-empty line, strips `/Users/...`, `~/...`, backtick path snippets,
     /// and redundant leading phrases (`在 <path>`, `请帮我`, `请你`).
+    /// Falls back to `"未命名任务"` when empty or stripped to nothing.
     static func cardTitle(_ raw: String) -> String {
+        let fallback = "未命名任务"
         let cleaned = DisplayText.clean(raw)
         let lines = cleaned.components(separatedBy: .newlines)
         guard let firstLine = lines.map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
             .first(where: { !$0.isEmpty }) else {
-            return ""
+            return fallback
         }
         var text = firstLine
 
+        let locativeSuffix = #"(?:\s*(?:(?:里面|里边|当中|之中)|(?:里(?!程|的))|(?:[中内下](?=[，,:：、。；\s]|$))))?"#
         let leadingPatterns = [
             #"^(?:请你帮我|请帮我|请你|麻烦帮我|麻烦你|帮我)\s*"#,
-            #"^在\s*(?:目录|仓库|项目|路径)?\s*(?:`[^`]*(?:/|~/)[^`]*`|/Users/[^\s`'"，。；：、）\)]+|~/[^\s`'"，。；：、）\)]+|/[A-Za-z0-9._-]+(?:/[^\s`'"，。；：、）\)]+)+)(?:\s*[里中内下])?(?:\s*[，,:：、])?\s*"#,
-            #"^(?:`[^`]*(?:/|~/)[^`]*`|/Users/[^\s`'"，。；：、）\)]+|~/[^\s`'"，。；：、）\)]+)(?:\s*[里中内下])?(?:\s*[，,:：、])?\s*"#,
+            #"^在\s*(?:目录|仓库|项目|路径)?\s*(?:`[^`]*(?:/|~/)[^`]*`|/Users/[^\s`'"，。；：、）\)]+|~/[^\s`'"，。；：、）\)]+|/[A-Za-z0-9._-]+(?:/[^\s`'"，。；：、）\)]+)+)"# + locativeSuffix + #"(?:\s*[，,:：、])?\s*"#,
+            #"^(?:`[^`]*(?:/|~/)[^`]*`|/Users/[^\s`'"，。；：、）\)]+|~/[^\s`'"，。；：、）\)]+)"# + locativeSuffix + #"(?:\s*[，,:：、])?\s*"#,
         ]
 
         var changed = true
@@ -208,11 +221,7 @@ final class WorkModel {
         text = text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if text.isEmpty {
-            return firstLine.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return text
+        return text.isEmpty ? fallback : text
     }
 
     var placeableTasks: [AnpaiAPI.Task] {
@@ -364,35 +373,73 @@ final class WorkModel {
         }
     }
 
-    /// Only unfinished tasks (`new` / `running` / `waiting`) expose quick closeout buttons.
-    func canCloseOut(_ task: AnpaiAPI.Task) -> Bool {
+    /// Only `running` / `waiting` tasks may transition directly to `done` (`new -> done` is forbidden).
+    func canMarkDone(_ task: AnpaiAPI.Task) -> Bool {
+        let current = state(task)
+        return current == "running" || current == "waiting"
+    }
+
+    /// Any unfinished task (`new` / `running` / `waiting`) may be cancelled (`dropped`).
+    func canCancelTask(_ task: AnpaiAPI.Task) -> Bool {
         let current = state(task)
         return current == "new" || current == "running" || current == "waiting"
     }
 
+    /// Whether the task has at least one closeout action available in the detail drawer.
+    func canCloseOut(_ task: AnpaiAPI.Task) -> Bool {
+        canMarkDone(task) || canCancelTask(task)
+    }
+
     /// Updates a task's state to `"done"` or `"dropped"` via `PATCH /v1/tasks/{id}`,
-    /// carrying `If-Match: "<revision>"` and `Idempotency-Key`, then refreshes the board.
+    /// carrying `If-Match: "<revision>"` and `Idempotency-Key` (retained across unknown-outcome retries),
+    /// then refreshes the board.
     func updateTaskState(_ task: AnpaiAPI.Task, to targetState: String) async {
         guard taskActionInFlight == nil else { return }
         guard targetState == "done" || targetState == "dropped" else { return }
+        if targetState == "done" && !canMarkDone(task) {
+            taskActionErrors[task.id] = "待开始的任务不能直接标记已完成"
+            return
+        }
+        if targetState == "dropped" && !canCancelTask(task) {
+            return
+        }
         let targetID = task.id
+        let pendingKey = PendingActionKey(taskID: task.id, targetState: targetState, revision: task.revision)
+        let idempotencyKey: String
+        if let existing = pendingActionKeys[pendingKey] {
+            idempotencyKey = existing
+        } else {
+            let fresh = UUID().uuidString
+            pendingActionKeys[pendingKey] = fresh
+            idempotencyKey = fresh
+        }
         taskActionInFlight = targetID
-        taskActionError = nil
+        taskActionErrors.removeValue(forKey: targetID)
         defer { taskActionInFlight = nil }
         do {
             let updated = try await client.patchTask(
                 taskID: task.id,
                 state: targetState,
                 revision: task.revision,
-                key: UUID().uuidString
+                key: idempotencyKey
             )
+            pendingActionKeys = pendingActionKeys.filter { $0.key.taskID != targetID }
+            taskActionErrors.removeValue(forKey: targetID)
             update(updated)
             await refresh()
         } catch {
-            if selectedID == targetID || selectedID == nil {
-                taskActionError = Self.closeoutErrorMessage(for: error, task: task, targetState: targetState)
+            if Self.isDefiniteClientRefusal(error) {
+                pendingActionKeys.removeValue(forKey: pendingKey)
             }
+            taskActionErrors[targetID] = Self.closeoutErrorMessage(for: error, task: task, targetState: targetState)
         }
+    }
+
+    private static func isDefiniteClientRefusal(_ error: Error) -> Bool {
+        if let apiError = error as? APIClientError, let status = apiError.remoteStatus {
+            return (400..<500).contains(status)
+        }
+        return false
     }
 
     static func closeoutErrorMessage(for error: Error, task: AnpaiAPI.Task, targetState: String) -> String {
@@ -561,7 +608,6 @@ final class WorkModel {
     /// blank read slot appear in the same frame as the click.
     func beginSelecting(_ id: String) {
         selectionRequest += 1
-        taskActionError = nil
         if selectedID == id, detailPhase == .loaded { return }
         selectedID = id; generation += 1; runs = []; reviews = []; handoffs = [:]; handoffFailures = []; projection = nil; projectionUnavailable = false; detailError = nil
         ownerReviews = []; ownerReviewAwaiting = false; ownerReviewError = nil; ownerReviewWatermark = nil
@@ -645,11 +691,16 @@ final class WorkModel {
             projectionFailures = failedProjections
             await loadBoardBlocks()
             await loadBoardRuns()
+            let validTaskIDs = Set(tasks.map(\.id))
+            pendingActionKeys = pendingActionKeys.filter { validTaskIDs.contains($0.key.taskID) }
+            taskActionErrors = taskActionErrors.filter { id, _ in
+                guard let task = tasks.first(where: { $0.id == id }) else { return false }
+                return canCloseOut(task)
+            }
             if let selectedID, !tasks.contains(where: { $0.id == selectedID }) {
                 self.selectedID = nil; runs = []; reviews = []; handoffs = [:]
                 ownerReviews = []; ownerReviewAwaiting = false; ownerReviewError = nil
                 ownerReviewWatermark = nil
-                taskActionError = nil
                 dispatchBlocks = []; dispatchBlocksUnavailable = false; graphSubmissions = [:]; generation += 1
                 detailError = nil
                 detailPhase = .none; detailShowsProgress = false; detailSlowTask?.cancel(); detailSlowTask = nil
