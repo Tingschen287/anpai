@@ -157,6 +157,17 @@ public struct MainColumn: View {
                     .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
                     .lineLimit(1).truncationMode(.middle)
             } else {
+                if let lead = conversation.returnSupervisor {
+                    Button {
+                        state.select(leadID: lead.id)
+                        conversation.returnToSupervisor()
+                    } label: {
+                        Label("返回 \(DisplayText.clean(lead.name))", systemImage: "chevron.left")
+                            .lineLimit(1).truncationMode(.tail)
+                    }
+                    .buttonStyle(ChatSecondaryButtonStyle(compact: true))
+                    .accessibilityIdentifier("worker-return-to-supervisor")
+                }
                 let bot = conversation.selectedBot
                 BotAvatar(style: BotAvatarStyle.resolve(id: bot?.id ?? "main", type: bot?.type ?? "supervisor",
                                                         avatar: bot?.avatar ?? "circle", dark: dark),

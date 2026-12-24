@@ -361,9 +361,9 @@ extension ConversationTests {
         model.apply(try streamEvent(6, "run.finished", runJSON("r1", task: "t1", executor: "w1", session: "s1", status: "unknown")))
         let unconfirmed = model.detail(for: coder)
         #expect(unconfirmed.line == "gpt-6.3-astra · 高" && unconfirmed.status == "unknown")
-        // A title with line breaks and control characters is cleaned and cut for one line.
-        #expect(WorkerActivity.shortTitle(String(repeating: "长", count: 60)) == String(repeating: "长", count: 40) + "…")
-        #expect(WorkerActivity.shortTitle("  修好\n\t登录页  ") == "修好 登录页")
+        // A title with line breaks and control characters uses the first meaningful line and compresses concisely.
+        #expect(WorkerActivity.shortTitle(String(repeating: "长", count: 60)) == String(repeating: "长", count: 7) + "…")
+        #expect(WorkerActivity.shortTitle("  修好\n\t登录页  ") == "修好")
         // The other staff stay at rest: nothing of theirs ran.
         #expect(model.workerActivity(for: "w2") == .idle && model.detail(for: reviewer).status == nil)
     }
@@ -467,17 +467,23 @@ extension ConversationTests {
         model.openWorker(botID: "w2", sessionID: "not-there")
         #expect(model.selectedBotID == "w2" && model.selectedSessionID == "s2")
 
-        // The minimal tile strip draws one tile per run with no verbose header toggle; nothing while empty.
+        // The minimal tile strip shows ONLY active `.running` runs (done/failed/unknown leave immediately).
         model.selectedBotID = "bot"
         let tiles = model.supervisorWorkerTiles(dark: false)
-        #expect(tiles.map(\.id) == ["r1", "r2", "r5", "r3"])
-        #expect(tiles.map(\.name) == ["员工w1", "员工w2", "员工w1", "员工w1"])
-        #expect(tiles.map(\.statusMark) == ["running", "failed", "unknown", nil])
-        #expect(tiles.allSatisfy { $0.summary == "修好登录页" && $0.fullTitle == "修好登录页" })
+        #expect(tiles.map(\.id) == ["r1"])
+        #expect(tiles.map(\.name) == ["员工w1"])
+        #expect(tiles.map(\.statusMark) == ["running"])
+        #expect(tiles.allSatisfy { $0.kind == .running && $0.summary == "修好登录页" && $0.fullTitle == "修好登录页" })
         let ids = identifiers(barHost(model))
-        #expect(ids.isSuperset(of: ["supervisor-workers", "supervisor-worker-r1",
-                                    "supervisor-worker-r5", "supervisor-worker-r2", "supervisor-worker-r3"]))
-        #expect(!ids.contains("supervisor-workers-toggle"))
+        #expect(ids.isSuperset(of: ["supervisor-workers", "supervisor-worker-r1"]))
+        #expect(!ids.contains("supervisor-worker-r2") && !ids.contains("supervisor-worker-r5")
+                && !ids.contains("supervisor-worker-r3") && !ids.contains("supervisor-workers-toggle"))
+
+        // Once the last running run finishes, the top bar empties and hides with zero tiles.
+        model.apply(try streamEvent(8, "run.finished", runJSON("r1", task: "t1", executor: "w1", session: "s1", status: "done")))
+        #expect(model.supervisorWorkerTiles(dark: false).isEmpty)
+        #expect(identifiers(barHost(model)).isEmpty)
+
         model.selectedBotID = "w1"
         #expect(identifiers(barHost(model)).isEmpty)
     }
@@ -873,5 +879,95 @@ extension ConversationTests {
         model.connection = .unavailable
         let offlineTile = try #require(model.supervisorWorkerTiles(dark: false).first)
         #expect(offlineTile.offline && offlineTile.helpText == "查看板与日志（离线前的状态）")
+    }
+
+    // MARK: #37-UI-STAFF: active-only supervisor tiles & concise shortTitle
+
+    /// Top supervisor worker tiles include ONLY `.running` runs; `.done`, `.failed`, and `.unknown`
+    /// never appear in `supervisorWorkerTiles` and the bar hides completely when nothing is running.
+    @Test func supervisorWorkerTilesIncludeRunningOnlyAndHideWhenFinished() async throws {
+        let transport = RunsTransport()
+        let (model, token) = try Fixture.model(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        model.bots = [try bot("lead", type: "supervisor"), try bot("w1", type: "worker"), try bot("w2", type: "worker")]
+        model.selectedBotID = "lead"; model.connection = .connected
+
+        await transport.stage([runJSON("r-run", task: "t1", executor: "w1", session: "s1", status: "running")], for: "t1")
+        await transport.stage([runJSON("r-done", task: "t2", executor: "w2", session: "s2", status: "done")], for: "t2")
+        await transport.stage([runJSON("r-fail", task: "t3", executor: "w2", session: "s3", status: "failed")], for: "t3")
+        await transport.stage([runJSON("r-unk", task: "t4", executor: "w2", session: "s4", status: "unknown")], for: "t4")
+        for (seq, id, title) in [(1, "t1", "巡检采集器"), (2, "t2", "合入路由分支"), (3, "t3", "修复样式"), (4, "t4", "旧账核查")] {
+            model.apply(try streamEvent(seq, "task.updated", taskJSON(id, owner: "lead", title: title)))
+        }
+        await model.waitForWorkerRuns()
+        model.apply(try streamEvent(5, "run.finished", runJSON("r-done", task: "t2", executor: "w2", session: "s2", status: "done")))
+
+        let tiles = model.supervisorWorkerTiles(dark: false)
+        #expect(tiles.map(\.id) == ["r-run"])
+        #expect(tiles.allSatisfy { $0.kind == .running })
+        let barIDs = identifiers(barHost(model))
+        #expect(barIDs.contains("supervisor-workers") && barIDs.contains("supervisor-worker-r-run"))
+        #expect(!barIDs.contains("supervisor-worker-r-done") && !barIDs.contains("supervisor-worker-r-fail")
+                && !barIDs.contains("supervisor-worker-r-unk"))
+
+        // Finish the last active run -> tile disappears immediately and bar renders empty.
+        model.apply(try streamEvent(6, "run.finished", runJSON("r-run", task: "t1", executor: "w1", session: "s1", status: "done")))
+        #expect(model.supervisorWorkerTiles(dark: false).isEmpty)
+        #expect(identifiers(barHost(model)).isEmpty)
+    }
+
+    /// `WorkerActivity.shortTitle` keeps only the concise first-line brief, strips absolute/relative
+    /// and backticked paths (including paths glued to CJK characters) plus polite prefixes without
+    /// stripping real words like `请求`, never leaks `/Users/`, while `helpText` keeps the full title.
+    @Test func workerShortTitleStripsPathsAndMultilineDetailsWhileTooltipKeepsFullTitle() async throws {
+        let absPathTitle = "在 /Users/demo/workspace/01.assets 串行合入 230e960 和 9b3ce70 分支"
+        let absShort = WorkerActivity.shortTitle(absPathTitle)
+        #expect(!absShort.contains("/Users/") && !absShort.contains("01.assets"))
+        #expect(absShort.hasPrefix("串行合入"))
+        #expect(absShort.count <= 16)
+
+        let exactAbs = WorkerActivity.shortTitle("在 /Users/demo/workspace/01.assets 串行合入 230e960")
+        #expect(exactAbs == "串行合入 230e960")
+
+        let multiline = "核查 Felix 看板\n详细要求：请检查 /Users/demo/workspace/00.projects/board.md 的全部新增条目与状态"
+        #expect(WorkerActivity.shortTitle(multiline) == "核查 Felix 看板")
+
+        let backticked = "只读核查 `/Users/demo/workspace/01.assets/skills/dispatch/routing.json` 中的路由规则"
+        let backtickShort = WorkerActivity.shortTitle(backticked)
+        #expect(!backtickShort.contains("/Users/") && !backtickShort.contains("`"))
+        #expect(backtickShort == "核查路由规则")
+
+        let prefixed = "请帮我在 ~/workspace/mac/Sources/AnpaiShell 巡检采集器，并输出详细报告"
+        #expect(WorkerActivity.shortTitle(prefixed) == "巡检采集器")
+
+        let relPath = "在 01.assets/skills/dispatch 合入路由分支"
+        #expect(WorkerActivity.shortTitle(relPath) == "合入路由分支")
+
+        // Glued paths next to CJK characters without spaces are stripped cleanly without eating Chinese text.
+        #expect(WorkerActivity.shortTitle("核查/Users/demo/project 配置") == "核查配置")
+        #expect(WorkerActivity.shortTitle("核查/Users/demo/project配置") == "核查配置")
+        #expect(WorkerActivity.shortTitle("在/Users/demo/workspace/01.assets合入路由分支") == "合入路由分支")
+        #expect(WorkerActivity.shortTitle("查看~/workspace/app.py 日志") == "查看日志")
+        #expect(WorkerActivity.shortTitle("核查01.assets/routing.json配置") == "核查配置")
+
+        // Only full polite prefixes ("请帮我"/"请你"/"帮我") are stripped; real words starting with "请" stay intact.
+        #expect(WorkerActivity.shortTitle("请求日志排查") == "请求日志排查")
+        #expect(WorkerActivity.shortTitle("请示审批流异常") == "请示审批流异常")
+        #expect(WorkerActivity.shortTitle("请你核查 Felix 看板") == "核查 Felix 看板")
+        #expect(WorkerActivity.shortTitle("帮我修好登录页") == "修好登录页")
+        #expect(WorkerActivity.shortTitle("核查 CI/CD 流程") == "核查 CI/CD 流程")
+
+        // Verify tile carries both concise summary and full cleaned tooltip.
+        let transport = RunsTransport()
+        let (model, token) = try Fixture.model(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        model.bots = [try bot("lead", type: "supervisor"), try bot("w1", type: "worker")]
+        model.selectedBotID = "lead"; model.connection = .connected
+        await transport.stage([runJSON("r1", task: "t1", executor: "w1", session: "s1", status: "running")], for: "t1")
+        model.apply(try streamEvent(1, "task.updated", taskJSON("t1", owner: "lead", title: absPathTitle)))
+        await model.waitForWorkerRuns()
+        let tile = try #require(model.supervisorWorkerTiles(dark: false).first)
+        #expect(tile.summary == absShort && !tile.summary.contains("/Users/"))
+        #expect(tile.fullTitle == absPathTitle && tile.helpText == absPathTitle)
     }
 }

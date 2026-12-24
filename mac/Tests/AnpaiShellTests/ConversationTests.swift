@@ -3025,9 +3025,13 @@ extension ConversationTests {
 }
 
 extension ConversationTests {
-    @Test func chatRosterSearchKeepsEntriesOutsideTheNameFilter() throws {
+    @Test func chatRosterSearchKeepsOnlySupervisorsAndExcludesStaff() throws {
         var lead = try decoded(AnpaiAPI.Bot.self, bot())
-        lead.name = "主管"
+        lead.name = "主管甲"
+        var lead2 = lead
+        lead2.id = "lead-2"
+        lead2.name = "主管乙"
+        lead2.type = "supervisor"
         var staff = lead
         staff.type = "worker"
         staff.id = "a"
@@ -3037,21 +3041,27 @@ extension ConversationTests {
         reviewer.id = "b"
         reviewer.name = "开发乙"
         reviewer.type = "reviewer"
-        let bots = [staff, lead, reviewer]
+        let bots = [staff, lead, reviewer, lead2]
         #expect(!ConversationList.showsBotSearch(count: 6))
         #expect(ConversationList.showsBotSearch(count: 7))
-        #expect(ChatRoster(bots, query: "").ids == ["bot", "a", "b"])
+        // Staff and reviewers never appear in the conversation roster or its search results.
+        #expect(ChatRoster(bots, query: "").ids == ["bot", "lead-2"])
         var search = RosterSearch()
         search.open = true
-        search.query = "开发"
+        search.query = "主管"
         let ids = ChatRoster(bots, query: search.query).ids
-        #expect(search.current(ids) == "a")
+        #expect(ids == ["bot", "lead-2"])
+        #expect(search.current(ids) == "bot")
         search.move(1, in: ids)
-        #expect(search.current(ids) == "b")
+        #expect(search.current(ids) == "lead-2")
         search.move(-1, in: ids)
-        #expect(search.current(ids) == "a")
+        #expect(search.current(ids) == "bot")
         search.query = "乙"
-        #expect(search.current(ChatRoster(bots, query: search.query).ids) == "b")
+        #expect(search.current(ChatRoster(bots, query: search.query).ids) == "lead-2")
+        // Searching a staff member's name yields no match in the conversation roster.
+        search.query = "开发甲"
+        let staffMiss = ChatRoster(bots, query: search.query)
+        #expect(staffMiss.noMatch == "没找到「开发甲」" && search.current(staffMiss.ids) == nil)
         search.query = "职责"
         let none = ChatRoster(bots, query: search.query)
         #expect(none.noMatch == "没找到「职责」" && search.current(none.ids) == nil)
@@ -3077,9 +3087,9 @@ extension ConversationTests {
         let lead = try #require(model.selectedBot)
         model.bots += (1...6).map { index in
             var bot = lead
-            bot.id = "worker-\(index)"
-            bot.name = index < 3 ? "开发\(index)" : "同事\(index)"
-            bot.type = "worker"
+            bot.id = "lead-\(index)"
+            bot.name = index < 3 ? "平台\(index)" : "业务\(index)"
+            bot.type = "supervisor"
             return bot
         }
         let preferences = ShellPreferences(defaults: nil)
@@ -3109,20 +3119,249 @@ extension ConversationTests {
             field.delegate?.control?(field, textView: editor, doCommandBy: action) == true
         }
 
-        var control = try openSearch("开发")
+        var control = try openSearch("平台")
         #expect(command(#selector(NSResponder.moveDown(_:)), on: control))
         #expect(command(#selector(NSResponder.insertNewline(_:)), on: control))
-        #expect(model.selectedBotID == "worker-2" && state.route.leadID == "worker-2")
+        #expect(model.selectedBotID == "lead-2" && state.route.leadID == "lead-2")
 
-        control = try openSearch("开发")
-        #expect(chatElements(host)["lead-worker-3"] == nil)
+        control = try openSearch("平台")
+        #expect(chatElements(host)["lead-lead-3"] == nil)
         #expect(command(#selector(NSResponder.cancelOperation(_:)), on: control))
-        #expect(chatElements(host)["lead-worker-3"] != nil && field() == nil)
-        #expect(model.selectedBotID == "worker-2" && state.route.leadID == "worker-2")
+        #expect(chatElements(host)["lead-lead-3"] != nil && field() == nil)
+        #expect(model.selectedBotID == "lead-2" && state.route.leadID == "lead-2")
 
         control = try openSearch("没有这个名字")
         #expect(command(#selector(NSResponder.insertNewline(_:)), on: control))
-        #expect(model.selectedBotID == "worker-2")
+        #expect(model.selectedBotID == "lead-2")
+    }
+
+    @Test func conversationSidebarRendersOnlySupervisorsAndWorkerHeaderReturnsToSupervisor() throws {
+        let (model, _, _, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        var lead = try #require(model.selectedBot)
+        lead.name = "平台工程师 Felix"
+        var worker = lead
+        worker.id = "orion"
+        worker.name = "Orion"
+        worker.type = "worker"
+        var reviewer = lead
+        reviewer.id = "atlas"
+        reviewer.name = "Atlas"
+        reviewer.type = "reviewer"
+        model.bots = [lead, worker, reviewer]
+        model.sessions.append(try decoded(AnpaiAPI.Session.self, [
+            "id": "s-orion", "bot_id": "orion", "bot_version": 1, "cli": "codex", "cli_session_id": "native",
+            "state": "busy", "origin": "dispatch", "workdir": "fixture", "started_at": "2026-12-24T09:00:00Z",
+        ]))
+        let preferences = ShellPreferences(defaults: nil)
+        let state = ShellState(preferences: preferences)
+        let listHost = chatHost(ConversationList(store: ProjectStore(snapshot: .fixture), preferences: preferences,
+                                                 state: state, model: model, decisionsShown: .constant(false),
+                                                 eventsShown: .constant(false), railWidth: 56))
+        let listIDs = Set(chatElements(listHost).keys)
+        #expect(listIDs.contains("lead-bot"))
+        #expect(!listIDs.contains("lead-orion") && !listIDs.contains("lead-atlas"))
+        #expect(!listIDs.contains("bot-search-open"))
+
+        // Clicking a running worker jumps to its session and exposes a one-click return button to Felix.
+        model.openWorker(botID: "orion", sessionID: "s-orion")
+        #expect(model.selectedBotID == "orion" && model.selectedSessionID == "s-orion")
+        #expect(model.returnSupervisor?.id == "bot")
+
+        let mainHost = chatHost(MainColumn(store: ProjectStore(snapshot: .fixture), state: state, showsContext: false,
+                                           accent: .clear, ink: .clear, conversation: model, decisionsShown: false,
+                                           toggleContext: {}))
+        let back = try #require(chatElements(mainHost)["worker-return-to-supervisor"])
+        #expect(back.accessibilityPerformPress?() == true)
+        #expect(model.selectedBotID == "bot" && state.route.leadID == "bot")
+        #expect(model.returnSupervisor == nil)
+    }
+
+    @Test func staffRailNavigationAndUnifiedConfigDirectoryWorkIndependently() throws {
+        let (model, _, _, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        var lead = try #require(model.selectedBot)
+        lead.name = "主管"
+        var orion = lead
+        orion.id = "orion"
+        orion.name = "Orion"
+        orion.type = "worker"
+        orion.executors = [AnpaiAPI.Executor(cli: "codex", model: "gpt-6.3-astra", effort: "high")]
+        var atlas = orion
+        atlas.id = "atlas"
+        atlas.name = "Atlas"
+        atlas.type = "reviewer"
+        atlas.executors = [AnpaiAPI.Executor(cli: "codex", model: "gpt-6.2-sol", effort: "low")]
+        model.bots = [lead, orion, atlas]
+
+        let preferences = ShellPreferences(defaults: nil)
+        let state = ShellState(preferences: preferences)
+        state.showsWork = true
+        state.showsBoard = true
+        let rings = ShellRingState()
+        let rail = chatHost(RailView(quota: SyntheticQuotaModel(), ringState: rings,
+                                     ringActions: ShellRingActions(state: rings, preferences: preferences) {},
+                                     preferences: preferences, state: state))
+        let staffButton = try #require(chatElements(rail)["section-staff"])
+        #expect(staffButton.accessibilityPerformPress?() == true)
+        #expect(state.route.section == .staff && !state.showsWork && !state.showsBoard)
+
+        // StaffDirectory excludes supervisors and filters by name or model.
+        #expect(StaffDirectory(model.bots, query: "").items.map(\.id) == ["orion", "atlas"])
+        #expect(StaffDirectory(model.bots, query: "主管").items.isEmpty)
+        #expect(StaffDirectory(model.bots, query: "sol").items.map(\.id) == ["atlas"])
+
+        // StaffListView renders staff rows and "+" create button, and switches selection into StaffDetailView.
+        let pageState = StaffPageState(selection: .bot("orion"))
+        pageState.reconcile(client: model.client, bots: model.bots)
+        let staffList = chatHost(StaffListView(model: model, pageState: pageState, railWidth: 56))
+        let listElements = chatElements(staffList)
+        #expect(listElements["staff-orion"] != nil && listElements["staff-atlas"] != nil)
+        #expect(listElements["staff-bot"] == nil)
+        #expect(listElements["staff-search"] != nil && listElements["staff-add"] != nil)
+
+        try #require(listElements["staff-atlas"]?.accessibilityPerformPress?() == true)
+        #expect(pageState.selection == .bot("atlas"))
+
+        let detailEdit = chatHost(StaffDetailView(model: model, pageState: pageState))
+        let editElements = chatElements(detailEdit)
+        #expect(editElements["staff-editor-title"] != nil && editElements["bot-name"] != nil
+                && editElements["bot-save"] != nil && editElements["bot-avatar-auto"] != nil)
+
+        // Clicking "+" enters create mode on the right pane without touching conversation selection.
+        try #require(listElements["staff-add"]?.accessibilityPerformPress?() == true)
+        guard case .creating = pageState.selection else {
+            Issue.record("点击新建员工应切换到创建模式")
+            return
+        }
+        #expect(model.selectedBotID == "bot")
+        let detailCreate = chatHost(StaffDetailView(model: model, pageState: pageState))
+        let createElements = chatElements(detailCreate)
+        #expect(createElements["staff-editor-title"] != nil && createElements["bot-cancel"] != nil
+                && createElements["bot-save"] != nil)
+    }
+
+    @Test func staffSwitchGuardProtectsUnsavedEditsInFlightSavesAndRefreshesOnSave() async throws {
+        actor StaffSaveTransport: APITransport {
+            enum Behavior { case holdThenNetworkError, succeed(version: Int) }
+            private var behaviors: [Behavior]
+            let parked = TestLatch()
+            private let release = TestLatch()
+
+            init(behaviors: [Behavior]) { self.behaviors = behaviors }
+            func releaseParked() { release.open() }
+            func socket(for request: URLRequest) async throws -> any APIEventSocket { throw URLError(.notConnectedToInternet) }
+            func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                let url = request.url!
+                let ok = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                if request.httpMethod == "PUT", url.path.hasPrefix("/v1/bots/") {
+                    let next = behaviors.isEmpty ? Behavior.succeed(version: 2) : behaviors.removeFirst()
+                    switch next {
+                    case .holdThenNetworkError:
+                        parked.open()
+                        try await release.wait()
+                        throw URLError(.networkConnectionLost)
+                    case .succeed(let version):
+                        var payload = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+                        payload["id"] = url.lastPathComponent
+                        payload["version"] = version
+                        return (try JSONSerialization.data(withJSONObject: payload), ok)
+                    }
+                }
+                if url.path == "/v1/connectors" {
+                    return (try JSONSerialization.data(withJSONObject: ["items": []]), ok)
+                }
+                if url.path == "/v1/bots" {
+                    return (try JSONSerialization.data(withJSONObject: ["items": []]), ok)
+                }
+                throw URLError(.badServerResponse)
+            }
+        }
+
+        let transport = StaffSaveTransport(behaviors: [.holdThenNetworkError, .succeed(version: 2)])
+        let token = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("fixture-token\n".utf8).write(to: token)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: token.path)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token, transport: transport)
+        let model = ConversationModel(client: client, proof: ProofStub())
+
+        let lead = try decoded(AnpaiAPI.Bot.self, bot())
+        var orion = lead
+        orion.id = "orion"; orion.name = "Orion"; orion.type = "worker"; orion.studio = "ai"; orion.brief = "原说明"
+        orion.executors = [AnpaiAPI.Executor(cli: "codex", model: "gpt-6.3-astra", effort: "high")]
+        var atlas = orion
+        atlas.id = "atlas"; atlas.name = "Atlas"; atlas.type = "reviewer"; atlas.brief = "验收说明"
+        atlas.executors = [AnpaiAPI.Executor(cli: "codex", model: "gpt-6.2-sol", effort: "low")]
+        model.bots = [lead, orion, atlas]
+
+        let pageState = StaffPageState(selection: .bot("orion"))
+        pageState.reconcile(client: client, bots: model.bots)
+        let orionEditor = try #require(pageState.editor)
+
+        // 1. Edit A -> try switching to B -> confirmation guard triggers and draft stays intact.
+        orionEditor.name = "Orion-草稿"
+        #expect(orionEditor.isDirty)
+        let dirtySwitch = pageState.requestSelect(.bot("atlas"), client: client, bots: model.bots)
+        #expect(dirtySwitch == .needsConfirmation(.selection(.bot("atlas"))))
+        #expect(pageState.showsDiscardAlert && pageState.selection == .bot("orion"))
+        #expect(pageState.editor === orionEditor && pageState.editor?.name == "Orion-草稿")
+
+        // 2. Cancel keeps A and its unsaved draft intact.
+        pageState.cancelSwitch()
+        #expect(!pageState.showsDiscardAlert && pageState.selection == .bot("orion"))
+        #expect(pageState.editor === orionEditor && pageState.editor?.name == "Orion-草稿")
+
+        // 3. Trying "+" create while dirty is also guarded.
+        let createToken = UUID()
+        #expect(pageState.requestSelect(.creating(createToken), client: client, bots: model.bots)
+                == .needsConfirmation(.selection(.creating(createToken))))
+        #expect(pageState.selection == .bot("orion") && pageState.editor?.name == "Orion-草稿")
+
+        // 4. Confirming discard switches to B cleanly.
+        #expect(pageState.requestSelect(.bot("atlas"), client: client, bots: model.bots)
+                == .needsConfirmation(.selection(.bot("atlas"))))
+        pageState.confirmDiscardAndSwitch(client: client, bots: model.bots)
+        #expect(!pageState.showsDiscardAlert && pageState.selection == .bot("atlas"))
+        let atlasEditor = try #require(pageState.editor)
+        #expect(atlasEditor.original?.id == "atlas" && !atlasEditor.isDirty)
+
+        // 5. While saving (busy) -> switch is blocked with gentle notice, no discard alert.
+        atlasEditor.name = "Atlas-新版"
+        let saveTask = Task { await atlasEditor.save() }
+        try await transport.parked.wait()
+        #expect(atlasEditor.busy)
+        if case .blocked(let reason) = pageState.requestSelect(.bot("orion"), client: client, bots: model.bots) {
+            #expect(reason.contains("正在保存"))
+        } else {
+            Issue.record("保存中应阻止切换")
+        }
+        #expect(!pageState.showsDiscardAlert && pageState.selection == .bot("atlas"))
+        #expect(pageState.blockedNotice != nil)
+
+        // Render StaffDetailView while blocked to verify the warning notice is visible in UI.
+        let blockedHost = chatHost(StaffDetailView(model: model, pageState: pageState))
+        #expect(chatElements(blockedHost)["staff-switch-blocked"] != nil)
+
+        // 6. Save fails with network error -> retryAvailable also blocks switching.
+        await transport.releaseParked()
+        let firstAttempt = await saveTask.value
+        #expect(firstAttempt == nil && atlasEditor.retryAvailable)
+        if case .blocked(let reason) = pageState.requestSelect(.bot("orion"), client: client, bots: model.bots) {
+            #expect(reason.contains("尚未确认"))
+        } else {
+            Issue.record("待重试时应阻止切换")
+        }
+        #expect(!pageState.showsDiscardAlert && pageState.selection == .bot("atlas"))
+
+        // 7. Retry save succeeds -> model.bots refreshes, dirty & notice clear, switching to A succeeds directly.
+        let saved = try #require(await atlasEditor.save())
+        pageState.handleSaved(saved, model: model)
+        #expect(!atlasEditor.isDirty && !atlasEditor.retryAvailable && pageState.blockedNotice == nil)
+        #expect(model.bots.first { $0.id == "atlas" }?.name == "Atlas-新版")
+        #expect(model.bots.first { $0.id == "atlas" }?.version == 2)
+        #expect(pageState.requestSelect(.bot("orion"), client: client, bots: model.bots) == .switched)
+        #expect(pageState.selection == .bot("orion"))
     }
 
     @Test func historySelectorLeavesEscapeToTheNativeMenu() throws {
@@ -3404,13 +3643,16 @@ extension ConversationTests {
         let state = ShellState(preferences: preferences)
         let store = ProjectStore(snapshot: .fixture)
         let lead = try #require(model.selectedBot)
+        var extraLead = lead
+        extraLead.type = "supervisor"
         var staff = lead
+        staff.id = "worker-1"
         staff.type = "worker"
         model.bots = (1...5).map { i in
-            var member = staff
-            member.id = "worker-\(i)"
+            var member = extraLead
+            member.id = "lead-\(i)"
             return member
-        } + [lead]
+        } + [lead, staff]
         var list = ConversationList(store: store, preferences: preferences, state: state, model: model,
                                     decisionsShown: .constant(false), eventsShown: .constant(false), railWidth: 104)
         #if DEBUG
@@ -3443,10 +3685,12 @@ extension ConversationTests {
         }
         let six = frames()
         #expect(host.window == nil)
-        for id in ["rail-logo", "decisions", "event-section", "lead-bot", "lead-worker-1", "bot-add",
+        for id in ["rail-logo", "decisions", "event-section", "lead-bot", "lead-lead-1", "bot-add",
                    "bot-edit", "main-title", "toggle-context", "conversation-input"] {
             #expect(six[id] != nil, "\(id)")
         }
+        // Staff are excluded from the conversation roster and do not count toward the 7-supervisor search threshold.
+        #expect(six["lead-worker-1"] == nil)
         #expect(six["bot-search-open"] == nil && six["conversation-history"] == nil)
         #if DEBUG
         let pinned = try #require(localFrames["decisions"])
@@ -3457,8 +3701,8 @@ extension ConversationTests {
         #expect(abs(pinned.midY - event.midY) == 56)
         #expect(abs(pinned.midY - person.midY) > abs(pinned.midY - event.midY))
         #endif
-        staff.id = "worker-6"
-        model.bots.append(staff)
+        extraLead.id = "lead-6"
+        model.bots.append(extraLead)
         let leadIndex = try #require(model.bots.firstIndex { $0.id == lead.id })
         model.bots[leadIndex].name = String(repeating: "会话", count: 40)
         model.sessions.append(try decoded(AnpaiAPI.Session.self, session("s2")))

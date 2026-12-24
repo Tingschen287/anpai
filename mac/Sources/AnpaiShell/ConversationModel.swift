@@ -743,6 +743,7 @@ final class ConversationModel {
     private var decisionsRead = false
     var selectedBotID: String? { didSet { if oldValue != selectedBotID { resetEditor() } } }
     var selectedSessionID: String? { didSet { if oldValue != selectedSessionID { resetEditor() } } }
+    private(set) var workerReturnLeadID: String?
     var history: [History] = []
     var turns: [Turn] = []
     var draft: String {
@@ -1506,6 +1507,9 @@ final class ConversationModel {
         if selectedBotID != id {
             inboxGeneration += 1; inboxRecovery = nil; setInboxFeedback(nil)
             inboxReadFailed = false; inboxChecking = false
+        }
+        if let id, isSupervisor(id) {
+            workerReturnLeadID = nil
         }
         selectedBotID = id
         selectSession(id.flatMap { preferredSession(for: $0)?.id })
@@ -2670,10 +2674,35 @@ final class ConversationModel {
         } else { runsReadRevision[run.task_id] = nil }
         refreshWorkerRuns()
     }
+    /// The supervisor to return to when inspecting a staff member's live session (since staff no
+    /// longer appear in the conversation sidebar).
+    var returnSupervisor: AnpaiAPI.Bot? {
+        guard let selected = selectedBot, !BotAvatarStyle.supervisorTypes.contains(selected.type) else { return nil }
+        if let id = workerReturnLeadID,
+           let lead = bots.first(where: { $0.id == id && BotAvatarStyle.supervisorTypes.contains($0.type) }) {
+            return lead
+        }
+        if let taskID = workerActivity(for: selected.id).taskID,
+           let ownerID = work.tasks.first(where: { $0.id == taskID })?.owner_bot,
+           let lead = bots.first(where: { $0.id == ownerID && BotAvatarStyle.supervisorTypes.contains($0.type) }) {
+            return lead
+        }
+        return bots.first(where: { BotAvatarStyle.supervisorTypes.contains($0.type) })
+    }
+
+    func returnToSupervisor() {
+        guard let lead = returnSupervisor else { return }
+        workerReturnLeadID = nil
+        selectBot(lead.id)
+    }
+
     /// Opens a staff member's conversation from the supervisor's live bar: the person, then the
     /// run's own session, so its live output is what comes into view.
     func openWorker(botID: String, sessionID: String?) {
         closeExpandedDecision()
+        if let current = selectedBotID, isSupervisor(current) {
+            workerReturnLeadID = current
+        }
         selectBot(botID)
         if let sessionID, sessions.contains(where: { $0.id == sessionID && $0.bot_id == botID }) {
             selectSession(sessionID)

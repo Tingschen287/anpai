@@ -53,6 +53,13 @@ public struct RailView: View {
                 }
                 .motionPresence(pendingDecisions, tier: Motion.reduced ? .fade : .quick)
                 .accessibilityIdentifier("section-conversation")
+                navigationButton("person.2", help: "员工", size: Metrics.railSymbol,
+                                 selected: state.route.section == .staff && !state.showsWork && !state.showsBoard) {
+                    if state.route.section != .staff { state.select(section: .staff) }
+                    state.showsBoard = false
+                    state.showsWork = false
+                }
+                .accessibilityIdentifier("section-staff")
                 navigationButton("checklist", help: "活", size: Metrics.railSymbol + 2,
                                  selected: state.showsWork && !state.showsBoard) {
                     state.showsWork = true
