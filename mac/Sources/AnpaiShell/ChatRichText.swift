@@ -28,12 +28,26 @@ struct ChatRichText: Equatable {
 
     static func parse(_ source: String) -> Self? {
         guard !source.isEmpty, source.utf8.count <= maxBytes,
-              !source.contains("\r"),
+              !source.utf8.contains(13),
               !source.contains(where: { character in
                   character.unicodeScalars.contains(where: unsafeScalar) && !joinedEmoji(character)
               }) else { return nil }
         var parser = Parser()
-        return Self(blocks: parser.blocks(source))
+        let blocks = parser.blocks(source)
+        let nodes = blocks.reduce(blocks.count) { count, block in
+            switch block {
+            case .paragraph(let spans), .heading(_, let spans), .item(_, let spans),
+                 .indentedItem(_, _, let spans), .quote(_, let spans):
+                return count + spans.count
+            case .table(_, let rows):
+                return rows.reduce(count) { total, row in
+                    row.reduce(total) { $0 + $1.count }
+                }
+            case .fencedCode, .divider:
+                return count
+            }
+        }
+        return Self(blocks: nodes <= maxNodes ? blocks : [.paragraph([.text(source)])])
     }
 
     static func unsafeScalar(_ scalar: Unicode.Scalar) -> Bool {
@@ -82,15 +96,8 @@ struct ChatRichText: Equatable {
         return url
     }
 
-    private enum Failure: Error { case unsupported, scanLimit }
+    private enum Failure: Error { case unsupported, scanLimit, nodeLimit }
     private struct Parser {
-        private struct InlineStyle: OptionSet {
-            let rawValue: Int
-            static let bold = InlineStyle(rawValue: 1 << 0)
-            static let italic = InlineStyle(rawValue: 1 << 1)
-            static let strike = InlineStyle(rawValue: 1 << 2)
-        }
-
         var remaining = maxNodes
         // Lookahead spends the same budget as forward parsing, even when a block falls back.
         private var scanBudget = maxBytes * 4
@@ -101,7 +108,7 @@ struct ChatRichText: Equatable {
         }
 
         mutating func countNode() throws {
-            guard remaining > 0 else { throw Failure.unsupported }
+            guard remaining > 0 else { throw Failure.nodeLimit }
             remaining -= 1
         }
 
@@ -148,7 +155,7 @@ struct ChatRichText: Equatable {
                     i = closed ? end + 1 : lines.count
                     continue
                 }
-                if trimmed.isEmpty {
+                if line.allSatisfy({ $0 == " " || $0 == "\t" }) {
                     result.append(.paragraph([.text("")]))
                     i += 1
                     continue
@@ -266,16 +273,71 @@ struct ChatRichText: Equatable {
                     i += 1
                     continue
                 }
+                let start = i
+                i += 1
+                while i < lines.count, isParagraphLine(lines[i], next: i + 1 < lines.count ? lines[i + 1] : nil) {
+                    i += 1
+                }
+                let raw = source[line.startIndex..<lines[i - 1].endIndex]
                 let budget = remaining
                 do {
-                    result.append(.paragraph(try inline(line)))
+                    let content = i == start + 1 ? raw : Substring(joinParagraph(lines[start..<i]))
+                    result.append(.paragraph(try inline(content)))
+                } catch Failure.nodeLimit where i > start + 1 && !raw.contains(where: { "<[`".contains($0) }) {
+                    // A long physical line can exhaust the span budget. Recover later lines
+                    // when there are no constructs that could enclose them across the break.
+                    remaining = budget
+                    for physicalLine in lines[start..<i] {
+                        result.append(.paragraph(inlineOrLiteral(physicalLine)))
+                    }
                 } catch {
                     remaining = budget
-                    result.append(.paragraph([.text(String(line))]))
+                    result.append(.paragraph([.text(String(raw))]))
                 }
-                i += 1
             }
             return result
+        }
+
+        private func isParagraphLine(_ line: Substring, next: Substring?) -> Bool {
+            let trimmed = line.drop(while: { $0 == " " })
+            return !trimmed.allSatisfy({ $0 == " " || $0 == "\t" }) && trimmed.first != ">"
+                && fenceOpening(trimmed) == nil && listMarker(line) == nil
+                && headingLevel(trimmed) == nil && !isDivider(line)
+                && htmlClosingMarker(trimmed.drop(while: \.isWhitespace)) == nil
+                && !tableCandidate(line: line, next: next)
+        }
+
+        private func joinParagraph(_ lines: ArraySlice<Substring>) -> String {
+            var result = ""
+            for (line, next) in zip(lines, lines.dropFirst()) {
+                let body = line.drop(while: { $0 == " " || $0 == "\t" })
+                let tail = body.reversed().prefix { $0 == "\\" }.count
+                if body.hasSuffix("  ") || !tail.isMultiple(of: 2) {
+                    result += body + "\n"
+                    continue
+                }
+                result += String(body.reversed().drop(while: \.isWhitespace).reversed())
+                let continuation = next.drop(while: { $0 == " " || $0 == "\t" })
+                let stars = continuation.prefix(while: { $0 == "*" })
+                let after = continuation.dropFirst(stars.count).first
+                // A streamed closing delimiter may wrap onto its own line. Join it
+                // to the previous word so CommonMark can recognize it as a closer.
+                if !(2...3).contains(stars.count) || after.map({ !$0.isPunctuation && !$0.isWhitespace }) == true {
+                    result += " "
+                }
+            }
+            if let last = lines.last { result += last.drop(while: { $0 == " " || $0 == "\t" }) }
+            return result
+        }
+
+        private mutating func inlineOrLiteral(_ line: Substring) -> [Span] {
+            let budget = remaining
+            do {
+                return try inline(line)
+            } catch {
+                remaining = budget
+                return [.text(String(line))]
+            }
         }
 
         private static let rawHTMLTags: Set<String> = ["script", "style", "iframe", "svg", "object", "embed", "pre", "textarea"]
@@ -419,160 +481,8 @@ struct ChatRichText: Equatable {
             return .leading
         }
 
-        private mutating func appendText(_ value: String, style: InlineStyle, to spans: inout [Span]) throws {
-            guard !value.isEmpty else { return }
-            guard !style.isEmpty else {
-                try countNode()
-                spans.append(.text(value))
-                return
-            }
-            var start = value.startIndex
-            for index in value.indices where joinedEmoji(value[index]) {
-                if start < index { try appendStyled(String(value[start..<index]), style: style, to: &spans) }
-                try countNode()
-                spans.append(.text(String(value[index])))
-                start = value.index(after: index)
-            }
-            if start < value.endIndex { try appendStyled(String(value[start...]), style: style, to: &spans) }
-        }
-
-        private mutating func appendStyled(_ value: String, style: InlineStyle, to spans: inout [Span]) throws {
-            let span: Span
-            if style.contains(.bold) && style.contains(.italic) { span = .boldItalic(value) }
-            else if style.contains(.bold) && style.contains(.strike) { span = .boldStrike(value) }
-            else if style.contains(.bold) { span = .bold(value) }
-            else if style.contains(.italic) { span = .italic(value) }
-            else if style.contains(.strike) { span = .strike(value) }
-            else { span = .text(value) }
-            try countNode()
-            spans.append(span)
-        }
-
-        private mutating func appendCode(_ value: String, bold: Bool, to spans: inout [Span]) throws {
-            guard !value.isEmpty else {
-                try countNode()
-                spans.append(.code(""))
-                return
-            }
-            var start = value.startIndex
-            for index in value.indices where joinedEmoji(value[index]) {
-                if start < index {
-                    try countNode()
-                    spans.append(bold ? .boldCode(String(value[start..<index])) : .code(String(value[start..<index])))
-                }
-                try countNode()
-                spans.append(.text(String(value[index])))
-                start = value.index(after: index)
-            }
-            if start < value.endIndex {
-                try countNode()
-                spans.append(bold ? .boldCode(String(value[start...])) : .code(String(value[start...])))
-            }
-        }
-
-        mutating func inline(_ line: Substring) throws -> [Span] {
-            var spans: [Span] = []
-            try parseInline(line, style: [], depth: 0, into: &spans)
-            if spans.isEmpty {
-                try countNode()
-                spans.append(.text(""))
-            }
-            return spans
-        }
-
         private func advance(_ index: String.Index, by count: Int, in text: Substring) -> String.Index {
             text.index(index, offsetBy: count, limitedBy: text.endIndex) ?? text.endIndex
-        }
-
-        private func hasPrefix(_ marker: String, at index: String.Index, in text: Substring) -> Bool {
-            guard let end = text.index(index, offsetBy: marker.count, limitedBy: text.endIndex) else { return false }
-            return text[index..<end].elementsEqual(marker)
-        }
-
-        private mutating func scanRun(of character: Character, at index: String.Index, in text: Substring) throws -> (Int, String.Index) {
-            var i = index
-            var count = 0
-            while i < text.endIndex, text[i] == character {
-                try scan()
-                count += 1
-                i = text.index(after: i)
-            }
-            return (count, i)
-        }
-
-        private mutating func findCodeClose(in text: Substring, from start: String.Index, count: Int) throws -> String.Index? {
-            var i = start
-            var steps = 0
-            while i < text.endIndex {
-                steps += 1
-                if steps > 8192 { return nil }
-                try scan()
-                if text[i] == "`" {
-                    let (run, after) = try scanRun(of: "`", at: i, in: text)
-                    if run == count { return after }
-                    i = after
-                } else {
-                    i = text.index(after: i)
-                }
-            }
-            return nil
-        }
-
-        private mutating func findEmphasisClose(marker: String, in text: Substring, from start: String.Index) throws -> String.Index? {
-            var i = start
-            var steps = 0
-            while i < text.endIndex {
-                steps += 1
-                if steps > 8192 { return nil }
-                try scan()
-                let ch = text[i]
-                if ch == "\\" {
-                    let next = advance(i, by: 1, in: text)
-                    i = next < text.endIndex ? text.index(after: next) : next
-                    continue
-                }
-                if ch == "`" {
-                    let (run, after) = try scanRun(of: "`", at: i, in: text)
-                    if let close = try findCodeClose(in: text, from: after, count: run) {
-                        i = close
-                    } else {
-                        i = after
-                    }
-                    continue
-                }
-                if marker == "~~" && ch == "~" {
-                    let (run, after) = try scanRun(of: "~", at: i, in: text)
-                    if run >= 2, i > start, !text[text.index(before: i)].isWhitespace { return i }
-                    i = after
-                    continue
-                }
-                if ch == "*" {
-                    let (run, after) = try scanRun(of: "*", at: i, in: text)
-                    switch marker {
-                    case "***":
-                        if run >= 3, i > start, !text[text.index(before: i)].isWhitespace { return i }
-                    case "**":
-                        if run >= 3 {
-                            let candidate = text.index(after, offsetBy: -2)
-                            if candidate > start, !text[text.index(before: candidate)].isWhitespace { return candidate }
-                        } else if run == 2, i > start, !text[text.index(before: i)].isWhitespace {
-                            return i
-                        }
-                    case "*":
-                        if run >= 3 {
-                            let candidate = text.index(after, offsetBy: -1)
-                            if candidate > start, !text[text.index(before: candidate)].isWhitespace { return candidate }
-                        } else if run == 1, i > start, !text[text.index(before: i)].isWhitespace {
-                            return i
-                        }
-                    default: break
-                    }
-                    i = after
-                    continue
-                }
-                i = text.index(after: i)
-            }
-            return nil
         }
 
         private mutating func linkEnd(in text: Substring, from open: String.Index) throws -> String.Index? {
@@ -619,212 +529,298 @@ struct ChatRichText: Equatable {
             return text.index(after: end)
         }
 
-        private mutating func parseInline(_ text: Substring, style: InlineStyle, depth: Int, into spans: inout [Span]) throws {
-            guard depth <= maxDepth else { throw Failure.unsupported }
-            var i = text.startIndex
-            var adjacentUnclosedBracket: String.Index?
-            let escapable = "\\`*_{}[]()#+-.!|~<>"
-            while i < text.endIndex {
+        private static let markdownOptions = AttributedString.MarkdownParsingOptions(
+            allowsExtendedAttributes: false,
+            interpretedSyntax: .inlineOnlyPreservingWhitespace,
+            failurePolicy: .returnPartiallyParsedIfPossible,
+            appliesSourcePositionAttributes: true
+        )
+
+        private struct ProtectedInline {
+            let source: String
+            let label: String
+            let url: URL?
+        }
+
+        // Private-use scalars index literals and prevalidated links. Their range is
+        // reserved in both the original text and the first parse (entities can decode
+        // to a marker). Every inserted marker must survive in order through rendering.
+        private static let markerBase: UInt32 = 0xF0000
+        private static let markers: ClosedRange<UInt32> = 0xF0000...0xFFFFD
+        private static let padding: Unicode.Scalar = "\u{2003}"
+
+        mutating func inline(_ line: Substring) throws -> [Span] {
+            let source = String(line)
+            let original = try AttributedString(markdown: source, options: Self.markdownOptions)
+            let bytes = Array(source.utf8)
+            let (code, literalStars) = try inlinePositions(in: original, bytes: bytes)
+            let (prepared, protected, padded) = try prepare(line, code: code, literalStars: literalStars)
+            let rendered: AttributedString
+            if prepared == source {
+                rendered = original
+            } else {
+                let decoded = String(original.characters)
+                guard !source.unicodeScalars.contains(where: { Self.markers.contains($0.value) }),
+                      !decoded.unicodeScalars.contains(where: { Self.markers.contains($0.value) }),
+                      !padded || (!source.unicodeScalars.contains(Self.padding) && !decoded.unicodeScalars.contains(Self.padding))
+                else { throw Failure.unsupported }
+                rendered = try AttributedString(markdown: prepared, options: Self.markdownOptions)
+            }
+
+            let preparedBytes = prepared == source ? bytes : Array(prepared.utf8)
+            var spans: [Span] = []
+            var nextMarker = 0
+            for run in rendered.runs {
+                let intent = run.link == nil ? run.inlinePresentationIntent ?? [] : []
+                var value = String(rendered[run.range].characters)
+                // Retain the literal spacing of code spans for copy and display.
+                if intent.contains(.code), let range = codeContent(run, bytes: preparedBytes) {
+                    value = String(decoding: preparedBytes[range], as: UTF8.self)
+                }
+                guard run.imageURL == nil, !value.utf8.contains(13), !value.contains(where: { character in
+                    character.unicodeScalars.contains(where: unsafeScalar) && !joinedEmoji(character)
+                }) else { throw Failure.unsupported }
+
+                var start = value.unicodeScalars.startIndex
+                for index in value.unicodeScalars.indices {
+                    let scalar = value.unicodeScalars[index]
+                    let marker = !protected.isEmpty && Self.markers.contains(scalar.value)
+                    guard marker || (padded && scalar == Self.padding) else { continue }
+                    try appendText(String(value.unicodeScalars[start..<index]), intent: intent, to: &spans)
+                    if marker {
+                        let entryIndex = Int(scalar.value - Self.markerBase)
+                        guard entryIndex == nextMarker, protected.indices.contains(entryIndex) else {
+                            throw Failure.unsupported
+                        }
+                        let entry = protected[entryIndex]
+                        try countNode()
+                        if let expected = entry.url, let link = run.link,
+                           let url = destination(link.absoluteString), url.absoluteString == expected.absoluteString,
+                           let host = url.host?.lowercased() {
+                            spans.append(.link(label: entry.label, url: url, host: host))
+                        } else {
+                            spans.append(.text(entry.source))
+                        }
+                        nextMarker += 1
+                    }
+                    start = value.unicodeScalars.index(after: index)
+                }
+                try appendText(String(value.unicodeScalars[start...]), intent: intent, to: &spans)
+            }
+            guard nextMarker == protected.count else { throw Failure.unsupported }
+            if spans.isEmpty {
+                try countNode()
+                spans.append(.text(""))
+            }
+            return spans
+        }
+
+        private func codeContent(_ run: AttributedString.Runs.Run, bytes: [UInt8]) -> Range<Int>? {
+            guard let range = sourceRange(run, byteCount: bytes.count),
+                  range.lowerBound > 0, range.upperBound < bytes.count,
+                  bytes[range.lowerBound - 1] == 96, bytes[range.upperBound] == 96 else { return nil }
+            return range
+        }
+
+        private func sourceRange(_ run: AttributedString.Runs.Run, byteCount: Int) -> Range<Int>? {
+            guard let position = run.markdownSourcePosition, position.startLine == 1, position.endLine == 1,
+                  position.startColumn > 0, position.startColumn <= position.endColumn,
+                  position.endColumn <= byteCount else { return nil }
+            // Inline-only source positions are one-based UTF-8 columns, inclusive.
+            return (position.startColumn - 1)..<position.endColumn
+        }
+
+        private func inlinePositions(in markdown: AttributedString, bytes: [UInt8]) throws -> ([Int: Int], Set<Int>) {
+            var code: [Int: Int] = [:]
+            var literalStars: Set<Int> = []
+            for (index, run) in markdown.runs.enumerated() {
+                guard index < maxNodes else { throw Failure.nodeLimit }
+                if run.inlinePresentationIntent?.contains(.code) == true {
+                    guard let content = codeContent(run, bytes: bytes) else { continue }
+                    var start = content.lowerBound
+                    var end = content.upperBound
+                    while start > 0, bytes[start - 1] == 96 { start -= 1 }
+                    while end < bytes.count, bytes[end] == 96 { end += 1 }
+                    code[start] = end
+                } else if let range = sourceRange(run, byteCount: bytes.count) {
+                    let visible = String(markdown[run.range].characters)
+                    guard visible.utf8.contains(42) else { continue }
+                    // Only repair delimiters that the first parse left literal.
+                    // Stop aligning a run at escapes or decoded entities.
+                    for (index, byte) in zip(range, visible.utf8) {
+                        guard bytes[index] == byte else { break }
+                        if byte == 42 { literalStars.insert(index) }
+                    }
+                    for (index, byte) in zip(range.reversed(), visible.utf8.reversed()) {
+                        guard bytes[index] == byte else { break }
+                        if byte == 42 { literalStars.insert(index) }
+                    }
+                }
+            }
+            return (code, literalStars)
+        }
+
+        private mutating func appendText(_ value: String, intent: InlinePresentationIntent, to spans: inout [Span]) throws {
+            guard !value.isEmpty else { return }
+            let bold = intent.contains(.stronglyEmphasized)
+            let italic = intent.contains(.emphasized)
+            let strike = intent.contains(.strikethrough)
+            let code = intent.contains(.code)
+            guard bold || italic || strike || code, !intent.contains(.inlineHTML) else {
+                try countNode()
+                spans.append(.text(value))
+                return
+            }
+
+            func styled(_ text: String) -> Span {
+                if code { return bold ? .boldCode(text) : .code(text) }
+                if bold && italic { return .boldItalic(text) }
+                if bold && strike { return .boldStrike(text) }
+                if bold { return .bold(text) }
+                if italic { return .italic(text) }
+                return .strike(text)
+            }
+
+            var start = value.startIndex
+            for index in value.indices where joinedEmoji(value[index]) {
+                if start < index {
+                    try countNode()
+                    spans.append(styled(String(value[start..<index])))
+                }
+                try countNode()
+                spans.append(.text(String(value[index])))
+                start = value.index(after: index)
+            }
+            if start < value.endIndex {
+                try countNode()
+                spans.append(styled(String(value[start...])))
+            }
+        }
+
+        // Shield constructs outside the closed AST and preserve literal URL spelling
+        // before Foundation can repair it. All emphasis and code parsing stays in CommonMark.
+        private mutating func prepare(_ text: Substring, code: [Int: Int],
+                                      literalStars: Set<Int>) throws -> (String, [ProtectedInline], Bool) {
+            var output = ""
+            var protected: [ProtectedInline] = []
+            var padded = false
+            var unmatchedBackticks: Set<Int> = []
+            var index = text.startIndex
+            var offset = 0
+            var copyFrom = index
+
+            func replace(through end: String.Index, with replacement: String) {
+                output += text[copyFrom..<index]
+                output += replacement
+                copyFrom = end
+            }
+
+            func protect(through end: String.Index, label: String = "", url: URL? = nil) throws {
+                guard protected.count < maxNodes else { throw Failure.nodeLimit }
+                let marker = String(Unicode.Scalar(Self.markerBase + UInt32(protected.count))!)
+                protected.append(.init(source: String(text[index..<end]), label: label, url: url))
+                replace(through: end, with: url.map { "[\(marker)](\($0.absoluteString))" } ?? marker)
+            }
+
+            while index < text.endIndex {
                 try scan()
-                let ch = text[i]
-                if ch == "\\" {
-                    let next = text.index(after: i)
-                    if next < text.endIndex, escapable.contains(text[next]) {
-                        try appendText(String(text[next]), style: style, to: &spans)
-                        i = text.index(after: next)
-                    } else {
-                        try appendText("\\", style: style, to: &spans)
-                        i = next
-                    }
-                    continue
-                }
-                if ch == "`" {
-                    let (run, after) = try scanRun(of: "`", at: i, in: text)
-                    if let close = try findCodeClose(in: text, from: after, count: run) {
-                        let valueEnd = text.index(close, offsetBy: -run)
-                        try appendCode(String(text[after..<valueEnd]), bold: style.contains(.bold), to: &spans)
-                        i = close
-                    } else {
-                        try appendText(String(text[i..<after]), style: style, to: &spans)
-                        i = after
-                    }
-                    continue
-                }
-                if ch == "!", text.index(after: i) < text.endIndex, text[text.index(after: i)] == "[" {
-                    let end = try imageEnd(in: text, from: i)
-                    try appendText(String(text[i..<end]), style: [], to: &spans)
-                    i = end
-                    continue
-                }
-                if ch == "<" {
-                    let next = text.index(after: i)
-                    var end = next
-                    if let marker = htmlClosingMarker(text[i...], inline: true) {
+                var end = text.index(after: index)
+                let character = text[index]
+                if let codeEnd = code[offset] {
+                    end = text.utf8.index(index, offsetBy: codeEnd - offset)
+                } else if character == "\\", end < text.endIndex,
+                          text[end].isASCII && (text[end].isPunctuation || text[end].isSymbol) {
+                    end = text.index(after: end)
+                } else if character == "`" {
+                    let run = text[index...].prefix(while: { $0 == "`" })
+                    unmatchedBackticks.insert(run.utf8.count)
+                    guard unmatchedBackticks.count <= 32 else { throw Failure.scanLimit }
+                    end = run.endIndex
+                } else if character == "!", end < text.endIndex, text[end] == "[" {
+                    end = try imageEnd(in: text, from: index)
+                    try protect(through: end)
+                } else if character == "<" {
+                    if let marker = htmlClosingMarker(text[index...], inline: true) {
                         end = text.endIndex
-                        for candidate in text[next...].indices {
+                        for candidate in text[text.index(after: index)...].indices {
                             try scan()
                             if let close = htmlClose(marker, at: candidate, in: text) {
                                 end = close
                                 break
                             }
                         }
-                    } else if let close = try scanFor(">", before: "<", in: text, from: next, limit: 512) {
+                        try protect(through: end)
+                    } else if let close = try scanFor(">", before: "<", in: text, from: end, limit: 512) {
                         end = text.index(after: close)
+                        try protect(through: end)
                     }
-                    try appendText(String(text[i..<end]), style: [], to: &spans)
-                    i = end
-                    continue
-                }
-                if ch == "[" {
-                    let labelStart = text.index(after: i)
-                    guard let close = try scanFor("]", before: "[", in: text, from: labelStart, limit: 513) else {
-                        if labelStart < text.endIndex, text[labelStart] == "[" { adjacentUnclosedBracket = labelStart }
-                        try appendText("[", style: style, to: &spans)
-                        i = labelStart
-                        continue
-                    }
+                } else if character == "[",
+                          let close = try scanFor("]", before: "[", in: text, from: end, limit: 513) {
                     let suffix = text.index(after: close)
                     if suffix < text.endIndex, text[suffix] == "(" {
-                        guard let parenEnd = try linkEnd(in: text, from: suffix) else {
-                            try appendText(String(text[i..<text.endIndex]), style: [], to: &spans)
-                            i = text.endIndex
-                            continue
-                        }
-                        let rawStart = text.index(after: suffix)
-                        let raw = String(text[rawStart..<parenEnd])
-                        let after = text.index(after: parenEnd)
-                        let rawText = String(text[i..<after])
-                        let label = text[labelStart..<close]
-                        // A contiguous run of opening brackets remains inert.
-                        if i == adjacentUnclosedBracket || label.isEmpty || label.utf8.count > 512 || label.contains("<")
-                            || label.contains(where: joinedEmoji) || raw.contains(where: joinedEmoji) {
-                            try appendText(rawText, style: [], to: &spans)
-                        } else if let url = destination(raw), let host = url.host?.lowercased() {
-                            try countNode()
-                            spans.append(.link(label: String(label), url: url, host: host))
+                        if let parenEnd = try linkEnd(in: text, from: suffix) {
+                            let raw = String(text[text.index(after: suffix)..<parenEnd])
+                            let label = text[end..<close]
+                            let adjacentBracket = index > text.startIndex && text[text.index(before: index)] == "["
+                            let validLabel = !label.isEmpty && label.utf8.count <= 512 && !label.contains("<")
+                                && !label.contains(where: joinedEmoji) && !adjacentBracket
+                            end = text.index(after: parenEnd)
+                            try protect(through: end, label: String(label), url: validLabel ? destination(raw) : nil)
                         } else {
-                            try appendText(rawText, style: [], to: &spans)
-                        }
-                        i = after
-                    } else {
-                        try appendText(String(text[i..<close]), style: style, to: &spans)
-                        i = text.index(after: close)
-                    }
-                    continue
-                }
-                if ch == "*" {
-                    let (run, after) = try scanRun(of: "*", at: i, in: text)
-                    if run > 3 {
-                        try appendText(String(text[i..<after]), style: style, to: &spans)
-                        i = after
-                        continue
-                    }
-                    if run == 3 {
-                        if after < text.endIndex, !text[after].isWhitespace, depth < maxDepth,
-                           let close = try findEmphasisClose(marker: "***", in: text, from: after) {
-                            let content = text[after..<close]
-                            if !content.allSatisfy(\.isWhitespace) {
-                                var inner: [Span] = []
-                                try parseInline(content, style: style.union([.bold, .italic]), depth: depth + 1, into: &inner)
-                                spans.append(contentsOf: inner)
-                                i = advance(close, by: 3, in: text)
-                                continue
-                            }
-                        }
-                        try appendText("***", style: style, to: &spans)
-                        i = after
-                        continue
-                    }
-                    if run == 2 {
-                        if after < text.endIndex, !text[after].isWhitespace, depth < maxDepth,
-                           let close = try findEmphasisClose(marker: "**", in: text, from: after) {
-                            let content = text[after..<close]
-                            if !content.allSatisfy(\.isWhitespace) {
-                                var inner: [Span] = []
-                                try parseInline(content, style: style.union(.bold), depth: depth + 1, into: &inner)
-                                spans.append(contentsOf: inner)
-                                i = advance(close, by: 2, in: text)
-                                continue
-                            }
-                        }
-                        try appendText("**", style: style, to: &spans)
-                        i = after
-                        continue
-                    }
-                    if after < text.endIndex, !text[after].isWhitespace, depth < maxDepth,
-                       let close = try findEmphasisClose(marker: "*", in: text, from: after) {
-                        let content = text[after..<close]
-                        if !content.allSatisfy(\.isWhitespace) {
-                            var inner: [Span] = []
-                            try parseInline(content, style: style.union(.italic), depth: depth + 1, into: &inner)
-                            spans.append(contentsOf: inner)
-                            i = advance(close, by: 1, in: text)
-                            continue
+                            end = text.endIndex
+                            try protect(through: end)
                         }
                     }
-                    try appendText("*", style: style, to: &spans)
-                    i = after
-                    continue
-                }
-                if ch == "~" {
-                    let (run, after) = try scanRun(of: "~", at: i, in: text)
-                    if run == 2, after < text.endIndex, !text[after].isWhitespace, depth < maxDepth,
-                       let close = try findEmphasisClose(marker: "~~", in: text, from: after) {
-                        let content = text[after..<close]
-                        if !content.allSatisfy(\.isWhitespace) {
-                            var inner: [Span] = []
-                            try parseInline(content, style: style.union(.strike), depth: depth + 1, into: &inner)
-                            spans.append(contentsOf: inner)
-                            i = advance(close, by: 2, in: text)
-                            continue
-                        }
+                } else if (character == "h" || character == "H"),
+                          index == text.startIndex || text[text.index(before: index)].isWhitespace,
+                          text[index...].prefix(8).lowercased() == ChatRichText.httpsScheme {
+                    let stop = "，。！？、；）】<>："
+                    end = advance(index, by: 8, in: text)
+                    while end < text.endIndex, !text[end].isWhitespace, !stop.contains(text[end]) {
+                        end = text.index(after: end)
                     }
-                    try appendText(String(text[i..<after]), style: style, to: &spans)
-                    i = after
-                    continue
-                }
-                if ch == "h" || ch == "H", hasPrefix(ChatRichText.httpsScheme, at: i, in: text) {
-                    let boundary = i == text.startIndex || text[text.index(before: i)].isWhitespace
-                    if boundary {
-                        var j = advance(i, by: 8, in: text)
-                        let stop: Set<Character> = ["，", "。", "！", "？", "、", "；", "）", "】", "<", ">", "："]
-                        while j < text.endIndex, !text[j].isWhitespace, !stop.contains(text[j]) {
-                            try scan()
-                            j = text.index(after: j)
+                    while end > index, ".,;!?".contains(text[text.index(before: end)]) {
+                        end = text.index(before: end)
+                    }
+                    let raw = String(text[index..<end])
+                    try protect(through: end, label: raw, url: destination(raw))
+                } else if character == "*" {
+                    let run = text[index...].prefix(while: { $0 == "*" })
+                    end = run.endIndex
+                    if (2...3).contains(run.utf8.count), literalStars.contains(offset),
+                       index > text.startIndex, end < text.endIndex {
+                        let before = text[text.index(before: index)]
+                        let after = text[end]
+                        // CommonMark needs whitespace or punctuation outside a delimiter
+                        // whose inside edge is punctuation (including a code backtick).
+                        let padBefore = needsPadding(outside: before, inside: after)
+                        let padAfter = needsPadding(outside: after, inside: before)
+                        if padBefore || padAfter {
+                            let space = String(Self.padding)
+                            replace(through: end, with: (padBefore ? space : "") + String(run) + (padAfter ? space : ""))
+                            padded = true
                         }
-                        var end = j
-                        while end > i {
-                            try scan()
-                            let last = text.index(before: end)
-                            if ".,;!?".contains(text[last]) { end = last } else { break }
-                        }
-                        let raw = String(text[i..<end])
-                        if raw.contains(where: joinedEmoji) {
-                            try appendText(raw, style: style, to: &spans)
-                        } else if let url = destination(raw), let host = url.host?.lowercased() {
-                            try countNode()
-                            spans.append(.link(label: raw, url: url, host: host))
-                        } else {
-                            try appendText(raw, style: style, to: &spans)
-                        }
-                        i = end
-                        continue
                     }
                 }
-                var next = text.index(after: i)
-                let specials = "\\`!<[*~"
-                while next < text.endIndex {
-                    try scan()
-                    let candidate = text[next]
-                    if specials.contains(candidate) { break }
-                    if candidate == "h" || candidate == "H" {
-                        let previous = text[text.index(before: next)]
-                        if previous.isWhitespace, hasPrefix(ChatRichText.httpsScheme, at: next, in: text) { break }
-                    }
-                    next = text.index(after: next)
-                }
-                try appendText(String(text[i..<next]), style: style, to: &spans)
-                i = next
+                offset += text.utf8.distance(from: index, to: end)
+                index = end
+            }
+            output += text[copyFrom...]
+            return (output, protected, padded)
+        }
+
+        private func needsPadding(outside: Character, inside: Character) -> Bool {
+            guard outside.isLetter || outside.isNumber else { return false }
+            return inside == "`" || (inside.isPunctuation && (!inside.isASCII || cjkWord(outside)))
+        }
+
+        private func cjkWord(_ character: Character) -> Bool {
+            guard let value = character.unicodeScalars.first?.value else { return false }
+            switch value {
+            case 0x3041...0x30FF, 0x3400...0x9FFF, 0xAC00...0xD7A3, 0xF900...0xFAFF, 0x20000...0x323AF:
+                return character.isLetter
+            default:
+                return false
             }
         }
     }
