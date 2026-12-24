@@ -49,6 +49,11 @@ public final class ShellRingActions: QuotaRingActions {
 extension QuotaDataSource {
     func shellRingIsStale(_ id: String) -> Bool {
         if id == "company" { return companyIsStale }
-        return plan(for: id)?.isStale ?? rows.first(where: { $0.id == id })?.isStale ?? false
+        guard let row = rows.first(where: { $0.id == id }) ?? shownPersonal.first(where: { $0.id == id }) else {
+            return plan(for: id)?.isStale ?? false
+        }
+        let plan = plan(for: id)
+        if row.tightest == nil, let plan { return plan.isStale || row.isStale }
+        return row.isStale || (QuotaText.ringUsesPlan(row: row, plan: plan) && plan?.isStale == true)
     }
 }

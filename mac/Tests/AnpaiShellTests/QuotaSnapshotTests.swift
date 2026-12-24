@@ -6,6 +6,7 @@ import Observation
 import Providers
 import Quotas
 import Testing
+@testable import Anpai
 @testable import AnpaiShell
 
 /// Synthetic file sources exercise the public LiangCore model and the actual
@@ -154,9 +155,36 @@ struct QuotaSnapshotTests {
         let core = QuotaModel(providers: [:], sourceIDs: QuotaModel.lineup,
                               snapshots: LastSuccessfulSnapshots(url: nil))
         let shell = LiveQuotaModel(core: core)
-        #expect(shell.shownPersonal.allSatisfy { !$0.available && $0.snapshot == nil })
+        #expect(shell.shownPersonal.filter { !$0.isModelFamily }.allSatisfy { !$0.available && $0.snapshot == nil })
+        #expect(shell.shownPersonal.contains { $0.id == QuotaModel.minimaxId && $0.isModelFamily })
         #expect(shell.companyRows.allSatisfy { !$0.available })
         #expect(shell.plan(for: "opencode-go")?.quota == nil)
+    }
+
+    @Test func offlineFixtureExposesSharedJWIPCPlanAndKeepsKnownRings() async throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("anpai-jwipc-fixture-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let core = OfflineQuotaFixture.makeModel(home: home, samples: OfflineQuotaFixture.screenshotSamples())
+        let shell = LiveQuotaModel(core: core)
+        await shell.refresh()
+
+        for id in ["opencode-go", "kimi"] {
+            let plan = try #require(shell.plan(for: id))
+            #expect(plan.quotas.count == 1)
+            #expect(abs((plan.quota?.percentRemaining ?? 0) - 86) < 0.001)
+            #expect(plan.quota?.currency == "CNY")
+            #expect(!plan.isStale)
+        }
+        #expect(shell.plan(for: "claude") == nil)
+        #expect(shell.plan(for: QuotaModel.minimaxId) != nil)
+        #expect(shell.shownPersonal.contains { $0.id == QuotaModel.minimaxId && $0.isModelFamily })
+        for id in ["claude", "codex", "grok", "kimi", "opencode-go"] {
+            #expect(shell.shownPersonal.contains { $0.id == id })
+        }
+        #expect(shell.showsCompany && !shell.companyRows.isEmpty)
+        #expect(shell.channelReadings(for: "opencode-go").isEmpty)
+        #expect(shell.channelPrimary(for: "opencode-go") == "auto")
+        #expect(!shell.usesChannelLayout(for: "opencode-go"))
     }
 
 }

@@ -107,9 +107,14 @@ struct RailRings: View {
         VStack(spacing: Self.spacing) {
             ForEach(Array(personal.enumerated()), id: \.element.id) { index, row in
                 let plan = model.plan(for: row.id)
-                let left = plan != nil ? plan?.quota?.percentRemaining : row.tightest?.percentRemaining
-                let quota = RailQuota(id: row.id, number: index + 1, left: left, available: row.available,
-                                      stale: plan?.isStale ?? row.isStale)
+                let pick = model.channelRingPick(for: row.id)
+                let usesPlan = QuotaText.ringUsesPlan(row: row, plan: plan)
+                let left = pick != nil ? pick?.left : (usesPlan ? plan?.quota?.percentRemaining : row.tightest?.percentRemaining)
+                let stale = pick?.stale ?? (plan != nil && (usesPlan || row.tightest == nil)
+                                            ? (plan?.isStale ?? false) : row.isStale)
+                let available = row.available || left != nil || (plan?.quotas.isEmpty == false)
+                let quota = RailQuota(id: row.id, number: index + 1, left: left, available: available,
+                                      stale: stale)
                 RailRingButton(quota: quota, tooltip: QuotaText.hoverText(row: row, plan: plan),
                                state: state, actions: actions)
                     .id(row.id)
