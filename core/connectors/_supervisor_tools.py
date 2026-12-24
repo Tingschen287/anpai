@@ -60,7 +60,7 @@ INPUTS = {
         'description': 'TaskInput。',
         'properties': {
             'title': {'type': 'string', 'minLength': 1,
-                      'description': '任务标题；可以写完整的任务要求和验收标准'},
+                      'description': '任务标题；首行用 8–14 字简写任务简要（显示在小弟头像下方），换行后可写完整任务要求和验收标准'},
             'owner_bot': {'type': 'string', 'minLength': 1,
                           'description': '负责这件活的主管 bot_id（32 位十六进制），不是名字。'
                                          '填 anpai_status 返回的 supervisor_bot_id'},

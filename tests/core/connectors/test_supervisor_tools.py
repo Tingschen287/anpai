@@ -39,7 +39,9 @@ class SupervisorToolSchemaTests(unittest.TestCase):
         self.assertEqual(props['line_id']['type'], ['string', 'null'])
         self.assertEqual(props['graph_ref']['type'], ['object', 'null'])
         self.assertEqual(sorted(props['graph_ref']['properties']), ['node', 'project'])
-        # The model is told where owner_bot comes from and what change means.
+        # The model is told where owner_bot comes from, how to format title brief, and what change means.
+        self.assertIn('首行用 8–14 字简写任务简要', props['title']['description'])
+        self.assertIn('换行后可写完整任务要求和验收标准', props['title']['description'])
         self.assertIn('supervisor_bot_id', props['owner_bot']['description'])
         self.assertIn('bot_id', props['owner_bot']['description'])
         self.assertIn('true', props['change']['description'])

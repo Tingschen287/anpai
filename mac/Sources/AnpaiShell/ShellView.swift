@@ -34,6 +34,7 @@ public struct ShellView: View {
     @State private var buttonsRight: CGFloat = 72
     @State private var decisionsShown = false
     @State private var eventsShown = false
+    @State private var staffSelection: StaffSelection?
     @State private var workContextOverride: Bool?
     @State private var settingsPresentation = SettingsPresentation()
     @State private var manualSnapshotCount: Int?
@@ -48,9 +49,10 @@ public struct ShellView: View {
             let colors = preferences.accent.colors(dark: dark)
             let brand = ChatLayout.brandFrame(rail: Metrics.rail, buttonsRight: buttonsRight)
             let width = geometry.size.width
+            let isStaff = state.route.section == .staff && !state.showsBoard && !state.showsWork
             let showsContext = ChatLayout.showsProject(width: width, preference: preferences.contextVisible,
                                                       events: chat && eventsShown, work: state.showsWork,
-                                                      workOverride: workContextOverride)
+                                                      workOverride: workContextOverride, staff: isStaff)
             let drawer = showsContext && ColumnLayout.usesContextDrawer(windowWidth: width)
             let layout = ColumnLayout.make(width: width, showsContext: showsContext && !drawer && !state.showsBoard,
                                            quotaNumbers: preferences.quotaNumbers)
@@ -85,6 +87,9 @@ public struct ShellView: View {
                                         ConversationList(store: store, preferences: preferences, state: state,
                                                          model: conversation, decisionsShown: $decisionsShown, eventsShown: $eventsShown,
                                                          railWidth: layout.rail, shellBrand: brand)
+                                    } else if state.route.section == .staff {
+                                        StaffListView(model: conversation, selection: $staffSelection,
+                                                      railWidth: layout.rail, shellBrand: brand)
                                     } else {
                                         ListColumn(store: store, preferences: preferences, state: state)
                                     }
@@ -300,6 +305,8 @@ public struct ShellView: View {
                      },
                      showsContext: showsContext,
                      toggleContext: { setContext(!showsContext) })
+        } else if state.route.section == .staff {
+            StaffDetailView(model: conversation, selection: $staffSelection)
         } else if eventsShown && state.route.section == .conversation {
             EventCenterView(model: conversation.events, decisions: conversation.decisions, bots: conversation.bots,
                             compactWindow: compactWindow, openSettings: { settingsPresentation.open($0, state: state) }) { id in
@@ -428,8 +435,8 @@ private struct TestNumberButton: NSViewRepresentable {
 /// Coordinates are measured from the leading edge of the window's content, not the list.
 enum ChatLayout {
     static func showsProject(width: CGFloat, preference: Bool?, events: Bool,
-                             work: Bool = false, workOverride: Bool? = nil) -> Bool {
-        guard !events else { return false }
+                             work: Bool = false, workOverride: Bool? = nil, staff: Bool = false) -> Bool {
+        guard !events, !staff else { return false }
         if work {
             if let workOverride { return workOverride }
             if width < 1440 { return false }

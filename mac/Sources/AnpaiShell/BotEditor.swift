@@ -280,15 +280,37 @@ final class BotEditorModel {
     private var pending: Pending?
     var retryAvailable: Bool { pending != nil }
 
-    init(client: APIClient, bot: AnpaiAPI.Bot?) {
+    init(client: APIClient, bot: AnpaiAPI.Bot?, defaultRole: String = "supervisor") {
         self.client = client; original = bot
         name = bot?.name ?? ""; avatar = bot?.avatar ?? BotAvatarStyle.defaultAvatar
-        role = bot?.type ?? "supervisor"
+        role = bot?.type ?? defaultRole
         studio = bot.map { WorkspacePath.display($0.studio) } ?? "~/ai"
         brief = bot?.brief ?? ""
         executors = bot?.executors.map { ExecutorRow(cli: $0.cli, model: $0.model, effort: $0.effort, source: $0) }
             ?? [ExecutorRow(cli: Self.defaultCLI, model: "sonnet", effort: "high")]
         baseline = draft
+    }
+
+    func applySaved(_ bot: AnpaiAPI.Bot) {
+        original = bot
+        name = bot.name
+        avatar = bot.avatar
+        role = bot.type
+        brief = bot.brief
+        studio = WorkspacePath.display(bot.studio)
+        executors = bot.executors.map { ExecutorRow(cli: $0.cli, model: $0.model, effort: $0.effort, source: $0) }
+        baseline = draft
+        submitted = false
+        leftExecutorBoxes = []
+        rowNotice = nil
+        error = nil
+        errorDetail = nil
+        conflict = false
+    }
+
+    func discardChanges() {
+        guard let bot = original else { return }
+        applySaved(bot)
     }
 
     var selectedAvatarPair: (shape: AvatarShape, tint: AvatarStyle.Tint)? {
@@ -1040,15 +1062,42 @@ struct BotEditor: View {
     /// Which floating layer is open, so two never show at once.
     @State private var openPicker: String?
     @FocusState private var focus: BotEditorModel.Field?
+    let embedded: Bool
+    let onCancel: (() -> Void)?
     let onSave: (AnpaiAPI.Bot) -> Void
 
-    init(client: APIClient, bot: AnpaiAPI.Bot?, onSave: @escaping (AnpaiAPI.Bot) -> Void) {
-        _editor = State(initialValue: BotEditorModel(client: client, bot: bot)); self.onSave = onSave
+    init(client: APIClient, bot: AnpaiAPI.Bot?, defaultRole: String = "supervisor",
+         embedded: Bool = false, onCancel: (() -> Void)? = nil,
+         onSave: @escaping (AnpaiAPI.Bot) -> Void) {
+        _editor = State(initialValue: BotEditorModel(client: client, bot: bot, defaultRole: defaultRole))
+        self.embedded = embedded
+        self.onCancel = onCancel
+        self.onSave = onSave
     }
 
     private var dark: Bool { scheme == .dark }
 
     var body: some View {
+        Group {
+            if embedded {
+                embeddedBody
+            } else {
+                sheetBody
+            }
+        }
+        .task { await editor.load() }
+        .task { await editor.loadCatalogs() }
+        .onChange(of: focus) { old, _ in
+            if case .cli(let id)? = old { editor.leftExecutorBoxes.insert(id) }
+        }
+        .onChange(of: editor.role) { old, new in
+            guard editor.original == nil else { return }
+            if old == "supervisor" && editor.studio == "~/ai" { editor.studio = "" }
+            if new == "supervisor" && editor.studio.isEmpty { editor.studio = "~/ai" }
+        }
+    }
+
+    private var sheetBody: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(editor.original.map { "员工设定 · \(DisplayText.clean($0.name))" } ?? "招人")
                 .font(.system(size: 17, weight: .semibold))
@@ -1073,16 +1122,6 @@ struct BotEditor: View {
         .frame(width: 580)
         .frame(idealHeight: 590, maxHeight: 680)
         .motionSheetLanding()
-        .task { await editor.load() }
-        .task { await editor.loadCatalogs() }
-        .onChange(of: focus) { old, _ in
-            if case .cli(let id)? = old { editor.leftExecutorBoxes.insert(id) }
-        }
-        .onChange(of: editor.role) { old, new in
-            guard editor.original == nil else { return }
-            if old == "supervisor" && editor.studio == "~/ai" { editor.studio = "" }
-            if new == "supervisor" && editor.studio.isEmpty { editor.studio = "~/ai" }
-        }
         .interactiveDismissDisabled(editor.closeDisposition != .dismiss)
         .onExitCommand(perform: requestClose)
         .alert("改动还没保存", isPresented: $confirmsDiscard) {
@@ -1091,6 +1130,103 @@ struct BotEditor: View {
             Button("留在这里", role: .cancel) {}
                 .accessibilityIdentifier("bot-keep-editing")
         }
+    }
+
+    private var embeddedBody: some View {
+        let previewStyle = BotAvatarStyle.resolve(
+            id: editor.original?.id ?? (editor.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "preview" : editor.name),
+            type: editor.role,
+            avatar: editor.avatar,
+            dark: dark
+        )
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: Space.s) {
+                if editor.original != nil {
+                    BotAvatar(style: previewStyle, size: Metrics.rowIcon)
+                } else {
+                    Image(systemName: "person.badge.plus")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                        .frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
+                        .background(ChatPalette.surface(.hover, dark: dark),
+                                    in: RoundedRectangle(cornerRadius: Metrics.radius, style: .continuous))
+                }
+                Text(editor.original.map { DisplayText.clean($0.name) } ?? "新建员工")
+                    .font(.system(size: Metrics.chatTitle, weight: .semibold))
+                    .lineLimit(1).truncationMode(.tail)
+                    .accessibilityIdentifier("staff-editor-title")
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
+            .padding(.leading, Space.l).padding(.trailing, Space.m)
+            .chatTitleBar()
+            .overlay(alignment: .bottom) { Hairline() }
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: Space.m) {
+                        form.disabled(editor.busy || editor.retryAvailable)
+                        feedback
+                    }
+                    .frame(maxWidth: 720, alignment: .leading)
+                    .padding(.horizontal, Space.l).padding(.vertical, Space.m)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .onChange(of: editor.focusTick) { _, _ in
+                    guard let field = editor.focusRequest else { return }
+                    focus = field
+                    proxy.scrollTo(field)
+                }
+            }
+            Hairline()
+            embeddedFooter.padding(.horizontal, Space.l).padding(.vertical, Space.s)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(ChatPalette.surface(.paper, dark: dark))
+    }
+
+    private var embeddedFooter: some View {
+        let saveTitle = editor.retryAvailable ? BotSaveFace.retry : BotSaveFace.save
+        return HStack(spacing: Space.xs) {
+            Spacer()
+            if editor.original == nil {
+                if let onCancel {
+                    Button("取消", action: onCancel)
+                        .buttonStyle(ChatSecondaryButtonStyle())
+                        .disabled(editor.closeDisposition == .blocked)
+                        .accessibilityIdentifier("bot-cancel")
+                }
+            } else {
+                Button("还原") { editor.discardChanges() }
+                    .buttonStyle(ChatSecondaryButtonStyle())
+                    .disabled(!editor.isDirty || editor.busy || editor.retryAvailable)
+                    .accessibilityIdentifier("bot-reset")
+            }
+            if editor.conflict {
+                Button("载入最新") { Task { await editor.loadLatest() } }
+                    .buttonStyle(ChatSecondaryButtonStyle())
+                    .disabled(editor.busy)
+                    .accessibilityIdentifier("bot-reload")
+                    .transition(Motion.insert(.micro))
+            }
+            Button {
+                Task {
+                    if let bot = await editor.save() {
+                        editor.applySaved(bot)
+                        onSave(bot)
+                    }
+                }
+            } label: {
+                BotSaveLabel(title: saveTitle, saving: editor.saving)
+            }
+            .buttonStyle(ChatPrimaryButtonStyle())
+            .disabled(editor.busy)
+            .accessibilityLabel(saveTitle)
+            .accessibilityIdentifier("bot-save")
+        }
+        .frame(maxWidth: 720, alignment: .trailing)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .animation(Motion.animation(.standard), value: editor.conflict)
     }
 
     private var form: some View {

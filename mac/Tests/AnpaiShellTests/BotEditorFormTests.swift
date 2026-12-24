@@ -220,4 +220,24 @@ private func decodedBot(_ value: [String: Any]) throws -> AnpaiAPI.Bot {
         editor.selectAvatarAuto()
         #expect(editor.avatar == "circle" && !editor.isDirty)
     }
+
+    @Test func embeddedStaffEditorDefaultsToWorkerAppliesSavedAndDiscardsChanges() async throws {
+        let transport = BotEditorTransport(writes: [200])
+        let (client, token) = try client(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+
+        let creator = BotEditorModel(client: client, bot: nil, defaultRole: "worker")
+        #expect(creator.role == "worker" && !creator.isDirty)
+
+        let editor = BotEditorModel(client: client, bot: try decodedBot(bot()))
+        editor.name = "临时改名"
+        #expect(editor.isDirty)
+        editor.discardChanges()
+        #expect(!editor.isDirty && editor.name == "主管")
+
+        editor.name = "新名称"
+        let saved = try #require(await editor.save())
+        editor.applySaved(saved)
+        #expect(!editor.isDirty && editor.original?.version == 2 && editor.name == "新名称")
+    }
 }
