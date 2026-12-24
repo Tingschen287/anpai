@@ -1,0 +1,12 @@
+{
+  "id": "dispatch",
+  "name": "Dispatch Policy",
+  "version": "0.1.0",
+  "run": ["python3", "-B", "plugin.py"],
+  "activation": ["startup"],
+  "events": [],
+  "panels": [],
+  "actions": [],
+  "permissions": ["dispatch.advise"],
+  "subscriptions": []
+}

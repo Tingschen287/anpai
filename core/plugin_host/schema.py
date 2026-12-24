@@ -1,4 +1,5 @@
 """Small standard-library validator for the checked-in plugin contracts."""
+from datetime import datetime
 import json
 import math
 import re
@@ -30,10 +31,19 @@ def valid(s, v, root=RPC):
     if isinstance(v, str) and (not s.get('minLength', 0) <= len(v) <= s.get('maxLength', len(v))
                                or not re.search(s.get('pattern', ''), v)):
         return False
+    if isinstance(v, str) and s.get('format') == 'date-time':
+        if v != v.strip():
+            return False
+        try:
+            datetime.fromisoformat(v)
+        except ValueError:
+            return False
     if type(v) in (int, float) and not s.get('minimum', v) <= v <= s.get('maximum', v):
         return False
     if isinstance(v, list):
-        if len(v) < s.get('minItems', 0) or not all(valid(s.get('items', {}), x, root) for x in v):
+        if not s.get('minItems', 0) <= len(v) <= s.get('maxItems', len(v)):
+            return False
+        if not all(valid(s.get('items', {}), x, root) for x in v):
             return False
         if s.get('uniqueItems') and len({json.dumps(x, sort_keys=True) for x in v}) != len(v):
             return False

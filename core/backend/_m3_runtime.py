@@ -43,7 +43,7 @@ KILL_GRACE = 1.0
 CLOSE_TIMEOUT = 5.0
 
 _PLUGIN_RELEASE_FILES = frozenset({
-    'manifest.json', 'mapping.py', 'plugin.py', 'upstream.py', 'synthetic.ndjson',
+    'manifest.json', 'mapping.py', 'policy_adapter.py', 'plugin.py', 'upstream.py', 'synthetic.ndjson',
 })
 
 
@@ -171,7 +171,11 @@ class M3Runtime:
                                     configured_secrets=config.get('secrets', ()),
                                     issued_secrets=backend.issued_redaction_values)
         self.intake.work = self.work
-        self.host = ServicePluginHost(authorize=self.authorize, emit=self.emit, panel=self.panel,
+        policy = config.get('dispatch_policy') or {}
+        env = {'ANPAI_DISPATCH_' + key.upper(): str(policy[key])
+               for key in ('policy_dir', 'policy_repo', 'policy_subdir', 'policy_path') if policy.get(key)}
+        self.host = ServicePluginHost(plugin_env={'dispatch': env},
+                                      authorize=self.authorize, emit=self.emit, panel=self.panel,
                                       project=self.project, gate=self.action_gate.plugin_gate)
         self.bindings = ThreadBindings(self)
         self.plans = ScheduleLedger(backend.store)
@@ -209,6 +213,10 @@ class M3Runtime:
         try:
             access = self.backend.store.get_plugin_access(plugin_id)
             declared = set(access['declared_permissions'] or ())
+            if plugin_id == 'dispatch' and (
+                    (self.config.get('dispatch_policy') or {}).get('enabled') is not True
+                    or 'dispatch.advise' not in declared.intersection(access['grants'])):
+                return Authorization()
             sources = set(self.config.get('plugin_sources', {}).get(plugin_id, ())) - {'graph'}
             if (plugin_id == 'graph' and self.graph_builtin is not None
                     and self.host.connections.get(plugin_id) is self.graph_builtin):
@@ -228,7 +236,7 @@ class M3Runtime:
             raise ValueError('插件根目录必须是非链接目录')
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         bundled = Path(__file__).resolve().parents[2] / 'plugins'
-        graph_root = schedule_root = workspace_root = None
+        dispatch_root = graph_root = schedule_root = workspace_root = None
         if 'plugin_dir' not in self.config and bundled.is_dir():
             for source in bundled.iterdir():
                 if source.is_symlink():
@@ -240,6 +248,12 @@ class M3Runtime:
                         schedule_root = destination.resolve()
                     if source.name == 'graph' and _stage_graph(source, destination):
                         graph_root = destination.resolve()
+                    if source.name == 'dispatch' and all(
+                            not (destination / name).is_symlink() and (destination / name).is_file()
+                            and (source / name).is_file()
+                            and (destination / name).read_bytes() == (source / name).read_bytes()
+                            for name in ('manifest.json', 'plugin.py', 'policy_adapter.py')):
+                        dispatch_root = destination.resolve()
                     if source.name == _WORKSPACE:
                         installed = destination / 'manifest.json'
                         if not installed.is_symlink() and installed.is_file() and installed.read_bytes() == (
@@ -280,6 +294,8 @@ class M3Runtime:
                         self.backend.store.register_principal(principal, 'plugin', 'stdio')
             except StoreError:
                 connection.load_error = True
+            if plugin_id == 'dispatch' and connection.cwd == dispatch_root and not connection.load_error:
+                connection.manifest['run'][0] = sys.executable
             if plugin_id == 'graph':
                 if connection.cwd != graph_root:
                     connection.load_error = True
