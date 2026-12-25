@@ -411,6 +411,62 @@ struct QuotaSnapshotTests {
                         left: 10, stale: false, value: "10%", currentLeft: 10)
     }
 
+    @Test func liveQuotaModelExposesEnabledJWIPCChannelAndAppliesUpdatedLocalConfig() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("anpai-live-channels-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let home = dir.appendingPathComponent("home", isDirectory: true)
+        let core = OfflineQuotaFixture.makeModel(home: home, samples: OfflineQuotaFixture.screenshotSamples())
+        let shell = LiveQuotaModel(core: core)
+        await shell.refresh()
+
+        // Without local-config overlay enabled, legacy configured JWIPC surfaces as channel:new-api.
+        let legacyChannels = shell.floatingChannels
+        #expect(legacyChannels.count == 1)
+        #expect(legacyChannels[0].id == "new-api")
+        #expect(legacyChannels[0].name == "JWIPC")
+        #expect(abs((shell.shellRingSelection("channel:new-api").left ?? 0) - 86) < 0.001)
+
+        // Applying an enabled LocalConfig via SettingsState persists to temp dir and updates floatingChannels.
+        let configURL = dir.appendingPathComponent("local-config.json")
+        let overlay = LocalConfig(
+            enabled: true,
+            rings: [LocalConfig.Ring(id: "opencode-go", channels: ["new-api"])],
+            channels: [
+                LocalConfig.Channel(
+                    id: "new-api",
+                    name: "JWIPC",
+                    type: "new-api",
+                    endpoint: "https://api.example.invalid",
+                    keychainAccount: "jwipc-subscription",
+                    enabled: true,
+                    quotaEnabled: true
+                ),
+                LocalConfig.Channel(
+                    id: "disabled-ch",
+                    name: "停用渠道",
+                    type: "new-api",
+                    endpoint: "https://disabled.example.invalid",
+                    keychainAccount: "disabled-item",
+                    enabled: false,
+                    quotaEnabled: true
+                ),
+            ]
+        )
+        shell.applyConfig(overlay)
+        #expect(shell.floatingChannels.map(\.id) == ["new-api"])
+
+        let state = shell.makeChannelSettingsState(saveURL: configURL, translated: LocalConfig.builtIn)
+        state.select(.channel("new-api"))
+        state.updateDraft { $0.enabled = false }
+        #expect(state.saveDraft())
+        #expect(shell.floatingChannels.isEmpty)
+        let reloaded = LocalConfig.load(from: configURL)
+        #expect(reloaded.channel("new-api")?.enabled == false)
+    }
+
 }
 
 @MainActor

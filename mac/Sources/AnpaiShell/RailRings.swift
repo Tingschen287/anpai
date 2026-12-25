@@ -26,12 +26,17 @@ struct RailQuota: Equatable {
     let number: Int
     let left: Double?
     let stale: Bool
+    let customLabel: String?
+    let customLogoID: String?
 
-    init(id: String, number: Int, left: Double?, available: Bool, stale: Bool) {
+    init(id: String, number: Int, left: Double?, available: Bool, stale: Bool,
+         label: String? = nil, logoID: String? = nil) {
         self.id = id
         self.number = number
         self.left = available && left.map { (0...100).contains($0) } == true ? left : nil
         self.stale = stale
+        self.customLabel = label
+        self.customLogoID = logoID
     }
 
     var currentLeft: Double? { stale ? nil : left }
@@ -42,7 +47,14 @@ struct RailQuota: Equatable {
         return left.map { "\(Int($0.rounded()))%" } ?? "—"
     }
 
-    var label: String { LiangUI.Theme.source(id).name }
+    var label: String {
+        if let customLabel, !customLabel.isEmpty { return customLabel }
+        return LiangUI.Theme.source(id).name
+    }
+
+    var resolvedLogoID: String {
+        customLogoID ?? RailRings.logoID(for: id)
+    }
 
     var accessibilityLabel: String {
         let status = value == "—" ? "暂无数据" : value
@@ -51,6 +63,18 @@ struct RailQuota: Equatable {
     }
 
     @MainActor func open(_ actions: any QuotaRingActions) { actions.toggle(id) }
+}
+
+enum RailRingEntry: Identifiable {
+    case personal(QuotaRow)
+    case channel(ChannelReading)
+
+    var id: String {
+        switch self {
+        case .personal(let row): row.id
+        case .channel(let reading): QuotaRingPreferences.channelRingID(reading.id)
+        }
+    }
 }
 
 struct RailRings: View {
@@ -68,11 +92,26 @@ struct RailRings: View {
         CGFloat(rows) * rowHeight + CGFloat(max(0, rows - 1)) * spacing
     }
 
-    static func logoID(for sourceID: String) -> String {
+    nonisolated static func logoID(for sourceID: String) -> String {
         switch sourceID {
-        case "minimax-code": "minimax"
-        default: sourceID
+        case "minimax-code": return "minimax"
+        case "channel:new-api", "channel:jwipc": return "jwipc"
+        default:
+            if let raw = QuotaRingPreferences.rawChannelID(from: sourceID) {
+                return raw == "new-api" || raw == "jwipc" ? "jwipc" : raw
+            }
+            return sourceID
         }
+    }
+
+    static func logoID(for channel: ChannelReading) -> String {
+        let lowerName = channel.name.lowercased()
+        if channel.id == "new-api" || channel.id == "jwipc"
+            || channel.type == "new-api"
+            || lowerName.contains("jwipc") || channel.name.contains("员工订阅") {
+            return "jwipc"
+        }
+        return channel.id
     }
 
     static func logoSize(for sourceID: String) -> CGFloat {
@@ -83,31 +122,86 @@ struct RailRings: View {
         return Metrics.ring * 0.52
     }
 
-    private var visiblePersonal: [QuotaRow] {
-        guard let ringConfig else { return model.shownPersonal }
-        return ringConfig.orderedPersonal(model.shownPersonal)
+    static func channelDisplayName(_ reading: ChannelReading) -> String {
+        let trimmed = reading.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        return reading.id == "new-api" || reading.id == "jwipc" ? "JWIPC" : reading.id
+    }
+
+    static func channelTooltip(_ reading: ChannelReading, selectedTier: String? = nil) -> String {
+        let name = channelDisplayName(reading)
+        if reading.stale {
+            if let restricted = reading.restrictedStatusText() {
+                return "\(name) · \(restricted)"
+            }
+            return "\(name) · 数据已过期"
+        }
+        if !reading.quotaEnabled {
+            return "\(name) · 未开启渠道额度读取"
+        }
+        let floating = FloatingChannel(reading: reading, selectedTier: selectedTier)
+        if let left = floating.remaining {
+            let finiteTiers = reading.tiers.filter { $0.amount != "不限额" && $0.left.isFinite }
+            let chosen = selectedTier.flatMap { key in
+                finiteTiers.first { FloatingChannel.tierKey($0) == key }
+            } ?? finiteTiers.min { $0.left < $1.left }
+            if let tier = chosen, let amount = tier.amount, !amount.isEmpty {
+                return "\(name) · \(tier.label) \(amount)（\(Int(left.rounded()))%）"
+            }
+            return "\(name) · 剩余 \(Int(left.rounded()))%"
+        }
+        if reading.tiers.contains(where: { $0.amount == "不限额" }) {
+            return "\(name) · 不限额"
+        }
+        return "\(name) · \(reading.status.label)"
+    }
+
+    @MainActor
+    static func visibleEntries(model: any QuotaDataSource, ringConfig: QuotaRingPreferences?) -> [RailRingEntry] {
+        let combined: [RailRingEntry] =
+            model.shownPersonal.map(RailRingEntry.personal)
+            + model.shellFloatingChannels.map(RailRingEntry.channel)
+        guard let ringConfig else { return combined }
+        let visible = combined.filter { ringConfig.isShown($0.id) }
+        let ordered = ringConfig.orderedIDs(visible.map(\.id))
+        var byID: [String: RailRingEntry] = [:]
+        for entry in visible where byID[entry.id] == nil {
+            byID[entry.id] = entry
+        }
+        return ordered.compactMap { byID[$0] }
+    }
+
+    @MainActor
+    static func visibleRingIDs(model: any QuotaDataSource, ringConfig: QuotaRingPreferences?) -> [String] {
+        let entries = visibleEntries(model: model, ringConfig: ringConfig)
+        let showsCompany = model.showsCompany && (ringConfig?.isShown(QuotaRingPreferences.companyID) ?? true)
+        return entries.map(\.id) + (showsCompany ? [QuotaRingPreferences.companyID] : [])
+    }
+
+    private var visibleEntries: [RailRingEntry] {
+        Self.visibleEntries(model: model, ringConfig: ringConfig)
     }
 
     private var showsCompany: Bool {
         guard model.showsCompany else { return false }
         guard let ringConfig else { return true }
-        return !ringConfig.isHidden(QuotaRingPreferences.companyID)
+        return ringConfig.isShown(QuotaRingPreferences.companyID)
     }
 
     var body: some View {
-        let personal = visiblePersonal
+        let entries = visibleEntries
         let showsCompany = showsCompany
-        let visiblePersonal = Self.visibleLimit - (showsCompany ? 1 : 0)
-        let visibleIDs = personal.map(\.id) + (showsCompany ? [QuotaRingPreferences.companyID] : [])
+        let visibleScrollRows = Self.visibleLimit - (showsCompany ? 1 : 0)
+        let visibleIDs = entries.map(\.id) + (showsCompany ? [QuotaRingPreferences.companyID] : [])
         VStack(spacing: Self.spacing) {
-            if personal.count > visiblePersonal {
+            if entries.count > visibleScrollRows {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        rows(personal)
+                        rows(entries)
                             .background { OverlayScrollers(hideVertical: true, hideHorizontal: true).accessibilityHidden(true) }
                     }
                     .scrollIndicators(.never)
-                    .frame(height: Self.height(rows: visiblePersonal))
+                    .frame(height: Self.height(rows: visibleScrollRows))
                     .onChange(of: state.open, initial: true) { _, id in
                         guard let id, id != "company" else { return }
                         proxy.scrollTo(id)
@@ -119,11 +213,11 @@ struct RailRings: View {
                     }
                 }
             } else {
-                rows(personal)
+                rows(entries)
             }
 
             if showsCompany {
-                let quota = RailQuota(id: "company", number: personal.count + 1,
+                let quota = RailQuota(id: "company", number: entries.count + 1,
                                       left: model.companyTightest?.percentRemaining, available: true,
                                       stale: model.companyIsStale)
                 RailRingButton(quota: quota, tooltip: QuotaText.companyHoverText(model),
@@ -137,16 +231,54 @@ struct RailRings: View {
         }
     }
 
-    private func rows(_ personal: [QuotaRow]) -> some View {
-        VStack(spacing: Self.spacing) {
-            ForEach(Array(personal.enumerated()), id: \.element.id) { index, row in
-                let selection = model.shellRingSelection(row.id)
-                let quota = RailQuota(id: row.id, number: index + 1, left: selection.left,
-                                      available: selection.available, stale: selection.stale)
-                RailRingButton(quota: quota, tooltip: QuotaText.hoverText(row: row, plan: model.plan(for: row.id)),
-                               state: state, actions: actions)
-                    .id(row.id)
+    private func rows(_ entries: [RailRingEntry]) -> some View {
+        let selectedTiers = (state as? ShellRingState)?.channelTiers ?? [:]
+        return VStack(spacing: Self.spacing) {
+            ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                switch entry {
+                case .personal(let row):
+                    let selection = model.shellRingSelection(row.id)
+                    let quota = RailQuota(id: row.id, number: index + 1, left: selection.left,
+                                          available: selection.available, stale: selection.stale)
+                    RailRingButton(quota: quota, tooltip: QuotaText.hoverText(row: row, plan: model.plan(for: row.id)),
+                                   state: state, actions: actions)
+                        .id(row.id)
+                case .channel(let reading):
+                    let ringID = QuotaRingPreferences.channelRingID(reading.id)
+                    let selectedTier = selectedTiers[reading.id]
+                    let selection = model.shellRingSelection(ringID, selectedChannelTier: selectedTier)
+                    let quota = RailQuota(id: ringID, number: index + 1, left: selection.left,
+                                          available: selection.available, stale: selection.stale,
+                                          label: Self.channelDisplayName(reading),
+                                          logoID: Self.logoID(for: reading))
+                    RailRingButton(quota: quota, tooltip: Self.channelTooltip(reading, selectedTier: selectedTier),
+                                   state: state, actions: actions)
+                        .id(ringID)
+                }
             }
+        }
+    }
+}
+
+/// Renders a known LiangUI logo or falls back to a crisp first-character badge for unknown custom channels.
+struct ShellRingLogoView: View {
+    let logoID: String
+    let label: String
+    let size: CGFloat
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        if LiangUI.Logos.image(for: logoID, dark: scheme == .dark) != nil {
+            SourceLogo(id: logoID, size: size)
+        } else if !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+            let badge = String(trimmed.prefix(1)).uppercased()
+            Text(badge)
+                .font(.system(size: size * 0.72, weight: .bold))
+                .foregroundStyle(LiangUI.Theme.source(logoID).color)
+                .frame(width: size, height: size)
+        } else {
+            SourceLogo(id: logoID, size: size)
         }
     }
 }
@@ -166,7 +298,8 @@ private struct RailRingButton: View {
     }
 
     private var ring: some View {
-        ZStack {
+        let resolvedLogo = quota.resolvedLogoID
+        return ZStack {
             Circle().strokeBorder(ChatPalette.edge(scheme == .dark), lineWidth: Metrics.ringStroke)
                 .opacity(quota.stale ? 0 : 1)
             Circle().strokeBorder(valueColor, style: StrokeStyle(lineWidth: Metrics.ringStroke, dash: [2, 2]))
@@ -177,7 +310,8 @@ private struct RailRingButton: View {
                 .padding(Metrics.ringStroke / 2)
                 .animation(Motion.animation(.standard), value: quota.progress)
                 .opacity(quota.stale ? 0 : 1)
-            SourceLogo(id: RailRings.logoID(for: quota.id), size: RailRings.logoSize(for: quota.id))
+            ShellRingLogoView(logoID: resolvedLogo, label: quota.label,
+                              size: RailRings.logoSize(for: resolvedLogo))
                 .opacity(quota.stale ? 0.5 : 1)
         }
         .frame(width: Metrics.ring, height: Metrics.ring)

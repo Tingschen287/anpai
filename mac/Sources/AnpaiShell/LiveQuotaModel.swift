@@ -14,8 +14,10 @@ private final class RefreshLoop {
 /// Refresh, account attribution, snapshots, and history remain in LiangCore.
 @MainActor
 @Observable
-public final class LiveQuotaModel: QuotaDataSource {
-    private let core: QuotaModel
+public final class LiveQuotaModel: ShellChannelDataSource {
+    private var core: QuotaModel
+    private var configOverride: LocalConfig?
+    private let persistentSnapshotURL: URL?
     private let refreshInterval: Duration
     /// Waits out the refresh interval. Tests substitute a pause they release themselves.
     private let pause: @Sendable (Duration) async throws -> Void
@@ -23,14 +25,16 @@ public final class LiveQuotaModel: QuotaDataSource {
     private let launch: (@escaping @MainActor () async -> Void) -> Task<Void, Never>
 
     public convenience init(core: QuotaModel, refreshInterval: Duration = .seconds(180)) {
-        self.init(core: core, refreshInterval: refreshInterval, pause: { try await Task.sleep(for: $0) },
+        self.init(core: core, persistentSnapshotURL: nil, refreshInterval: refreshInterval,
+                  pause: { try await Task.sleep(for: $0) },
                   launch: { operation in Task { await operation() } })
     }
 
-    init(core: QuotaModel, refreshInterval: Duration,
+    init(core: QuotaModel, persistentSnapshotURL: URL? = nil, refreshInterval: Duration,
          pause: @escaping @Sendable (Duration) async throws -> Void,
          launch: @escaping (@escaping @MainActor () async -> Void) -> Task<Void, Never>) {
         self.core = core
+        self.persistentSnapshotURL = persistentSnapshotURL
         self.refreshInterval = refreshInterval
         self.pause = pause
         self.launch = launch
@@ -39,7 +43,11 @@ public final class LiveQuotaModel: QuotaDataSource {
     public convenience init() {
         let configuredURL = Self.snapshotURL(in: FileManager.default.homeDirectoryForCurrentUser)
         let snapshotURL = Self.resolvedSnapshotURL(for: configuredURL)
-        self.init(core: QuotaModel(snapshots: LastSuccessfulSnapshots(url: snapshotURL)))
+        self.init(core: QuotaModel(snapshots: LastSuccessfulSnapshots(url: snapshotURL)),
+                  persistentSnapshotURL: snapshotURL,
+                  refreshInterval: .seconds(180),
+                  pause: { try await Task.sleep(for: $0) },
+                  launch: { operation in Task { await operation() } })
     }
 
     static func snapshotURL(in home: URL) -> URL {
@@ -140,7 +148,8 @@ public final class LiveQuotaModel: QuotaDataSource {
         }
     }
 
-    private var config: LocalConfig { core.config }
+    public var localConfig: LocalConfig { configOverride ?? core.config }
+    private var config: LocalConfig { localConfig }
     private var openCodePlanRow: QuotaRow? { rows.first { $0.id == QuotaModel.openCodePlan } }
 
     public var rows: [QuotaRow] { core.rows }
@@ -166,6 +175,57 @@ public final class LiveQuotaModel: QuotaDataSource {
         companyRows.compactMap(\.tightest).min { $0.percentRemaining < $1.percentRemaining }
     }
 
+    /// Active, non-isolated independent channels (e.g. `new-api` = JWIPC), aligned with Liang v0.9.0.
+    public var floatingChannels: [ChannelReading] {
+        let sharedID = CLIAdapterCatalog.newAPI.channelID
+        if !config.enabled {
+            guard let plan = QuotaPlan.configuredJWIPC(openCodePlanRow, at: quotaDisplayTime) else { return [] }
+            return [ChannelReading(legacyJWIPC: plan, id: sharedID,
+                                   binds: CLIAdapterCatalog.displayers(of: sharedID))]
+        }
+
+        let readings = config.rings.flatMap { unfilteredChannelReadings(for: $0.id) }
+        var seen = Set<String>()
+        return config.channels.compactMap { channel in
+            guard channel.enabled, seen.insert(channel.id).inserted,
+                  !config.isolated.contains(where: {
+                      $0.id == channel.id && ($0.kind == nil || $0.kind == .channel)
+                  }),
+                  !(config.hides(QuotaModel.openCodePlan) && channel.translated) else { return nil }
+
+            let binds = ChannelBoard.binders(of: channel.id, config: config)
+            if var reading = readings.first(where: { $0.id == channel.id }) {
+                reading.binds = binds
+                return reading
+            }
+            if let fact = core.channelFacts[channel.id] {
+                return ChannelReading(
+                    id: channel.id, name: channel.name, type: channel.type,
+                    status: fact.status, enabled: true,
+                    quotaEnabled: channel.quotaEnabled, usageEnabled: channel.usageEnabled,
+                    tiers: channel.quotaEnabled ? fact.tiers : [],
+                    stale: channel.quotaEnabled ? fact.stale : false,
+                    lastSuccess: fact.lastSuccess, detail: fact.detail, note: fact.note,
+                    bill: channel.usageEnabled ? fact.bill : nil,
+                    binds: binds, failure: fact.failure, restriction: fact.restriction,
+                    hasSnapshot: fact.hasSnapshot
+                )
+            }
+            if channel.quotaEnabled, let plan = core.channelPlan(for: channel.id, at: quotaDisplayTime) {
+                var reading = ChannelReading(legacyJWIPC: plan, id: channel.id, binds: binds)
+                let trimmed = channel.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { reading.name = trimmed }
+                reading.type = channel.type
+                reading.quotaEnabled = channel.quotaEnabled
+                reading.usageEnabled = channel.usageEnabled
+                return reading
+            }
+            return ChannelReading(id: channel.id, name: channel.name, type: channel.type,
+                                  status: .pending, quotaEnabled: channel.quotaEnabled,
+                                  usageEnabled: channel.usageEnabled, binds: binds)
+        }
+    }
+
     public var tightest: UsageQuota? { summaryQuota?.quota }
     public var tightestRow: QuotaRow? { summaryQuota?.row }
 
@@ -187,6 +247,68 @@ public final class LiveQuotaModel: QuotaDataSource {
 
     public func refresh() async { await core.refresh() }
     public func showYear() async { await core.showYear() }
+
+    public func applyConfig(_ updated: LocalConfig) {
+        configOverride = updated
+        guard let snapshotURL = persistentSnapshotURL else { return }
+        core = QuotaModel(snapshots: .init(url: snapshotURL), config: updated)
+        Task { @MainActor [weak self] in
+            await self?.refresh()
+        }
+    }
+
+    public func makeChannelSettingsState(saveURL: URL? = LocalConfig.defaultURL) -> SettingsState {
+        makeChannelSettingsState(saveURL: saveURL, translated: nil)
+    }
+
+    public func makeChannelSettingsState(saveURL: URL?, translated: LocalConfig?) -> SettingsState {
+        let current = localConfig
+        let seed: LocalConfig
+        if current.enabled {
+            seed = current
+        } else if let translated {
+            seed = SettingsState.editingConfig(current, translated: translated)
+        } else if saveURL != nil {
+            seed = SettingsState.editingConfig(current, translated: LocalConfig.translate())
+        } else {
+            seed = current
+        }
+        let catalog = SettingsState.defaultCLIInfo(rows: rows)
+        var readings: [String: [ChannelReading]] = [:]
+        var official: [String: [String]] = [:]
+        for cli in catalog {
+            readings[cli.id] = unfilteredChannelReadings(for: cli.id)
+            if readings[cli.id]?.isEmpty == true,
+               CLIAdapterCatalog.displayers(of: CLIAdapterCatalog.newAPI.channelID).contains(cli.id),
+               let channel = seed.channel(CLIAdapterCatalog.newAPI.channelID), channel.enabled,
+               !seed.isolated.contains(where: { $0.id == channel.id && ($0.kind == nil || $0.kind == .channel) }),
+               let plan = QuotaPlan.configuredJWIPC(openCodePlanRow, at: quotaDisplayTime), !plan.quotas.isEmpty {
+                let tiers = plan.quotas.map { quota in
+                    ChannelTier(label: quota.compactTitle ?? Format.quotaLabel(quota), left: quota.percentRemaining,
+                                planKey: PlanTierSelection.key(of: quota), scope: quota.jwipcScope)
+                }
+                readings[cli.id] = [ChannelReading(id: channel.id, name: channel.name,
+                                                   status: plan.isStale ? .failed : .ok,
+                                                   tiers: tiers, stale: plan.isStale, lastSuccess: plan.capturedAt,
+                                                   failure: plan.refreshFailure, restriction: plan.restriction,
+                                                   hasSnapshot: plan.hasSnapshot)]
+            }
+            if let row = rows.first(where: { $0.id == cli.id }) {
+                official[cli.id] = QuotaText.quotas(of: row).map(Format.quotaLabel)
+            }
+        }
+        let initialSelection: SettingsState.Selection = seed.channels.first.map { .channel($0.id) }
+            ?? seed.isolated.first(where: { $0.kind == nil || $0.kind == .channel }).map { .channel($0.id) }
+            ?? .newChannel
+        let state = SettingsState(config: seed, selection: initialSelection, cliCatalog: catalog,
+                                  readings: readings, officialQuotaLabels: official,
+                                  saveURL: saveURL, persistChanges: saveURL != nil,
+                                  now: { [weak self] in self?.quotaDisplayTime ?? Date() })
+        state.onSaved = { [weak self] updated in
+            self?.applyConfig(updated)
+        }
+        return state
+    }
 
     public func plan(for id: String) -> QuotaPlan? {
         if id == QuotaModel.minimaxId {
@@ -245,8 +367,12 @@ public final class LiveQuotaModel: QuotaDataSource {
         return records.map(\.model)
     }
 
+    public func unfilteredChannelReadings(for id: String) -> [ChannelReading] {
+        ChannelBoard.readings(for: id, config: config, facts: core.channelFacts)
+    }
+
     public func channelReadings(for id: String) -> [ChannelReading] {
-        let readings = ChannelBoard.readings(for: id, config: config, facts: core.channelFacts)
+        let readings = unfilteredChannelReadings(for: id)
         guard config.enabled, !readings.isEmpty,
               CLIAdapterCatalog.displayers(of: CLIAdapterCatalog.newAPI.channelID).contains(id) else {
             return readings
@@ -285,6 +411,8 @@ public final class LiveQuotaModel: QuotaDataSource {
             candidates.append((source, quota))
         }
         for id in CLIAdapterCatalog.displayers(of: CLIAdapterCatalog.newAPI.channelID) {
+            if id == QuotaModel.mcodeId, !rows.contains(where: { $0.id == id }),
+               config.ring(id) == nil { continue }
             let readings = channelReadings(for: id)
             if readings.count >= 2 {
                 for reading in readings where reading.enabled && reading.quotaEnabled
