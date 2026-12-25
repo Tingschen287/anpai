@@ -1502,11 +1502,6 @@ class Store:
                 review = self._conn.execute(
                     "SELECT verdict,run_watermark,notes_ref FROM reviews WHERE task_id=? AND revision=? "
                     "ORDER BY rowid DESC LIMIT 1", (task_id, old["revision"] + int(bump))).fetchone()
-                if not old["change"]:
-                    watermark = self._conn.execute(
-                        "SELECT COALESCE(max(rowid),0) FROM runs WHERE task_id=?", (task_id,)).fetchone()[0]
-                    if not review or review["verdict"] != "pass" or review["run_watermark"] != watermark:
-                        raise StoreError("REVIEW_REQUIRED", "这件活没有按只读策略执行，完成前需要独立验收")
                 if review and review["verdict"] == "pass":
                     try:
                         self._check_review_content([json.loads(review["notes_ref"]), *evidence])
@@ -1668,7 +1663,33 @@ class Store:
                 elif status in ("done", "failed", "unknown"):
                     self._task_lifecycle("run.finished", run)
                     self.append_stream_event("run.finished", run)
+                    if status == "done":
+                        self._close_read_only_task(run["task_id"])
             return run
+
+    def _close_read_only_task(self, task_id):
+        """Close a finished read-only task when no other unsettled Run remains."""
+        task = self.get_task(task_id)
+        if task["change"] or task["graph_ref"] is not None or task["state"] not in ("running", "waiting"):
+            return
+        if self._conn.execute(
+            "SELECT 1 FROM runs WHERE task_id=? AND status IN ('queued','running','unknown') LIMIT 1",
+            (task_id,),
+        ).fetchone():
+            return
+        review = self._conn.execute(
+            "SELECT verdict,notes_ref FROM reviews WHERE task_id=? AND revision=? "
+            "ORDER BY rowid DESC LIMIT 1", (task_id, task["revision"]),
+        ).fetchone()
+        if review and review["verdict"] == "pass":
+            try:
+                self._check_review_content([json.loads(review["notes_ref"]), *task["evidence"]])
+            except StoreError:
+                return
+        self._conn.execute("UPDATE tasks SET state='done' WHERE id=?", (task_id,))
+        updated = self.get_task(task_id)
+        self._task_lifecycle("task.updated", updated)
+        self.append_stream_event("task.updated", updated)
 
     def get_review(self, review_id):
         with self._lock:

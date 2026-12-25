@@ -450,13 +450,9 @@ class M2Acceptance(Case):
                   {'If-Match': f'"{task["revision"]}"'})
         lookup = running_task(change=False)
         self.wait_run(self.dispatch_run(lookup, worker, worker_session()))
-        denied = self.http('PATCH', '/v1/tasks/' + lookup['id'], {'state': 'done'}, 422,
-                           {'If-Match': f'"{lookup["revision"]}"'})
-        self.assertEqual(denied['error']['code'], 'REVIEW_REQUIRED')
-        self.http('POST', '/v1/reviews', {**review, 'task_id': lookup['id'],
-                  'revision': lookup['revision']}, 201, headers)
-        self.http('PATCH', '/v1/tasks/' + lookup['id'], {'state': 'done'}, 200,
-                  {'If-Match': f'"{lookup["revision"]}"'})
+        closed = self.http('GET', '/v1/tasks/' + lookup['id'])
+        self.assertEqual((closed['state'], closed['revision']), ('done', lookup['revision']))
+        self.assertEqual(self.http('GET', '/v1/tasks/' + lookup['id'] + '/reviews')['items'], [])
         self.control('fault', scenario='hold_run', status='queued')
         for round_no in range(40):
             with self.subTest(concurrent_round=round_no):

@@ -15,6 +15,7 @@ class ConnectorSupervisorTests(unittest.TestCase):
             self.assertTrue(item['mapping'])
         self.assertEqual(configured['capabilities'].keys(), MAX_OPERATIONS.keys())
         self.assertEqual(configured['tools']['status'], 'get_status')
+        self.assertEqual(configured['tools']['task_close'], 'patch_tasks_id')
 
     def test_configuration_cannot_enable_an_execution_operation(self):
         config = ('{"version":1,"capabilities":{"task":["post_v1_content"]},'

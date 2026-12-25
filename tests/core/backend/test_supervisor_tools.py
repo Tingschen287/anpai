@@ -18,7 +18,7 @@ class SupervisorToolTests(TaskFixture):
         self.lead = self.bot('lead', kind='supervisor')
         self.session_row, self.headers = self.session(self.lead)
         self.worker = self.bot('worker')
-        self.bot('reviewer', kind='reviewer')
+        self.reviewer = self.bot('reviewer', kind='reviewer')
         self.bot('code-hard', kind='code-hard')
 
     def tool(self, body, headers=None):
@@ -89,12 +89,14 @@ class SupervisorToolTests(TaskFixture):
         self.running_turn()
         self.running_turn(other_session)
 
-        for headers, task_id, status, verdict in ((self.headers, 'task-a', 'succeeded', 'pass'),
-                                                  (other_headers, 'task-b', 'running', 'pending')):
+        for headers, task_id, task_state, status, verdict in (
+                (self.headers, 'task-a', 'done', 'succeeded', 'pass'),
+                (other_headers, 'task-b', 'running', 'running', 'pending')):
             with self.subTest(task_id=task_id):
                 _, body = self.tool({'tool': 'status'}, headers)
                 self.assertEqual(body['active_runs'], [{
-                    'task_id': task_id, 'task_title': task_id, 'task_state': 'running', 'run_id': 'run-' + task_id,
+                    'task_id': task_id, 'task_title': task_id, 'task_state': task_state,
+                    'run_id': 'run-' + task_id,
                     'executor_bot_id': self.worker['id'], 'executor_name': self.worker['name'],
                     'status': status, 'verdict': verdict, 'session_id': worker_session['id'],
                 }])
@@ -252,6 +254,77 @@ class SupervisorToolTests(TaskFixture):
                          (self.lead['id'], True, 'session:' + self.session_row['id']))
         decision = self.tool({'tool': 'ask', 'input': {'context': 'q', 'options': ['甲', '乙'], 'recommend': '甲'}})[1]
         self.assertEqual((decision['state'], decision['recommend']), ('open', '甲'))
+
+    def close_task(self, task, state, headers=None):
+        return self.tool({'tool': 'task_close', 'task_id': task['id'],
+                          'input': {'task_revision': task['revision'], 'state': state}}, headers=headers)
+
+    def test_task_close_closes_own_read_only_and_reviewed_write_tasks(self):
+        read_only = self.patch_task(self.task(self.lead, change=False), {'state': 'running'})
+        closed = self.close_task(read_only, 'done')[1]
+        self.assertEqual((closed['state'], closed['revision']), ('done', read_only['revision']))
+
+        write = self.patch_task(self.task(self.lead, change=True), {'state': 'running'})
+        self.refusal(422, 'REVIEW_REQUIRED', {
+            'tool': 'task_close', 'task_id': write['id'],
+            'input': {'task_revision': write['revision'], 'state': 'done'}})
+        (_, reviewer_headers) = self.session(self.reviewer)
+        self.review(write, reviewer_headers)
+        headers = {'X-Anpai-Session': self.headers['X-Anpai-Session'],
+                   'Idempotency-Key': uuid.uuid4().hex}
+        original = dict(headers)
+        status, body = self.backend.handle(
+            'post_supervisor_tool', {}, {},
+            {'tool': 'task_close', 'task_id': write['id'],
+             'input': {'task_revision': write['revision'], 'state': 'done'}}, headers)
+        self.assertEqual((status, body['state']), (200, 'done'))
+        self.assertEqual(headers, original)
+
+        droppable = self.patch_task(self.task(self.lead, change=False), {'state': 'running'})
+        self.assertEqual(self.close_task(droppable, 'dropped')[1]['state'], 'dropped')
+
+    def test_task_close_cannot_close_another_supervisors_task(self):
+        other = self.bot('other lead', kind='supervisor')
+        self.session(other)
+        task = self.patch_task(self.task(other, change=False), {'state': 'running'})
+        self.refusal(403, 'FORBIDDEN', {
+            'tool': 'task_close', 'task_id': task['id'],
+            'input': {'task_revision': task['revision'], 'state': 'done'}})
+
+    def test_task_close_refuses_to_drop_task_with_active_run(self):
+        task = self.patch_task(self.task(self.lead, change=False), {'state': 'running'})
+        worker_session, _ = self.session(self.worker)
+        self.store.create_run('active-task-close', self.run_input(task, worker_session), status='running')
+        self.refusal(409, 'TURN_STOP_UNCONFIRMED', {
+            'tool': 'task_close', 'task_id': task['id'],
+            'input': {'task_revision': task['revision'], 'state': 'dropped'}})
+
+    def test_task_close_names_invalid_fields_without_echoing_values(self):
+        task = self.patch_task(self.task(self.lead, change=False), {'state': 'running'})
+        revision = task['revision']
+        cases = [
+            ({'tool': 'task_close', 'task_id': task['id'],
+              'input': {'task_revision': revision, 'state': 'running'}},
+             'state 取值无效，应为以下之一："done"、"dropped"。'),
+            ({'tool': 'task_close', 'task_id': task['id'],
+              'input': {'task_revision': revision, 'state': 'done', 'evidence': []}},
+             '含未定义的字段，只允许：task_revision、state。'),
+            ({'tool': 'task_close', 'task_id': task['id'],
+              'input': {'task_revision': 0, 'state': 'done'}},
+             'task_revision 应为不小于 1 的整数。'),
+            ({'tool': 'task_close', 'task_id': task['id'], 'input': {'state': 'done'}},
+             '缺少必填字段：task_revision。'),
+            ({'tool': 'task_close', 'input': {'task_revision': revision, 'state': 'done'}},
+             '顶层 task_id 必须是不含斜杠的非空字符串。'),
+            ({'tool': 'task_close', 'task_id': 'a/b',
+              'input': {'task_revision': revision, 'state': 'done'}},
+             '顶层 task_id 必须是不含斜杠的非空字符串。'),
+        ]
+        for body, expected in cases:
+            with self.subTest(body=body):
+                message = self.refusal(400, 'INVALID_REQUEST', body)
+                self.assertEqual(message, expected)
+                self.assertNotIn('SECRET', message)
 
 
 if __name__ == '__main__':
