@@ -32,6 +32,7 @@ public final class ShellPreferences {
     public var route: ShellRoute { didSet { saveCodable(route, "route") } }
     public var contextVisible: Bool? { didSet { saveFlag(contextVisible, "contextVisible") } }
     public var quotaNumbers: Bool { didSet { saveFlag(quotaNumbers, "quotaNumbers") } }
+    public var quotaRingOrder: [String] { didSet { saveStrings(quotaRingOrder, "quotaRingOrder") } }
     /// Where an uploaded logo is copied. The app uses its support folder.
     /// Tests point this at a temporary directory.
     public var logoDirectory: URL?
@@ -49,6 +50,7 @@ public final class ShellPreferences {
         route = saved.restoredForConversation
         contextVisible = defaults?.object(forKey: "contextVisible") as? Bool
         quotaNumbers = defaults?.bool(forKey: "quotaNumbers") ?? false
+        quotaRingOrder = defaults?.stringArray(forKey: "quotaRingOrder") ?? []
         if route != saved { saveCodable(route, "route") }
     }
 
@@ -82,6 +84,13 @@ public final class ShellPreferences {
 
     private func saveText(_ value: String?, _ key: String) { defaults?.set(value, forKey: key) }
     private func saveFlag(_ value: Bool?, _ key: String) { defaults?.set(value, forKey: key) }
+    private func saveStrings(_ value: [String], _ key: String) {
+        if value.isEmpty {
+            defaults?.removeObject(forKey: key)
+        } else {
+            defaults?.set(value, forKey: key)
+        }
+    }
     private func saveCodable<T: Encodable>(_ value: T, _ key: String) {
         defaults?.set(try? JSONEncoder().encode(value), forKey: key)
     }
