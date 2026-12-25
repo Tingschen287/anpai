@@ -66,6 +66,22 @@ def fake_main():
     if mode == "die":
         os.kill(os.getpid(), signal.SIGKILL)
 
+    if mode == "local_command_result":
+        emit({"event": "command_result", "conversation_id": "",
+              "command_result": {"output": "本地命令输出"}})
+        emit({"event": "result", "result": {
+            "conversation_id": "", "status": "SUCCESS", "response": "本地命令输出",
+        }})
+        sys.exit(0)
+    if mode == "local_command_response_only":
+        emit({"event": "result", "result": {
+            "conversation_id": "", "status": "SUCCESS", "response": "仅回执本地命令",
+        }})
+        sys.exit(0)
+    if mode == "result_missing_native":
+        emit({"event": "result", "result": {"status": "SUCCESS", "response": "无会话ID"}})
+        sys.exit(0)
+
     emit({"event": "init", "conversation_id": native, "model": "gemini-4-neon-high"})
 
     if mode == "invalid_json":
@@ -103,6 +119,31 @@ def fake_main():
         sys.exit(0)
     if mode == "response_fallback":
         finish(status="SUCCESS", usage={"input_tokens": 20, "output_tokens": 5}, extra={"response": "仅结果文本"})
+        sys.exit(0)
+    if mode == "tool_step_lifecycle":
+        # Two ACTIVE frames + one DONE frame for step_index=3 without id/call_id.
+        emit({"event": "step_update", "step_update": {
+            "step_index": 3, "step_type": "tool", "state": "ACTIVE",
+            "tool_info": {"name": "read_file", "arguments": {"path": "README.md"}},
+        }})
+        emit({"event": "step_update", "step_update": {
+            "step_index": 3, "step_type": "tool", "state": "ACTIVE",
+            "tool_info": {"name": "read_file", "arguments": {"path": "README.md"}},
+        }})
+        emit({"event": "step_update", "step_update": {
+            "step_index": 3, "step_type": "tool", "state": "DONE",
+            "tool_info": {"name": "read_file", "status": "completed", "output": "readme-body"},
+        }})
+        # Second tool step denied on DONE.
+        emit({"event": "step_update", "step_update": {
+            "step_index": 4, "step_type": "tool", "state": "ACTIVE",
+            "tool_info": {"name": "write_file", "arguments": {"path": "x.txt"}},
+        }})
+        emit({"event": "step_update", "step_update": {
+            "step_index": 4, "step_type": "tool", "state": "DONE",
+            "tool_info": {"name": "write_file", "status": "denied", "output": "permission denied"},
+        }})
+        finish(status="SUCCESS", usage={"input_tokens": 30, "output_tokens": 10}, extra={"response": "完成"})
         sys.exit(0)
     if mode == "assistant_blocks":
         emit({"event": "step_update", "step_update": {"delta": {"type": "thinking_delta", "text": "内部思考"}}})
@@ -330,6 +371,63 @@ class AgyConnectorTests(unittest.TestCase):
         _, outputs2 = self.collect(turn2)
         self.assertEqual(turn2.state, "succeeded")
         self.assertEqual("".join(o["chunk"] for o in outputs2), "仅结果文本")
+
+    def test_tool_step_update_correlates_active_and_done_by_step_index(self):
+        turn = self.send(mode="tool_step_lifecycle")
+        events, outputs = self.collect(turn)
+        self.assertEqual(turn.state, "succeeded")
+        self.assertEqual("".join(o["chunk"] for o in outputs), "完成")
+
+        turn_events = [e["data"] for e in events if e["type"] == "session.turn_event"]
+        kinds = [e["kind"] for e in turn_events]
+        self.assertEqual(kinds, ["tool_call", "tool_result", "tool_call", "tool_result", "usage", "done"])
+
+        call1, res1, call2, res2 = (e["payload"] for e in turn_events[:4])
+        self.assertEqual(call1["id"], "step-3")
+        self.assertEqual(call1["name"], "read_file")
+        self.assertEqual(res1["id"], "step-3")
+        self.assertEqual(res1["tool_use_id"], "step-3")
+        self.assertEqual(res1["content"], "readme-body")
+        self.assertNotIn("is_error", res1)
+
+        self.assertEqual(call2["id"], "step-4")
+        self.assertEqual(call2["name"], "write_file")
+        self.assertEqual(res2["id"], "step-4")
+        self.assertEqual(res2["content"], "permission denied")
+        self.assertIs(res2["is_error"], True)
+
+        done = turn_events[-1]["payload"]
+        self.assertEqual(done["permission_denials"], [{"tool_name": "write_file"}])
+
+    def test_local_command_result_and_empty_conversation_id_finish_without_binding(self):
+        for mode, expected_text in (
+            ("local_command_result", "本地命令输出"),
+            ("local_command_response_only", "仅回执本地命令"),
+        ):
+            with self.subTest(mode=mode):
+                gate = LeaseGate(self.authority)
+                cli = AgyConnector(gate, command=self.cli.command, model="gemini-4-neon-high",
+                                   turn_timeout=3, cancel_timeout=0.5)
+                session = cli.start("s-" + mode, self.tmp.name, **self.lease())
+                turn = cli.send(session, "t-" + mode, json.dumps({"mode": mode}), **self.lease())
+                self.turns.append(turn)
+                events, outputs = self.collect(turn)
+                self.assertEqual((turn.state, session.state), ("succeeded", "idle"))
+                self.assertEqual("".join(o["chunk"] for o in outputs), expected_text)
+                self.assertIsNone(session.native_id)
+                self.assertEqual(gate.native_resources, {})
+                self.assertEqual(events[-1]["data"]["kind"], "done")
+
+        # A non-command result missing conversation_id still fails closed.
+        gate = LeaseGate(self.authority)
+        cli = AgyConnector(gate, command=self.cli.command, model="gemini-4-neon-high",
+                           turn_timeout=3, cancel_timeout=0.5)
+        session = cli.start("s-missing-native", self.tmp.name, **self.lease())
+        turn = cli.send(session, "t-missing-native", json.dumps({"mode": "result_missing_native"}), **self.lease())
+        self.turns.append(turn)
+        events, _ = self.collect(turn)
+        self.assertEqual((turn.state, session.state), ("unknown", "unknown"))
+        self.assertEqual(events[-1]["data"]["payload"]["code"], "invalid_stream")
 
     def test_effort_omits_default_and_passes_explicit_values(self):
         for effort in ("low", "medium", "high", "xhigh", "max"):

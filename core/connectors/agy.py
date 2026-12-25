@@ -26,6 +26,9 @@ BYPASS = ("--dangerously-skip-permissions", "--yolo", "--full-auto")
 _SUCCESS_STATUSES = frozenset({"SUCCESS", "OK", "COMPLETED"})
 _FAILURE_STATUSES = frozenset({"ERROR", "FAILED", "CANCELLED", "INTERRUPTED", "TIMEOUT", "DENIED"})
 _IGNORED_TEXT_DELTAS = frozenset({"thinking", "thinking_delta", "reasoning", "thought"})
+_TOOL_DONE_STATES = frozenset({"DONE", "COMPLETED", "ERROR", "FAILED", "DENIED", "DECLINED", "CANCELLED"})
+_TOOL_FAILURE_STATUSES = frozenset({"failed", "error", "declined", "denied", "permission_denied", "rejected", "cancelled"})
+_TOOL_DENIED_STATUSES = frozenset({"declined", "denied", "permission_denied", "rejected"})
 
 
 class AgyConnector(ProcessLifecycle, IdleTimeout):
@@ -232,6 +235,22 @@ class AgyConnector(ProcessLifecycle, IdleTimeout):
         if streamed:
             seen["streamed"] = True
 
+    @staticmethod
+    def _tool_step_id(step, tool_info):
+        for candidate in (
+            tool_info.get("id"),
+            tool_info.get("call_id"),
+            tool_info.get("tool_use_id"),
+            step.get("id"),
+            step.get("call_id"),
+        ):
+            if isinstance(candidate, str) and candidate:
+                return candidate
+        idx = step.get("step_index")
+        if idx is not None and type(idx) is not bool:
+            return f"step-{idx}"
+        return None
+
     def _emit_tool_call(self, turn, payload, seen):
         if not isinstance(payload, dict):
             raise ValueError("invalid tool call")
@@ -246,12 +265,51 @@ class AgyConnector(ProcessLifecycle, IdleTimeout):
         if not isinstance(payload, dict):
             raise ValueError("invalid tool result")
         data = dict(payload)
+        tool_id = data.get("id") or data.get("call_id") or data.get("tool_use_id")
+        if isinstance(tool_id, str) and tool_id:
+            if tool_id in seen["tool_results"]:
+                return
+            seen["tool_results"].add(tool_id)
+        if "content" not in data and "output" in data and data["output"] is not None:
+            data["content"] = data["output"]
         status = data.get("status")
-        if (isinstance(status, str) and status.lower() in ("failed", "error", "declined", "denied")) or data.get("error"):
+        status_lower = status.lower() if isinstance(status, str) else ""
+        err = data.get("error")
+        err_code = err.get("code").lower() if isinstance(err, dict) and isinstance(err.get("code"), str) else ""
+        denied = (
+            status_lower in _TOOL_DENIED_STATUSES
+            or err_code in _TOOL_DENIED_STATUSES
+            or data.get("permission_denied") is True
+            or data.get("denied") is True
+        )
+        if status_lower in _TOOL_FAILURE_STATUSES or bool(err) or denied:
             data["is_error"] = True
         self._emit(turn, "tool_result", data)
-        if isinstance(status, str) and status.lower() in ("declined", "denied"):
+        if denied:
             seen["denials"].append(dict(tool_name=data.get("name") or data.get("tool_name") or "tool"))
+
+    def _handle_tool_step(self, turn, step, seen):
+        tool_info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+        tool_id = self._tool_step_id(step, tool_info)
+        state = step.get("state")
+        state_upper = state.upper() if isinstance(state, str) else ""
+        if state_upper in _TOOL_DONE_STATES:
+            if tool_id is not None and tool_id not in seen["tools"]:
+                call_payload = {k: v for k, v in tool_info.items() if k != "output"}
+                call_payload.setdefault("id", tool_id)
+                self._emit_tool_call(turn, call_payload, seen)
+            result_payload = dict(tool_info)
+            if tool_id is not None:
+                result_payload.setdefault("id", tool_id)
+                result_payload.setdefault("tool_use_id", tool_id)
+            if state_upper in ("ERROR", "FAILED", "DENIED", "DECLINED", "CANCELLED") and not result_payload.get("status"):
+                result_payload["status"] = state_upper.lower()
+            self._emit_tool_result(turn, result_payload, seen)
+        else:
+            call_payload = dict(tool_info)
+            if tool_id is not None:
+                call_payload.setdefault("id", tool_id)
+            self._emit_tool_call(turn, call_payload, seen)
 
     def _finish(self, turn, failed, seen, message=None):
         state = ("interrupted" if failed else "unknown") if turn.cancel_at else (
@@ -298,12 +356,25 @@ class AgyConnector(ProcessLifecycle, IdleTimeout):
         elif isinstance(raw.get("init"), dict) and raw["init"].get("conversation_id") is not None:
             native = raw["init"]["conversation_id"]
         if native is not None:
-            self._native(turn, native)
+            if native == "" and kind in ("command_result", "result"):
+                pass
+            else:
+                self._native(turn, native)
 
         if kind in ("init", "system", "session", "turn_started", "turn.started"):
             return
         if kind == "message_start":
             seen["streamed"] = False
+            return
+
+        if kind == "command_result":
+            seen["local_command"] = True
+            body = raw["command_result"] if isinstance(raw.get("command_result"), dict) else raw
+            for key in ("output", "response", "text", "message"):
+                val = body.get(key)
+                if isinstance(val, str) and val:
+                    self._emit_text(turn, val, seen, streamed=False)
+                    break
             return
 
         if kind == "step_update":
@@ -318,7 +389,9 @@ class AgyConnector(ProcessLifecycle, IdleTimeout):
                     dtype = delta.get("type")
                     if dtype not in _IGNORED_TEXT_DELTAS and delta.get("text") is not None:
                         self._emit_text(turn, delta["text"], seen)
-            for key in ("tool_call", "tool_use", "tool_info"):
+            if step.get("step_type") == "tool" or isinstance(step.get("tool_info"), dict):
+                self._handle_tool_step(turn, step, seen)
+            for key in ("tool_call", "tool_use"):
                 if isinstance(step.get(key), dict):
                     self._emit_tool_call(turn, step[key], seen)
             if isinstance(step.get("tool_result"), dict):
@@ -389,8 +462,6 @@ class AgyConnector(ProcessLifecycle, IdleTimeout):
 
         if kind == "result":
             body = raw["result"] if isinstance(raw.get("result"), dict) else raw
-            if not turn.session.native_id:
-                raise ValueError("result without native session id")
             status = body.get("status") if "status" in body else raw.get("status")
             is_error = body.get("is_error") if "is_error" in body else raw.get("is_error")
             if is_error is not None and type(is_error) is not bool:
@@ -407,6 +478,13 @@ class AgyConnector(ProcessLifecycle, IdleTimeout):
                     raise ValueError("invalid result status")
             else:
                 failed = bool(is_error or body.get("error"))
+            raw_conv_id = body.get("conversation_id") if "conversation_id" in body else raw.get("conversation_id")
+            local_command_result = (
+                (raw_conv_id == "" and not failed and isinstance(status, str) and status.upper() == "SUCCESS")
+                or (seen["local_command"] and raw_conv_id in ("", None))
+            )
+            if not turn.session.native_id and not local_command_result:
+                raise ValueError("result without native session id")
             if not failed and isinstance(body.get("response"), str) and body["response"] and not seen["any_text"]:
                 self._emit_text(turn, body["response"], seen, streamed=False)
             usage = body["usage"] if "usage" in body else raw.get("usage")
@@ -418,8 +496,8 @@ class AgyConnector(ProcessLifecycle, IdleTimeout):
 
     def _run(self, turn, prompt):
         proc, pending = turn.process, bytearray()
-        seen = {"streamed": False, "any_text": False, "tools": set(),
-                "denials": [], "usage_emitted": False, "error": None}
+        seen = {"streamed": False, "any_text": False, "tools": set(), "tool_results": set(),
+                "denials": [], "usage_emitted": False, "error": None, "local_command": False}
         started, failure = time.monotonic(), None
         turn.last_activity = started
         drain_deadline = None

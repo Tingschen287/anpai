@@ -3,6 +3,7 @@ A successful write publishes the whole Bot as bot.created / bot.updated in the s
 import uuid
 
 from core.api import APIError
+from core.connectors.mcp_catalog import is_valid_mcp_name
 
 from .briefs import pin_if_readable, valid_path
 
@@ -24,6 +25,9 @@ def _validate_mcp_policy(body):
     allow_slash = body.get('allow_slash_commands') is True
     if 'anpai' in allowed_mcps:
         raise APIError(400, 'INVALID_REQUEST', 'anpai 为系统保留 MCP 名称')
+    for name in allowed_mcps:
+        if not is_valid_mcp_name(name):
+            raise APIError(400, 'INVALID_REQUEST', 'allowed_mcps 包含非法 MCP 名称')
     if body.get('trust') != 'owner' and (bool(allowed_mcps) or allow_slash):
         raise APIError(400, 'INVALID_REQUEST', '仅本机 owner 角色可开启本机 MCP 白名单或斜杠指令')
 

@@ -237,6 +237,10 @@ public struct APIClient: Sendable {
             return try await get(["v1", "connectors"], as: ConnectorList.self).items
         }
     }
+    /// `GET /v1/mcps`: read-only catalog of locally configured MCP servers (names, sources and transport only).
+    public func localMCPs() async throws -> [AnpaiAPI.LocalMCPItem] {
+        try await get(["v1", "mcps"], as: AnpaiAPI.LocalMCPList.self).items
+    }
     public func snapshot() async throws -> AnpaiAPI.Snapshot { try await get(["v1", "snapshot"], as: AnpaiAPI.Snapshot.self) }
     public func actionInvocations(eventID: String, after: Int = 0, limit: Int = 100) async throws -> AnpaiAPI.Page<AnpaiAPI.Action> {
         try await get(["v1", "action-invocations"], query: ["event_id": eventID, "after": String(after), "limit": String(limit)], as: AnpaiAPI.Page<AnpaiAPI.Action>.self)

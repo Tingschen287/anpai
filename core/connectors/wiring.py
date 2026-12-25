@@ -59,10 +59,16 @@ class NativeCLI(Connector):
     def unavailable_reason(self):
         return self.probe.check()[1]
 
-    def _supervisor_launch(self, *, fresh=False):
+    def _supervisor_launch(self, *, fresh=False, allowed_mcps=(), allow_slash_commands=False):
         command, reason, _ = self.probe.launch_info()
         if reason:
             return None, reason
+        if allowed_mcps or allow_slash_commands:
+            return self.supervisor_probe.check(
+                command, fresh=fresh,
+                allowed_mcps=allowed_mcps,
+                allow_slash_commands=allow_slash_commands,
+            )
         return self.supervisor_probe.check(command, fresh=fresh)
 
     @property
@@ -110,6 +116,21 @@ class NativeCLI(Connector):
         if self.cli == 'grok' and (not effort or effort.startswith('-') or any(ch.isspace() for ch in effort)):
             return 'grok requires a reasoning effort value'
 
+    def _supervisor_policy(self, spec, restricted):
+        if not restricted or spec.get('origin') == 'event' or self.store is None or not spec.get('bot_id'):
+            return (), False
+        try:
+            bot = self.store.get_bot(spec['bot_id'])
+            defn = self.store._session_bot_definition(spec, bot)
+        except (StoreError, store_sqlite.sqlite3.Error, ValueError, KeyError, TypeError):
+            return (), False
+        if not isinstance(defn, dict) or defn.get('trust') != 'owner':
+            return (), False
+        raw_mcps = defn.get('allowed_mcps') or ()
+        if not isinstance(raw_mcps, (list, tuple)):
+            raw_mcps = ()
+        return tuple(raw_mcps), bool(defn.get('allow_slash_commands', False))
+
     def _session(self, spec, executor, *, native=None, resource=None, fresh=False):
         if spec.get('origin') == 'event':
             raise Refused('external event sessions cannot use this connector')
@@ -120,8 +141,13 @@ class NativeCLI(Connector):
         effort = executor['effort']
         if self.cli == 'acp' or effort == 'default':
             effort = None
-        session = Session(spec['id'], str(path), resource, native, fresh=fresh,
-                          model=executor['model'], effort=effort, restricted=self._restricted(spec))
+        restricted = self._restricted(spec)
+        allowed_mcps, allow_slash_commands = self._supervisor_policy(spec, restricted)
+        session = Session(
+            spec['id'], str(path), resource, native, fresh=fresh,
+            model=executor['model'], effort=effort, restricted=restricted,
+            allowed_mcps=allowed_mcps, allow_slash_commands=allow_slash_commands,
+        )
         return session
 
     def start(self, spec, executor):
@@ -153,7 +179,11 @@ class NativeCLI(Connector):
         with gate.lock, ExitStack() as pending:
             options = {}
             if session.restricted:
-                plan, reason = self._supervisor_launch(fresh=True)
+                plan, reason = self._supervisor_launch(
+                    fresh=True,
+                    allowed_mcps=session.allowed_mcps,
+                    allow_slash_commands=session.allow_slash_commands,
+                )
                 if plan is None or reason:
                     return turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED',
                                                   'cli': self.cli, 'reason': reason})
