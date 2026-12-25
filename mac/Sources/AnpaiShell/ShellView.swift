@@ -185,14 +185,14 @@ public struct ShellView: View {
                                 let channelReading = quota.shellChannelReading(for: id)
                                 let selectedTier = channelReading.flatMap { ringState.channelTiers[$0.id] }
                                 let isStale = quota.shellRingIsStale(id, selectedChannelTier: selectedTier)
-                                VStack(alignment: .leading, spacing: Space.xxs) {
+                                VStack(alignment: .leading, spacing: Space.xs) {
                                     if let channelReading {
                                         ShellChannelDetailCard(
                                             reading: channelReading,
                                             model: quota,
                                             ringState: ringState,
                                             ringActions: ringActions,
-                                            maxHeight: max(280, proxy.size.height - Space.l * 2),
+                                            maxHeight: ShellChannelDetailCard.maxHeight(forWindowHeight: proxy.size.height),
                                             toggleNumbers: { toggleNumbersAnimated() }
                                         )
                                     } else {
@@ -220,6 +220,8 @@ public struct ShellView: View {
                                                         .font(.system(size: Metrics.chatCaption))
                                                 }
                                                 .buttonStyle(ChatSecondaryButtonStyle(compact: true))
+                                                .background(ShellPalette.background(dark),
+                                                            in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                                                 .disabled(quota.isRefreshing)
                                                 .accessibilityIdentifier("channel-card-refresh")
                                             }
@@ -227,6 +229,7 @@ public struct ShellView: View {
                                         .frame(width: channelReading != nil ? 340 : nil, alignment: .leading)
                                     }
                                 }
+                                .fixedSize(horizontal: false, vertical: true)
                                 .accessibilityElement(children: .contain)
                                 .accessibilityIdentifier("quota-card")
                                 .accessibilityHidden(ringState.open != id || state.showsBoard)
@@ -426,21 +429,39 @@ public struct ShellView: View {
 }
 
 /// Wraps LiangUI's `ChannelDetailCard` for an independent channel ring in the shell rail.
-private struct ShellChannelDetailCard: View {
+struct ShellChannelDetailCard: View {
     let reading: ChannelReading
     let model: any QuotaDataSource
     @Bindable var ringState: ShellRingState
     let ringActions: ShellRingActions
     let maxHeight: CGFloat
     let toggleNumbers: () -> Void
-    @State private var span: UsageSpan = .day
+    @State private var span: UsageSpan
     @State private var byModel = false
+
+    init(reading: ChannelReading, model: any QuotaDataSource, ringState: ShellRingState,
+         ringActions: ShellRingActions, maxHeight: CGFloat, initialSpan: UsageSpan = .day,
+         toggleNumbers: @escaping () -> Void) {
+        self.reading = reading
+        self.model = model
+        self.ringState = ringState
+        self.ringActions = ringActions
+        self.maxHeight = maxHeight
+        self.toggleNumbers = toggleNumbers
+        _span = State(initialValue: initialSpan)
+    }
+
+    /// Leaves room for the outer margin and the compact refresh/staleness action bar below the card.
+    static func maxHeight(forWindowHeight windowHeight: CGFloat) -> CGFloat {
+        max(240, windowHeight - Space.l * 2 - 36)
+    }
 
     var body: some View {
         let channel = FloatingChannel(reading: reading, selectedTier: ringState.channelTiers[reading.id])
+        let usage = model.shellChannelUsage(for: reading.id, span: span)
         ChannelDetailCard(
             channel: channel,
-            usage: nil,
+            usage: usage,
             maxHeight: maxHeight,
             actions: ringActions,
             span: $span,
@@ -458,6 +479,7 @@ private struct ShellChannelDetailCard: View {
                 .disabled(model.isRefreshing)
             })
         }
+        .fixedSize()
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("channel-detail-card-\(reading.id)")
     }

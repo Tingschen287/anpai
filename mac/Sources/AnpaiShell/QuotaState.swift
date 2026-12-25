@@ -56,6 +56,11 @@ public protocol ShellChannelDataSource: QuotaDataSource {
     var localConfig: LocalConfig { get }
     func makeChannelSettingsState(saveURL: URL?) -> SettingsState
     func applyConfig(_ updated: LocalConfig)
+    func shellChannelUsage(for channelID: String, span: UsageSpan) -> RingUsage?
+}
+
+public extension ShellChannelDataSource {
+    func shellChannelUsage(for channelID: String, span: UsageSpan) -> RingUsage? { nil }
 }
 
 /// The source a sidebar ring actually draws, and whether that source's figures are stale.
@@ -73,6 +78,10 @@ extension QuotaDataSource {
     func shellChannelReading(for ringID: String) -> ChannelReading? {
         guard let rawID = QuotaRingPreferences.rawChannelID(from: ringID) else { return nil }
         return shellFloatingChannels.first { $0.id == rawID }
+    }
+
+    func shellChannelUsage(for channelID: String, span: UsageSpan) -> RingUsage? {
+        (self as? any ShellChannelDataSource)?.shellChannelUsage(for: channelID, span: span)
     }
 
     func shellRingSelection(_ id: String, selectedChannelTier: String? = nil) -> ShellRingSelection {
