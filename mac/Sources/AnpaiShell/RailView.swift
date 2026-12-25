@@ -8,6 +8,7 @@ public struct RailView: View {
     let ringActions: ShellRingActions
     let preferences: ShellPreferences
     let state: ShellState
+    let ringPreferences: QuotaRingPreferences?
     /// Something waits in 要你定: the conversation section carries a dot.
     let pendingDecisions: Bool
     let returnToChat: () -> Void
@@ -15,6 +16,7 @@ public struct RailView: View {
 
     public init(quota: any QuotaDataSource, ringState: ShellRingState, ringActions: ShellRingActions,
                 preferences: ShellPreferences, state: ShellState, pendingDecisions: Bool = false,
+                ringPreferences: QuotaRingPreferences? = nil,
                 returnToChat: @escaping () -> Void = {}) {
         self.returnToChat = returnToChat
         self.quota = quota
@@ -22,6 +24,7 @@ public struct RailView: View {
         self.ringActions = ringActions
         self.preferences = preferences
         self.state = state
+        self.ringPreferences = ringPreferences
         self.pendingDecisions = pendingDecisions
     }
 
@@ -68,9 +71,12 @@ public struct RailView: View {
                 .accessibilityIdentifier("work-section")
             }
             Spacer(minLength: Space.xs)
+            let visiblePersonal = ringPreferences?.orderedPersonal(quota.shownPersonal) ?? quota.shownPersonal
+            let showsCompany = quota.showsCompany && !(ringPreferences?.isHidden(QuotaRingPreferences.companyID) ?? false)
+            let hasVisibleRings = !visiblePersonal.isEmpty || showsCompany
             VStack(spacing: Space.xxs) {
-                if !quota.shownPersonal.isEmpty || quota.showsCompany {
-                    RailRings(model: quota, state: ringState, actions: ringActions)
+                if hasVisibleRings {
+                    RailRings(model: quota, state: ringState, actions: ringActions, ringConfig: ringPreferences)
                         .padding(.horizontal, -Space.xs)
                     RailRule()
                 }
@@ -83,6 +89,11 @@ public struct RailView: View {
                 .animation(Motion.animation(.micro), value: dark)
             }
             .foregroundStyle(LiangUI.Theme.text)
+            .onChange(of: hasVisibleRings) { _, visible in
+                if !visible, ringState.open != nil {
+                    ringActions.close()
+                }
+            }
         }
         .padding(.bottom, Space.s)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
