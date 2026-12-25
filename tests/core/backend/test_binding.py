@@ -424,7 +424,7 @@ class BindingTests(unittest.TestCase):
         with self.assertRaises(APIError) as caught:
             self.backend.handle('patch_tasks_id', {'id': 'task'}, {}, {'state': 'done'},
                                 {'Idempotency-Key': 'done', 'If-Match': '"1"'})
-        self.assertEqual(caught.exception.code, 'REVIEW_REQUIRED')
+        self.assertEqual(caught.exception.code, 'CONFLICT')
         self.assertEqual(ledger.binding(binding['id'])['state'], 'active')
         self.assertEqual(ledger.delivery(event_id), original)
         self.backend.handle('patch_tasks_id', {'id': 'task'}, {}, {'state': 'dropped'},

@@ -26,7 +26,7 @@ from core.store import StoreError
 EXECUTOR = dict(cli='opencode', model='test-model', effort='low')
 DENY = dict(action='*', resource='*', effect='deny')
 ALLOW = [dict(action='anpai_' + name, resource='*', effect='allow')
-         for name in ('status', 'ask', 'task', 'dispatch', 'run')]
+         for name in ('status', 'ask', 'task', 'task_close', 'dispatch', 'run')]
 BUILD = dict(id='build', permissions=[DENY, *ALLOW])
 SOURCES = [{'info': {'mcp': {'servers': {'one': {}, 'two': {}}}}},
            {'info': {'mcp': {'servers': {'two': {}, 'three': {}}}, 'instructions': []}}]
@@ -68,7 +68,7 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(run.call_count, len(results))
             return result
 
-    def test_proof_disables_every_user_server_and_only_grants_five_tools(self):
+    def test_proof_disables_every_user_server_and_only_grants_six_tools(self):
         config = fake_home(self)
         directories = []
         roots = []

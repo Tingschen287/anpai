@@ -220,8 +220,15 @@ class MSContractTests(unittest.TestCase):
         tool = validator("SupervisorToolInput")
         tool.validate({"tool": "status"})
         tool.validate({"tool": "dispatch", "task_id": "task", "input": {"task_revision": 1, "role": "code"}})
+        tool.validate({"tool": "task_close", "task_id": "task", "input": {"task_revision": 1, "state": "done"}})
+        tool.validate({"tool": "task_close", "task_id": "task", "input": {"task_revision": 1, "state": "dropped"}})
         for request in ({"tool": "wait"}, {"tool": "shell", "input": {}}, {"tool": "status", "input": {}},
-                        {"tool": "dispatch", "input": {"task_revision": 1, "role": "code"}}):
+                        {"tool": "dispatch", "input": {"task_revision": 1, "role": "code"}},
+                        {"tool": "task_close", "input": {"task_revision": 1, "state": "done"}},
+                        {"tool": "task_close", "task_id": "task",
+                         "input": {"task_revision": 1, "state": "running"}},
+                        {"tool": "task_close", "task_id": "task",
+                         "input": {"task_revision": 1, "state": "done", "evidence": []}}):
             with self.subTest(tool=request["tool"]):
                 self.assertFalse(tool.is_valid(request))
 
@@ -264,11 +271,13 @@ class MSContractTests(unittest.TestCase):
     def test_supervisor_tool_schemas_match_the_contract_inputs(self):
         from core.connectors._supervisor_tools import COMMANDS, _problem, input_schema
         aligned = {"task": (LEGACY, "TaskInput"), "ask": (LEGACY, "DecisionInput"),
+                   "task_close": (API, "TaskCloseInput"),
                    "run": (LEGACY, "RunInput"), "dispatch": (API, "DispatchInput")}
-        self.assertEqual(list(COMMANDS), ["status", "ask", "task", "dispatch", "run"])
+        self.assertEqual(list(COMMANDS), ["status", "ask", "task", "task_close", "dispatch", "run"])
         self.assertEqual(input_schema("status")["properties"], {})
         good = {"task": {"title": "t", "owner_bot": "a" * 32, "change": True},
                 "ask": {"context": "q", "options": ["a", "b"], "recommend": "a"},
+                "task_close": {"task_revision": 1, "state": "done"},
                 "dispatch": {"task_revision": 1, "role": "code"},
                 "run": {"task_id": "t", "executor": "e", "model": "m", "effort": "low", "session_id": "s",
                         "bot_version": 1, "task_revision": 1}}
@@ -277,6 +286,11 @@ class MSContractTests(unittest.TestCase):
                         {"title": "t", "owner_bot": "a" * 32, "change": True, "executor": "e"}],
                "ask": [{"context": "q", "options": [], "recommend": "a"}, {"context": "", "options": ["a"], "recommend": "a"},
                        {"context": "q", "options": ["a", ""], "recommend": "a"}, {"context": "q", "options": "a", "recommend": "a"}],
+               "task_close": [{"state": "done"}, {"task_revision": "1", "state": "done"},
+                              {"task_revision": 0, "state": "done"}, {"task_revision": 1},
+                              {"task_revision": 1, "state": "running"},
+                              {"task_revision": 1, "state": "done", "evidence": []},
+                              {"task_revision": True, "state": "done"}],
                "dispatch": [{"role": "code"}, {"task_revision": "1", "role": "code"}, {"task_revision": 0, "role": "code"},
                             {"task_revision": 1, "role": "bad role"}, {"task_revision": 1, "role": "code", "executor": "e"}],
                "run": [{"task_id": "t", "executor": "e", "model": "m", "effort": "low", "session_id": "s", "bot_version": "1",
@@ -293,11 +307,12 @@ class MSContractTests(unittest.TestCase):
                 self.assertEqual(sorted(inner["required"]), sorted(component["required"]))
                 self.assertIs(inner["additionalProperties"], False)
                 self.assertIs(schema["additionalProperties"], False)
-                self.assertEqual(sorted(schema["required"]), sorted(["input"] + (["task_id"] if tool == "dispatch" else [])))
+                needs_task = tool in ("dispatch", "task_close")
+                self.assertEqual(sorted(schema["required"]), sorted(["input"] + (["task_id"] if needs_task else [])))
                 contract = Draft202012Validator({"$ref": f"#/components/schemas/{name}", "components": document["components"]},
                                                 format_checker=FormatChecker())
                 adapter = Draft202012Validator(schema)
-                arguments = {"input": good[tool]} | ({"task_id": "task"} if tool == "dispatch" else {})
+                arguments = {"input": good[tool]} | ({"task_id": "task"} if needs_task else {})
                 self.assertIsNone(_problem(schema, arguments, tool))
                 self.assertTrue(adapter.is_valid(arguments))
                 self.assertTrue(contract.is_valid(good[tool]))
@@ -310,6 +325,9 @@ class MSContractTests(unittest.TestCase):
         self.assertEqual([task[key]["type"] for key in ("title", "owner_bot", "change")], ["string", "string", "boolean"])
         dispatch = input_schema("dispatch")["properties"]["input"]["properties"]
         self.assertEqual((dispatch["task_revision"]["type"], dispatch["role"]["type"]), ("integer", "string"))
+        close = input_schema("task_close")["properties"]["input"]["properties"]
+        self.assertEqual((close["task_revision"]["type"], close["state"]["type"]), ("integer", "string"))
+        self.assertEqual(close["state"]["enum"], ["done", "dropped"])
         run = input_schema("run")["properties"]["input"]["properties"]
         self.assertEqual([run[key]["type"] for key in ("bot_version", "task_revision")], ["integer", "integer"])
 
@@ -390,6 +408,7 @@ class MSRuntimeProjectionTests(unittest.TestCase):
 
     def setUp(self):
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (self.work / "workspace" / "studio").mkdir(parents=True)
         self.store = self.enterContext(Store(self.work / "ledger.db"))
         self.store.register_principal("local", "human", "mac_signed")
         self.store.register_owner("local")
@@ -407,11 +426,11 @@ class MSRuntimeProjectionTests(unittest.TestCase):
         headers = {"Idempotency-Key": key} if key is not None else {}
         return self.backend.handle(operation, params, {}, body, headers)
 
-    def run_fixture(self, *, unknown=False):
-        task = self.store.create_task("task", {"title": "Example", "owner_bot": "worker", "change": False}, "local")
+    def run_fixture(self, *, unknown=False, change=False):
+        task = self.store.create_task("task", {"title": "Example", "owner_bot": "worker", "change": change}, "local")
         inputs = {"task_id": "task", "executor": "worker", "model": "demo", "effort": "low",
                   "session_id": "session", "bot_version": 1, "task_revision": task["revision"]}
-        self.store.create_run("run", inputs, status="running")
+        self.store.create_run("run", inputs, status="running", workspace=self.work / "workspace")
         self.store.create_turn("run", "session")
         if unknown:
             self.store.transition_turn("run", "unknown")
@@ -480,7 +499,7 @@ class MSRuntimeProjectionTests(unittest.TestCase):
                                   turn_id=run_id)
 
     def test_owner_review_needs_the_signed_window_and_records_the_person(self):
-        self.run_fixture()
+        self.run_fixture(change=True)
         self.store.transition_run("run", "done")
         # A stopped run is not a hand-back: nothing is awaiting a verdict, and nothing can be concluded.
         page = self.call("get_task_owner_reviews", id="task")[1]

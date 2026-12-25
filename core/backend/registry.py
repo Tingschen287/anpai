@@ -264,7 +264,7 @@ class Backend:
             if operation_id == 'post_supervisor_tool':
                 if session is None or not self.supervisor_gate.applies(session, require_matching_role=True):
                     raise APIError(403, 'FORBIDDEN')
-                operation_id, params, body = self._supervisor_tool(body)
+                operation_id, params, body, headers = self._supervisor_tool(body, headers)
                 typed_status = operation_id == 'get_status'
                 query = {}
             if session:
@@ -308,14 +308,14 @@ class Backend:
             safe = redact(body, secrets=self.identities.redaction_values(), exact_only=True)
             _audit_denial(self, identity, safe, headers)
 
-    def _supervisor_tool(self, request):
+    def _supervisor_tool(self, request, headers):
         """Translate typed tools to existing handlers without command execution."""
         if not isinstance(request, dict):
             raise APIError(400, 'INVALID_REQUEST', '请求体必须是 JSON 对象。')
         operation = self.supervisor_gate.tool_operation(request.get('tool'))
         fields = {'tool'} if operation == 'get_status' else {'tool', 'input'}
         params = {}
-        if operation == 'post_task_dispatch':
+        if operation in ('post_task_dispatch', 'patch_tasks_id'):
             fields.add('task_id')
             task_id = request.get('task_id')
             if not isinstance(task_id, str) or not task_id or '/' in task_id or '\x00' in task_id:
@@ -323,7 +323,14 @@ class Backend:
             params['id'] = task_id
         if request.keys() != fields:
             raise APIError(400, 'INVALID_REQUEST', _tool_shape(request, fields))
-        return operation, params, request.get('input')
+        body = request.get('input')
+        if operation == 'patch_tasks_id':
+            problem = _task_close_problem(body)
+            if problem:
+                raise APIError(400, 'INVALID_REQUEST', problem)
+            headers = {**headers, 'If-Match': f'"{body["task_revision"]}"'}
+            body = {'state': body['state']}
+        return operation, params, body, headers
 
     def _supervisor_status(self, session, status):
         bot_id = session['bot_id']
@@ -440,6 +447,24 @@ def _tool_shape(request, fields):
     if missing:
         return f'{"status 工具" if fields == {"tool"} else "此工具"}缺少字段：{"、".join(missing)}。'
     return f'含未定义的字段，只允许：{"、".join(sorted(fields))}。'
+
+
+def _task_close_problem(body):
+    """Name the first invalid task_close field; never echo a submitted value or key."""
+    if not isinstance(body, dict):
+        return '请求体必须是 JSON 对象。'
+    if body.keys() - {'task_revision', 'state'}:
+        return '含未定义的字段，只允许：task_revision、state。'
+    if 'task_revision' not in body:
+        return '缺少必填字段：task_revision。'
+    revision = body['task_revision']
+    if type(revision) is not int or not 0 < revision <= 2**63 - 1:
+        return 'task_revision 应为不小于 1 的整数。'
+    if 'state' not in body:
+        return '缺少必填字段：state。'
+    if not isinstance(body['state'], str) or body['state'] not in ('done', 'dropped'):
+        return 'state 取值无效，应为以下之一："done"、"dropped"。'
+    return None
 
 
 _KIND = {dict: 'object', list: 'array', str: 'string', int: 'integer', float: 'number', bool: 'boolean',

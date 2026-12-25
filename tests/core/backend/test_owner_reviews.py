@@ -141,7 +141,7 @@ class OwnerReviewTests(TaskFixture):
                                     self.body(running, proof='a' * 64), id=running['id']), 422)
         self.settle(active, 'failed')  # frees the working directory for the next case
         # A concluded task and a stale revision are refused.
-        done = self.handed_back(change=False)
+        done = self.handed_back(change=True)
         self.patch_task(done, {'state': 'dropped'})
         self.assertEqual(self.error('CONFLICT', 'post_task_owner_review',
                                     self.body(done, proof='a' * 64), id=done['id']), 409)

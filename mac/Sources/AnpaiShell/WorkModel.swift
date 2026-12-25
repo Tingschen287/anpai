@@ -494,12 +494,21 @@ final class WorkModel {
 
     /// The project's submitted state is explicit. Keep generic waiting tasks
     /// in their ledger state until a review phase is available to the list.
+    /// Non-graph tasks whose ledger state is `running` move to `waiting` once their
+    /// latest run is `done`, `unknown`, or `failed` so finished or stalled runs
+    /// awaiting review/confirmation sit in the waiting column.
     func boardState(_ task: AnpaiAPI.Task) -> String {
         if task.graph_ref != nil, let projection = projections[task.id],
            projection.source_state == "submitted" || (!projection.applied && projection.blocked_reason == "REVIEW_REQUIRED") {
             return "pending"
         }
-        return state(task)
+        let current = state(task)
+        if task.graph_ref == nil, current == "running",
+           let run = latestRun(for: task.id),
+           run.status == "done" || run.status == "unknown" || run.status == "failed" {
+            return "waiting"
+        }
+        return current
     }
 
     /// One state word for a card, plus the single sentence that explains it when

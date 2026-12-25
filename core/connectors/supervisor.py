@@ -16,7 +16,7 @@ MAX_OPERATIONS = {
         'get_v1_tasks_id_runs', 'get_task_projection', 'get_task_dispatch_blocks', 'get_inbox_items',
     }),
 }
-TOOL_OPERATIONS = frozenset({'get_status', 'post_decisions', 'post_tasks', 'post_task_dispatch'})
+TOOL_OPERATIONS = frozenset({'get_status', 'post_decisions', 'post_tasks', 'patch_tasks_id', 'post_task_dispatch'})
 
 
 @lru_cache(maxsize=1)

@@ -132,6 +132,93 @@ import Testing
         #expect(model.cardBadge(for: running) == .init(text: "待验收", tone: .warning))
     }
 
+    @Test func boardStateSeparatesRunningFromFinishedOrStalledRuns() throws {
+        let (model, token) = try makeModel(transport: PatchTaskTransport())
+        defer { try? FileManager.default.removeItem(at: token) }
+
+        model.bots = [
+            try makeBot(id: "sup-1", name: "平台工程师 Felix", type: "supervisor"),
+            try makeBot(id: "wrk-1", name: "后端小弟 Orion", type: "worker"),
+        ]
+        let noRun = try makeTask(id: "t-no-run", title: "尚未派 run 的任务", owner: "sup-1", state: "running")
+        let runActive = try makeTask(id: "t-run-active", title: "run 运行中", owner: "sup-1", state: "running")
+        let runQueued = try makeTask(id: "t-run-queued", title: "run 排队中", owner: "sup-1", state: "running")
+        let runDonePending = try makeTask(id: "t-done-pending", title: "待验收的任务", owner: "sup-1", state: "running")
+        let runDoneRework = try makeTask(id: "t-done-rework", title: "要返工的任务", owner: "sup-1", state: "running")
+        let runDoneFail = try makeTask(id: "t-done-fail", title: "不通过的任务", owner: "sup-1", state: "running")
+        let runUnknown = try makeTask(id: "t-unknown", title: "超时待确认的任务", owner: "sup-1", state: "running")
+        let runFailed = try makeTask(id: "t-failed", title: "失败的任务", owner: "sup-1", state: "running")
+        let ledgerWaiting = try makeTask(id: "t-waiting", title: "账本等待中", owner: "sup-1", state: "waiting")
+        let doneTask = try makeTask(id: "t-done", title: "已完成的任务", owner: "sup-1", state: "done")
+
+        model.tasks = [
+            noRun, runActive, runQueued, runDonePending, runDoneRework, runDoneFail,
+            runUnknown, runFailed, ledgerWaiting, doneTask,
+        ]
+        model.boardRuns[runActive.id] = try makeRun(id: "r-active", taskID: runActive.id, executor: "wrk-1", status: "running")
+        model.boardRuns[runQueued.id] = try makeRun(id: "r-queued", taskID: runQueued.id, executor: "wrk-1", status: "queued")
+        model.boardRuns[runDonePending.id] = try makeRun(id: "r-pending", taskID: runDonePending.id, executor: "wrk-1", status: "done", verdict: "pending")
+        model.boardRuns[runDoneRework.id] = try makeRun(id: "r-rework", taskID: runDoneRework.id, executor: "wrk-1", status: "done", verdict: "rework")
+        model.boardRuns[runDoneFail.id] = try makeRun(id: "r-fail", taskID: runDoneFail.id, executor: "wrk-1", status: "done", verdict: "fail")
+        model.boardRuns[runUnknown.id] = try makeRun(id: "r-unknown", taskID: runUnknown.id, executor: "wrk-1", status: "unknown")
+        model.boardRuns[runFailed.id] = try makeRun(id: "r-failed", taskID: runFailed.id, executor: "wrk-1", status: "failed")
+        model.boardRuns[doneTask.id] = try makeRun(id: "r-done", taskID: doneTask.id, executor: "wrk-1", status: "done", verdict: "pass")
+
+        // Truly running tasks stay in 进行中.
+        for task in [noRun, runActive, runQueued] {
+            #expect(model.boardState(task) == "running")
+        }
+        #expect(model.cardBadge(for: runActive) == .init(text: "运行中", tone: .pending))
+        #expect(model.cardBadge(for: runQueued) == .init(text: "排队中", tone: .pending))
+
+        // Finished / timed-out / failed runs under ledger `running` move to 等待中.
+        for task in [runDonePending, runDoneRework, runDoneFail, runUnknown, runFailed] {
+            #expect(model.boardState(task) == "waiting")
+            #expect(model.state(task) == "running")
+            #expect(model.canMarkDone(task))
+            #expect(model.canCancelTask(task))
+            #expect(model.canCloseOut(task))
+        }
+        #expect(model.cardBadge(for: runDonePending) == .init(text: "待验收", tone: .warning))
+        #expect(model.cardBadge(for: runDoneRework) == .init(text: "要返工", tone: .warning))
+        #expect(model.cardBadge(for: runDoneFail) == .init(text: "不通过", tone: .failure))
+        #expect(model.cardBadge(for: runUnknown) == .init(text: "超时待确认", tone: .warning))
+        #expect(model.cardBadge(for: runFailed) == .init(text: "失败", tone: .failure))
+
+        #expect(model.boardState(ledgerWaiting) == "waiting")
+        #expect(model.boardState(doneTask) == "done")
+        #expect(model.cardBadge(for: doneTask) == .init(text: "已完成", tone: .success))
+        #expect(!model.canMarkDone(doneTask))
+        #expect(!model.canCancelTask(doneTask))
+
+        // Sidebar counts and filtered lists stay in sync with board columns.
+        let expectedRunningIDs = Set([noRun.id, runActive.id, runQueued.id])
+        let expectedWaitingIDs = Set([
+            runDonePending.id, runDoneRework.id, runDoneFail.id, runUnknown.id, runFailed.id, ledgerWaiting.id,
+        ])
+        #expect(model.statusCount(.running) == expectedRunningIDs.count)
+        #expect(model.statusCount(.waiting) == expectedWaitingIDs.count)
+        #expect(model.statusCount(.done) == 1)
+
+        model.statusFilter = .running
+        #expect(Set(model.filteredTasks.map(\.id)) == expectedRunningIDs)
+
+        model.statusFilter = .waiting
+        #expect(Set(model.filteredTasks.map(\.id)) == expectedWaitingIDs)
+
+        model.statusFilter = .done
+        #expect(model.filteredTasks.map(\.id) == [doneTask.id])
+
+        // Graph-managed tasks keep their projection-based state mapping.
+        let graphTask = try makeTask(id: "g1", title: "项目托管任务", owner: "sup-1", state: "running", graph: true)
+        model.tasks.append(graphTask)
+        model.boardRuns[graphTask.id] = try makeRun(id: "r-g1", taskID: graphTask.id, executor: "wrk-1", status: "done")
+        model.projections[graphTask.id] = try makeProjection("submitted")
+        #expect(model.boardState(graphTask) == "pending")
+        model.projections[graphTask.id] = try makeProjection("running")
+        #expect(model.boardState(graphTask) == "running")
+    }
+
     // MARK: - PATCH /v1/tasks/{id} Closeout Actions
 
     @Test func markDoneAndCancelSendIfMatchAndIdempotencyKeyAndRefreshBoard() async throws {

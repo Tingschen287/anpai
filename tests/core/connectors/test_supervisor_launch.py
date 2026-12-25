@@ -242,7 +242,7 @@ class SupervisorLaunchTests(unittest.TestCase):
             self.assertEqual(args[args.index('--tools') + 1], '')
             self.assertEqual(args[args.index('--allowedTools') + 1].split(','), [
                 'mcp__anpai__status', 'mcp__anpai__ask', 'mcp__anpai__task',
-                'mcp__anpai__dispatch', 'mcp__anpai__run',
+                'mcp__anpai__task_close', 'mcp__anpai__dispatch', 'mcp__anpai__run',
             ])
             self.assertEqual(args[args.index('--permission-prompts') + 1], 'none')
             self.assertEqual(args[args.index('--permission-mode') + 1], 'manual')
@@ -256,7 +256,7 @@ class SupervisorLaunchTests(unittest.TestCase):
         self.assertEqual(args[args.index('--tools') + 1], '')
         self.assertEqual(args[args.index('--allowedTools') + 1].split(','), [
             'mcp__anpai__status', 'mcp__anpai__ask', 'mcp__anpai__task',
-            'mcp__anpai__dispatch', 'mcp__anpai__run',
+            'mcp__anpai__task_close', 'mcp__anpai__dispatch', 'mcp__anpai__run',
         ])
         self.assertFalse({'Read', 'Glob', 'Grep'} & set(args))
         settings = json.loads(args[args.index('--settings') + 1])

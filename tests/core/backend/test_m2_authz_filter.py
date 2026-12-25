@@ -162,20 +162,18 @@ class L4PermissionsTests(TaskFixture):
         self.settle(run)
         self.assertEqual(self.make_run(self.task(owner), own_session, headers=own)['executor'], worker['id'])
 
-    def test_a04_late_run_completion_does_not_create_read_only_exemption(self):
+    def test_a04_read_only_run_completion_closes_task_without_review(self):
         owner = self.typed('owner', 'supervisor')
-        worker, reviewer = self.typed('worker', 'worker'), self.typed('reviewer', 'worker')
+        worker = self.typed('worker', 'worker')
         self.backend.connectors['fake'] = ToolPolicyFake()
         task = self.patch_task(self.task(owner, change=False), {'state': 'running'})
         session, _ = self.session(worker)
-        _, reviewer_headers = self.session(reviewer)
         run = self.make_run(task, session)
         revision = {'If-Match': f'"{task["revision"]}"'}
         self.error('REVIEW_REQUIRED', 'patch_tasks_id', {'state': 'done'}, id=task['id'], headers=revision)
         self.settle(run)
-        self.error('REVIEW_REQUIRED', 'patch_tasks_id', {'state': 'done'}, id=task['id'], headers=revision)
-        self.review(task, reviewer_headers)
-        self.assertEqual(self.patch_task(task, {'state': 'done'})['state'], 'done')
+        closed = self.store.get_task(task['id'])
+        self.assertEqual((closed['state'], closed['revision']), ('done', task['revision']))
 
     def test_a15_wrong_recipient_and_out_of_order_forward_never_enter_ledger(self):
         sender = self.typed('sender', 'worker')

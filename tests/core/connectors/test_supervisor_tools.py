@@ -15,10 +15,10 @@ TASK = {'title': '补全主管工具 schema', 'owner_bot': BOT, 'change': True}
 
 
 class SupervisorToolSchemaTests(unittest.TestCase):
-    def test_list_offers_exactly_the_five_whitelisted_tools(self):
+    def test_list_offers_exactly_the_six_whitelisted_tools(self):
         listed = tools.reply({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'})
         self.assertEqual([tool['name'] for tool in listed['result']['tools']],
-                         ['status', 'ask', 'task', 'dispatch', 'run'])
+                         ['status', 'ask', 'task', 'task_close', 'dispatch', 'run'])
         for tool in listed['result']['tools']:
             schema = tool['inputSchema']
             self.assertEqual(schema['type'], 'object', tool['name'])
@@ -65,6 +65,23 @@ class SupervisorToolSchemaTests(unittest.TestCase):
             self.assertEqual(inner['properties'][key]['type'], 'string')
             self.assertIn(key, inner['properties'])
             self.assertNotIn(key, inner['required'])
+
+    def test_task_close_schema_takes_task_id_revision_and_terminal_state(self):
+        schema = tools.input_schema('task_close')
+        self.assertEqual(sorted(schema['required']), ['input', 'task_id'])
+        self.assertEqual(sorted(schema['properties']), ['idempotency_key', 'input', 'task_id'])
+        self.assertEqual((schema['properties']['task_id']['type'], schema['properties']['task_id']['minLength']),
+                         ('string', 1))
+        inner = schema['properties']['input']
+        self.assertEqual(inner['required'], ['task_revision', 'state'])
+        self.assertIs(inner['additionalProperties'], False)
+        self.assertEqual(sorted(inner['properties']), ['state', 'task_revision'])
+        self.assertEqual((inner['properties']['task_revision']['type'], inner['properties']['task_revision']['minimum']),
+                         ('integer', 1))
+        self.assertEqual(inner['properties']['state']['type'], 'string')
+        self.assertEqual(inner['properties']['state']['enum'], ['done', 'dropped'])
+        self.assertIn('task_close', tools.COMMANDS)
+        self.assertIn('change=true', tools.COMMANDS['task_close'])
 
     def test_ask_and_run_schemas_name_every_field(self):
         ask = tools.input_schema('ask')['properties']['input']
@@ -144,6 +161,16 @@ class SupervisorToolCallTests(unittest.TestCase):
             ('dispatch', {'input': {'task_revision': 1, 'role': 'code'}}, 'anpai_dispatch 缺少必填字段：task_id。'),
             ('dispatch', {'task_id': 'abc', 'input': {'task_revision': 1, 'role': 'bad role'}},
              'anpai_dispatch.input.role 格式不对：以字母或数字开头，只含字母、数字、_ . -，最长 64 位。'),
+            ('task_close', {'task_id': 'abc', 'input': {'state': 'done'}},
+             'anpai_task_close.input 缺少必填字段：task_revision。'),
+            ('task_close', {'task_id': 'abc', 'input': {'task_revision': '1', 'state': 'done'}},
+             'anpai_task_close.input.task_revision 应为不小于 1 的整数，现在是字符串。'),
+            ('task_close', {'task_id': 'abc', 'input': {'task_revision': 1, 'state': 'running'}},
+             'anpai_task_close.input.state 取值无效，只能是以下之一："done"、"dropped"。'),
+            ('task_close', {'task_id': 'abc', 'input': {'task_revision': 1, 'state': 'done', 'evidence': []}},
+             'anpai_task_close.input 含未定义的字段，只允许：task_revision、state。'),
+            ('task_close', {'input': {'task_revision': 1, 'state': 'done'}},
+             'anpai_task_close 缺少必填字段：task_id。'),
             ('ask', {'input': {'context': 'q', 'options': [], 'recommend': 'a'}}, 'anpai_ask.input.options 至少要有 1 项。'),
             ('ask', {'input': {'context': 'q', 'options': [1], 'recommend': 'a'}},
              'anpai_ask.input.options[0] 应为字符串，现在是整数。'),
@@ -185,6 +212,9 @@ class SupervisorToolCallTests(unittest.TestCase):
             ('task', {'input': TASK}, '/v1/supervisor/tools', {'tool': 'task', 'input': TASK}),
             ('ask', {'input': {'context': 'q', 'options': ['a', 'b'], 'recommend': 'a'}}, '/v1/supervisor/tools',
              {'tool': 'ask', 'input': {'context': 'q', 'options': ['a', 'b'], 'recommend': 'a'}}),
+            ('task_close', {'task_id': 'abc', 'input': {'task_revision': 3, 'state': 'dropped'}},
+             '/v1/supervisor/tools',
+             {'tool': 'task_close', 'task_id': 'abc', 'input': {'task_revision': 3, 'state': 'dropped'}}),
             ('dispatch', {'task_id': 'abc', 'input': {'task_revision': 1, 'role': 'code'}}, '/v1/supervisor/tools',
              {'tool': 'dispatch', 'task_id': 'abc', 'input': {'task_revision': 1, 'role': 'code'}}),
             ('run', {'input': {'task_id': 't', 'executor': BOT, 'model': 'm', 'effort': 'low', 'session_id': 's',

@@ -1,4 +1,4 @@
-"""Stdio MCP adapter for the five supported anpai commands. No shell or generic HTTP access."""
+"""Stdio MCP adapter for the supported anpai commands. No shell or generic HTTP access."""
 import json
 from pathlib import Path
 import re
@@ -16,6 +16,8 @@ COMMANDS = {
             '答复会作为新一轮送达。'),
     'task': ('anpai task. 建任务：input 填 title、owner_bot（你的 32 位 bot_id，取 anpai_status 返回的 '
              'supervisor_bot_id）和 change（布尔值 true/false）。'),
+    'task_close': ('anpai task_close. 收口自己名下任务：顶层 task_id，input 填 task_revision（整数）和 '
+                   'state（"done" 或 "dropped"）。写任务（change=true）标 done 前仍须已有独立验收通过。'),
     'dispatch': ('anpai dispatch. 按岗位给任务派执行者：顶层 task_id，input 填 task_revision（整数）和 '
                  'role（anpai_status 返回的 dispatch_roles 之一）。'),
     'run': ('anpai run. 旧式派工，直接指定执行者。input 填 task_id、executor、model、effort、session_id、'
@@ -72,6 +74,18 @@ INPUTS = {
         'required': ['title', 'owner_bot', 'change'],
         'additionalProperties': False,
     },
+    'task_close': {
+        'type': 'object',
+        'description': 'TaskCloseInput。',
+        'properties': {
+            'task_revision': {'type': 'integer', 'minimum': 1,
+                              'description': '任务当前修订号，正整数'},
+            'state': {'type': 'string', 'enum': ['done', 'dropped'],
+                      'description': '目标终态：done（已完成）或 dropped（已取消）'},
+        },
+        'required': ['task_revision', 'state'],
+        'additionalProperties': False,
+    },
     'dispatch': {
         'type': 'object',
         'description': 'DispatchInput。',
@@ -121,7 +135,7 @@ def input_schema(name):
     if name != 'status':
         properties['input'] = INPUTS[name]
         required.append('input')
-    if name == 'dispatch':
+    if name in ('dispatch', 'task_close'):
         properties['task_id'] = {'type': 'string', 'minLength': 1, 'description': '任务 ID'}
         required.append('task_id')
     if name != 'status':
@@ -155,6 +169,9 @@ def _problem(schema, value, path):
     kind = _kind(value)
     if kind not in _types(schema):
         return f'{path} 应为{_expected(schema)}，现在是{_NAMES.get(kind, kind)}。'
+    if 'enum' in schema and not any(type(value) is type(option) and value == option for option in schema['enum']):
+        choices = '、'.join(json.dumps(option, ensure_ascii=False) for option in schema['enum'])
+        return f'{path} 取值无效，只能是以下之一：{choices}。'
     if isinstance(value, str):
         if len(value) < schema.get('minLength', 0):
             return f'{path} 不能是空字符串。' if schema.get('minLength') == 1 else f'{path} 太短。'

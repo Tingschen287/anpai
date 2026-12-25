@@ -12,7 +12,7 @@ from unittest.mock import patch
 from core.api import APIError, LocalService
 from core.backend.registry import validate
 from core.store import StoreError
-from test_tasks import TaskFixture
+from tests.core.backend.test_tasks import TaskFixture
 
 
 class ReviewTests(TaskFixture):
@@ -174,17 +174,86 @@ class ReviewTests(TaskFixture):
         self.assertEqual(page1['items'] + page2['items'], all_reviews[:4])
         self.assertEqual(self.call('get_v1_tasks_id_runs', id=task['id'])[1]['items'][0]['status'], 'failed')
 
-    def test_read_only_label_still_needs_review_for_an_unrestricted_run(self):
+    def test_read_only_task_with_unsettled_run_still_needs_settling(self):
+        (owner, _, _, _), sessions = self.participants()
+        for status in ('queued', 'running', 'unknown'):
+            with self.subTest(status=status):
+                task = self.patch_task(self.task(owner, change=False), {'state': 'running'})
+                run = self.store.create_run('run-' + status, self.run_input(task, sessions[1][0]), status='queued')
+                if status != 'queued':
+                    self.store.transition_run(run['id'], status)
+                self.error('REVIEW_REQUIRED', 'patch_tasks_id', {'state': 'done'}, id=task['id'],
+                           headers={'If-Match': f'"{task["revision"]}"'})
+                self.assertEqual(self.store.get_task(task['id'])['state'], 'running')
+
+    def test_read_only_task_auto_closes_when_run_done(self):
         (owner, _, _, _), sessions = self.participants()
         task = self.patch_task(self.task(owner, change=False), {'state': 'running'})
         run = self.make_run(task, sessions[1][0])
-        self.error('REVIEW_REQUIRED', 'patch_tasks_id', {'state': 'done'}, id=task['id'],
-                   headers={'If-Match': f'"{task["revision"]}"'})
-        self.settle(run, 'failed')
+        watermark = self.backend.events.snapshot()['high_watermark']
+        self.settle(run, 'done')
+        closed = self.store.get_task(task['id'])
+        self.assertEqual((closed['state'], closed['revision']), ('done', task['revision']))
+        events = self.backend.events.page(watermark, 100)['items']
+        self.assertEqual([(e['type'], e['data']['id'], e['data']['state']) for e in events
+                          if e['type'] == 'task.updated'], [('task.updated', task['id'], 'done')])
+        lifecycle = [json.loads(row[0]) for row in self.store._conn.execute(
+            "SELECT data FROM lifecycle_events WHERE kind='task.updated' "
+            "AND json_extract(data,'$.id')=? ORDER BY seq", (task['id'],))]
+        self.assertEqual(lifecycle[-1]['state'], 'done')
+
+    def test_failed_read_only_run_does_not_auto_close_and_can_be_closed_manually(self):
+        (owner, _, _, _), sessions = self.participants()
+        for status in ('failed', 'unknown'):
+            with self.subTest(status=status):
+                worker_session, _ = self.session(self.store.get_bot(sessions[1][0]['bot_id']))
+                task = self.patch_task(self.task(owner, change=False), {'state': 'running'})
+                run = self.make_run(task, worker_session)
+                self.settle(run, status)
+                self.assertEqual(self.store.get_task(task['id'])['state'], 'running')
+                if status == 'failed':
+                    self.assertEqual(self.patch_task(task, {'state': 'done'})['state'], 'done')
+                else:
+                    self.error('REVIEW_REQUIRED', 'patch_tasks_id', {'state': 'done'}, id=task['id'],
+                               headers={'If-Match': f'"{task["revision"]}"'})
+
+    def test_write_task_run_done_still_requires_independent_review(self):
+        (owner, _, _, _), sessions = self.participants()
+        task = self.patch_task(self.task(owner, change=True), {'state': 'running'})
+        run = self.make_run(task, sessions[1][0])
+        self.settle(run, 'done')
+        self.assertEqual(self.store.get_task(task['id'])['state'], 'running')
         self.error('REVIEW_REQUIRED', 'patch_tasks_id', {'state': 'done'}, id=task['id'],
                    headers={'If-Match': f'"{task["revision"]}"'})
         self.review(task, sessions[3][1])
         self.assertEqual(self.patch_task(task, {'state': 'done'})['state'], 'done')
+
+    def test_graph_owned_read_only_task_does_not_auto_close(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        task = self.call('post_tasks', {'title': 'graph', 'owner_bot': owner['id'], 'change': False,
+                                        'graph_ref': {'project': 'p', 'node': 'n'}})[1]
+        with self.store._write():
+            db = self.store._conn
+            db.execute('INSERT INTO projection_context VALUES(?,?)', (task['id'], 'running'))
+            db.execute("UPDATE tasks SET state='running' WHERE id=?", (task['id'],))
+            db.execute('DELETE FROM projection_context WHERE task_id=?', (task['id'],))
+        task = self.store.get_task(task['id'])
+        run = self.store.create_run('graph-readonly-run', self.run_input(task, session), status='running',
+                                    workspace=self.directory.parent / 'workspace')
+        self.store.transition_run(run['id'], 'done')
+        self.assertEqual(self.store.get_task(task['id'])['state'], 'running')
+
+    def test_read_only_auto_close_rechecks_existing_pass_review_content(self):
+        (owner, _, _, _), sessions = self.participants()
+        task = self.patch_task(self.task(owner, change=False), {'state': 'running'})
+        notes = self.content('验收说明')
+        self.call('post_reviews', {'task_id': task['id'], 'revision': task['revision'],
+                                   'verdict': 'pass', 'notes_ref': notes}, headers=sessions[3][1])
+        (self.directory / notes['path']).write_bytes(b'corrupt')
+        run = self.make_run(task, sessions[1][0])
+        self.settle(run, 'done')
+        self.assertEqual(self.store.get_task(task['id'])['state'], 'running')
 
     def test_finished_run_retries_do_not_change_or_duplicate_events(self):
         (owner, _, _, _), sessions = self.participants()

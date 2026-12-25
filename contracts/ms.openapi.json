@@ -236,7 +236,7 @@
             "in": "header",
             "required": false,
             "schema": {"type":"string","minLength":1},
-            "description": "Required for ask, task and dispatch. Omit for status."
+            "description": "Required for ask, task, task_close and dispatch. Omit for status."
           }
         ],
         "requestBody": {"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/SupervisorToolInput"}}}},
@@ -246,7 +246,7 @@
             "content": {"application/json":{"schema":{"$ref":"#/components/schemas/SupervisorStatus"}}}
           },
           "201": {
-            "description": "Result of ask, task, or dispatch.",
+            "description": "Result of ask, task, task_close, or dispatch.",
             "content": {
               "application/json": {
                 "schema": {
@@ -712,6 +712,15 @@
         "required": ["task_revision","role"],
         "additionalProperties": false
       },
+      "TaskCloseInput": {
+        "type": "object",
+        "properties": {
+          "task_revision": {"type":"integer","minimum":1,"maximum":9223372036854775807,"description":"任务当前修订号，正整数"},
+          "state": {"type":"string","enum":["done","dropped"],"description":"目标终态：done（已完成）或 dropped（已取消）"}
+        },
+        "required": ["task_revision","state"],
+        "additionalProperties": false
+      },
       "DispatchReceipt": {
         "type": "object",
         "properties": {"run":{"$ref":"openapi.json#/components/schemas/Run"}},
@@ -871,6 +880,16 @@
               "tool": {"const":"dispatch"},
               "task_id": {"type":"string","pattern":"^[^/\\u0000]+$"},
               "input": {"$ref":"#/components/schemas/DispatchInput"}
+            },
+            "required": ["tool","task_id","input"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "tool": {"const":"task_close"},
+              "task_id": {"type":"string","pattern":"^[^/\\u0000]+$"},
+              "input": {"$ref":"#/components/schemas/TaskCloseInput"}
             },
             "required": ["tool","task_id","input"],
             "additionalProperties": false
