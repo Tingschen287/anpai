@@ -1,4 +1,5 @@
 import Foundation
+import LiangCore
 import LiangUI
 import Observation
 
@@ -8,6 +9,7 @@ public final class ShellRingState: QuotaRingState {
     public var hover: String?
     public var open: String?
     public var numbers: Bool
+    public var channelTiers: [String: String] = [:]
     public let vertical = true
 
     public init(numbers: Bool = false) { self.numbers = numbers }
@@ -46,6 +48,16 @@ public final class ShellRingActions: QuotaRingActions {
     }
 }
 
+/// Optional shell extension for `QuotaDataSource` models that expose independent
+/// custom channels (such as JWIPC `channel:new-api`) and `LiangCore.LocalConfig`.
+@MainActor
+public protocol ShellChannelDataSource: QuotaDataSource {
+    var floatingChannels: [ChannelReading] { get }
+    var localConfig: LocalConfig { get }
+    func makeChannelSettingsState(saveURL: URL?) -> SettingsState
+    func applyConfig(_ updated: LocalConfig)
+}
+
 /// The source a sidebar ring actually draws, and whether that source's figures are stale.
 struct ShellRingSelection: Equatable {
     let left: Double?
@@ -54,10 +66,26 @@ struct ShellRingSelection: Equatable {
 }
 
 extension QuotaDataSource {
-    func shellRingSelection(_ id: String) -> ShellRingSelection {
+    var shellFloatingChannels: [ChannelReading] {
+        (self as? any ShellChannelDataSource)?.floatingChannels ?? []
+    }
+
+    func shellChannelReading(for ringID: String) -> ChannelReading? {
+        guard let rawID = QuotaRingPreferences.rawChannelID(from: ringID) else { return nil }
+        return shellFloatingChannels.first { $0.id == rawID }
+    }
+
+    func shellRingSelection(_ id: String, selectedChannelTier: String? = nil) -> ShellRingSelection {
         if id == "company" {
             let left = companyTightest?.percentRemaining
             return ShellRingSelection(left: left, available: true, stale: companyIsStale)
+        }
+        if let reading = shellChannelReading(for: id) {
+            let channel = FloatingChannel(reading: reading, selectedTier: selectedChannelTier)
+            let left = channel.remaining
+            let available = reading.enabled && (left != nil || reading.status == .ok || reading.hasSnapshot)
+            let stale = reading.quotaEnabled && reading.stale
+            return ShellRingSelection(left: left, available: available, stale: stale)
         }
         let row = rows.first(where: { $0.id == id }) ?? shownPersonal.first(where: { $0.id == id })
 
@@ -94,7 +122,7 @@ extension QuotaDataSource {
         return ShellRingSelection(left: nil, available: row.available, stale: row.isStale)
     }
 
-    func shellRingIsStale(_ id: String) -> Bool {
-        shellRingSelection(id).stale
+    func shellRingIsStale(_ id: String, selectedChannelTier: String? = nil) -> Bool {
+        shellRingSelection(id, selectedChannelTier: selectedChannelTier).stale
     }
 }

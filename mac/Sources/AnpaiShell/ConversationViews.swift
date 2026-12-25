@@ -1550,6 +1550,11 @@ struct BotNoticeRow: View {
 }
 
 struct ConversationView: View {
+    private struct EditingBot: Identifiable {
+        let id = UUID()
+        let bot: AnpaiAPI.Bot
+    }
+
     let model: ConversationModel
     @State private var confirmResume = false
     @State private var decisionCardSize: CGSize?
@@ -1562,6 +1567,9 @@ struct ConversationView: View {
     var measureBanner: ((CGRect) -> Void)?
     var measureTimeline: ((CGRect) -> Void)?
     #endif
+    var onEditBot: ((AnpaiAPI.Bot) -> Void)? = nil
+    var allowsBotEditing: Bool = true
+    @State private var editingBot: EditingBot?
     @State private var armedStop: String?
     @State private var emphasis = 0
     @State private var editing = false
@@ -2304,9 +2312,25 @@ struct ConversationView: View {
         .motionPresence(!model.draftPictures.isEmpty, tier: .quick)
     }
 
+    private var badgeEditAction: (() -> Void)? {
+        guard allowsBotEditing,
+              !model.selectedSupervisorIsArchived,
+              !model.isReadOnly,
+              let bot = model.selectedBot else { return nil }
+        return {
+            if let onEditBot {
+                onEditBot(bot)
+            } else {
+                editingBot = EditingBot(bot: bot)
+            }
+        }
+    }
+
     private func composer(width: CGFloat, presentation: ChatSessionPresentation) -> some View {
         let shape = RoundedRectangle(cornerRadius: Metrics.chatComposerRadius, style: .continuous)
         let stopTurn = model.activeTurn.flatMap { ["running", "cancel_pending"].contains($0.state) ? $0 : nil }
+        let hasImportantNotice = presentation.sendReason != nil || model.restartIssueNotice != nil
+        let runtimeBadge = model.composerRuntimeBadge
         return VStack(alignment: .leading, spacing: 0) {
             imageDraft(width: width)
             PictureEditor(model: model, editing: $editing, focusSession: focusSession) {
@@ -2369,12 +2393,24 @@ struct ConversationView: View {
                                 .buttonStyle(ChatSecondaryButtonStyle(compact: true))
                                 .accessibilityIdentifier("conversation-restart-dismiss")
                         }
-                    } else if model.canSend {
-                        Text("回车发送 · Shift+回车换行")
-                            .font(.system(size: Metrics.chatCaption))
-                            .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
-                            .lineLimit(1)
+                    } else if !hasImportantNotice {
+                        if let badge = runtimeBadge {
+                            ComposerRuntimeBadgeView(
+                                badge: badge,
+                                dark: dark,
+                                onTap: badgeEditAction
+                            )
                             .transition(Motion.fade)
+                        }
+                        if model.canSend {
+                            Text("回车发送 · Shift+回车换行")
+                                .font(.system(size: Metrics.chatCaption))
+                                .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .layoutPriority(-1)
+                                .transition(Motion.fade)
+                        }
                     }
                 }
                 .motionPresence(presentation.sendReason != nil, tier: .micro)
@@ -2501,6 +2537,115 @@ struct ConversationView: View {
         } message: {
             Text("终端里也开着这段对话的话，先关掉。不想接着上次聊，可以直接新开对话。")
         }
+        .sheet(item: $editingBot) { item in
+            let archived = model.isSupervisorArchived(item.bot.id)
+            BotEditor(
+                client: model.client,
+                bot: item.bot,
+                isArchived: archived,
+                onToggleArchive: {
+                    if archived { model.unarchiveSupervisor(item.bot.id) }
+                    else { model.archiveSupervisor(item.bot.id) }
+                }
+            ) { saved in
+                model.savedBot(saved)
+            }
+        }
+    }
+}
+
+private struct ComposerRuntimeBadgeButtonStyle: ButtonStyle {
+    let dark: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        ComposerRuntimeBadgeButtonBody(configuration: configuration, dark: dark)
+    }
+}
+
+private struct ComposerRuntimeBadgeButtonBody: View {
+    let configuration: ButtonStyleConfiguration
+    let dark: Bool
+    @State private var hovered = false
+    @Environment(\.isEnabled) private var enabled
+
+    var body: some View {
+        let fill = ButtonFill(selected: false, hovered: hovered && enabled, pressed: configuration.isPressed && enabled)
+        let background: Color = switch fill {
+        case .pressed: ChatPalette.rowPress(dark)
+        case .hovered: ChatPalette.rowHover(dark)
+        case .selected, .idle: ChatPalette.surface(.hover, dark: dark)
+        }
+        let border = fill == .idle ? ChatPalette.line(dark) : ChatPalette.edge(dark)
+        configuration.label
+            .background(background, in: Capsule())
+            .overlay(Capsule().strokeBorder(border, lineWidth: 1))
+            .contentShape(Capsule())
+            .onHover { hovered = $0 }
+            .animation(Motion.animation(fill.tier), value: fill)
+    }
+}
+
+struct ComposerRuntimeBadgeView: View {
+    let badge: ComposerRuntimeBadge
+    let dark: Bool
+    var onTap: (() -> Void)? = nil
+
+    private var labelContent: some View {
+        HStack(spacing: 4) {
+            if let brand = badge.brand {
+                ModelBrandIcon(brand: brand, size: 12)
+            }
+            Text(verbatim: badge.cliTitle)
+                .font(.system(size: Metrics.chatCaption, weight: .medium))
+                .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+            if !badge.model.isEmpty {
+                Text("·")
+                    .font(.system(size: Metrics.chatCaption))
+                    .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                    .fixedSize(horizontal: true, vertical: false)
+                Text(verbatim: badge.model)
+                    .font(.system(size: Metrics.chatCaption))
+                    .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            if let effort = badge.effortLabel {
+                Text("·")
+                    .font(.system(size: Metrics.chatCaption))
+                    .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                    .fixedSize(horizontal: true, vertical: false)
+                Text(verbatim: effort)
+                    .font(.system(size: Metrics.chatCaption, weight: .medium))
+                    .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+        .padding(.horizontal, Space.xs)
+        .frame(height: 26)
+    }
+
+    var body: some View {
+        Group {
+            if let onTap {
+                Button(action: onTap) {
+                    labelContent
+                }
+                .buttonStyle(ComposerRuntimeBadgeButtonStyle(dark: dark))
+                .accessibilityLabel(badge.fullText)
+                .accessibilityIdentifier("composer-runtime-badge")
+            } else {
+                labelContent
+                    .background(ChatPalette.surface(.hover, dark: dark), in: Capsule())
+                    .overlay(Capsule().strokeBorder(ChatPalette.line(dark), lineWidth: 1))
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(badge.fullText)
+                    .accessibilityIdentifier("composer-runtime-badge")
+            }
+        }
+        .help(badge.tooltip)
     }
 }
 

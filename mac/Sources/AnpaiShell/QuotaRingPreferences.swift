@@ -4,32 +4,76 @@ import LiangCore
 import LiangUI
 import Observation
 
-/// Manages quota ring visibility, official-quota opt-out (shared with Liang's
-/// `hidden-sources.json`), and personal ring display ordering (stored in `ShellPreferences`).
+/// Manages quota ring visibility (shared with Liang v0.9.0's `ring-visibility.json`
+/// and backward-compatible with `hidden-sources.json`), official-quota opt-out,
+/// and sidebar ring display ordering (stored in `ShellPreferences`).
 @MainActor
 @Observable
 public final class QuotaRingPreferences {
     public static let companyID = HiddenSources.companyGroup
+    public nonisolated static let channelPrefix = "channel:"
+    public nonisolated static let ringVisibilityVersion = 1
+
     public static var defaultHiddenSourcesURL: URL { HiddenSources.defaultURL }
+    public static var defaultRingVisibilityURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Liang/ring-visibility.json")
+    }
+    public static var defaultLocalConfigURL: URL { LocalConfig.defaultURL }
+
+    public nonisolated static func channelRingID(_ channelID: String) -> String {
+        channelPrefix + channelID
+    }
+
+    public nonisolated static func rawChannelID(from ringID: String) -> String? {
+        guard ringID.hasPrefix(channelPrefix) else { return nil }
+        let raw = String(ringID.dropFirst(channelPrefix.count))
+        return raw.isEmpty ? nil : raw
+    }
 
     public private(set) var hidden: Set<String>
     public private(set) var quotaOff: Set<String>
+    public private(set) var ringVisibilityOverrides: [String: Bool]
     public private(set) var saveError: String?
 
     public let preferences: ShellPreferences
     public let hiddenSourcesURL: URL?
+    public let ringVisibilityURL: URL?
+    public let localConfigURL: URL?
 
-    public init(preferences: ShellPreferences, hiddenSourcesURL: URL? = HiddenSources.defaultURL) {
+    private var legacyHidden: Set<String>
+
+    public init(
+        preferences: ShellPreferences,
+        hiddenSourcesURL: URL? = HiddenSources.defaultURL,
+        ringVisibilityURL: URL? = nil,
+        localConfigURL: URL? = nil
+    ) {
         self.preferences = preferences
         self.hiddenSourcesURL = hiddenSourcesURL
+        let usesStandardDefault = hiddenSourcesURL == HiddenSources.defaultURL
+        let resolvedRingURL = ringVisibilityURL ?? (usesStandardDefault ? Self.defaultRingVisibilityURL : nil)
+        let resolvedLocalConfigURL = localConfigURL ?? (usesStandardDefault ? Self.defaultLocalConfigURL : nil)
+        self.ringVisibilityURL = resolvedRingURL
+        self.localConfigURL = resolvedLocalConfigURL
+
+        let loadedHidden: HiddenSources
         if let url = hiddenSourcesURL {
-            let loaded = HiddenSources.load(from: url)
-            self.hidden = loaded.hidden
-            self.quotaOff = loaded.quotaOff
+            loadedHidden = HiddenSources.load(from: url)
         } else {
-            self.hidden = []
-            self.quotaOff = []
+            loadedHidden = HiddenSources()
         }
+        let loadedVisibility: [String: Bool]
+        if let url = resolvedRingURL {
+            loadedVisibility = Self.loadRingVisibility(from: url)
+        } else {
+            loadedVisibility = [:]
+        }
+
+        self.legacyHidden = loadedHidden.hidden
+        self.quotaOff = loadedHidden.quotaOff
+        self.ringVisibilityOverrides = loadedVisibility
+        self.hidden = Self.effectiveHidden(overrides: loadedVisibility, legacyHidden: loadedHidden.hidden)
     }
 
     /// Sources that only read local logs and have no official quota query of their own.
@@ -37,8 +81,18 @@ public final class QuotaRingPreferences {
         QuotaModel.usageOnly.contains(id) || id == QuotaModel.minimaxId
     }
 
+    /// Whether the ring with `id` should be shown in the sidebar.
+    /// Missing keys default to `true`.
+    public func isShown(_ id: String) -> Bool {
+        guard !id.isEmpty else { return true }
+        if let explicit = ringVisibilityOverrides[id] {
+            return explicit
+        }
+        return !legacyHidden.contains(id)
+    }
+
     public func isHidden(_ id: String) -> Bool {
-        hidden.contains(id)
+        !isShown(id)
     }
 
     public func isQuotaOff(_ id: String) -> Bool {
@@ -49,20 +103,62 @@ public final class QuotaRingPreferences {
         !preferences.quotaRingOrder.isEmpty
     }
 
-    /// Reloads `hidden` and `quotaOff` from disk if a file URL is configured.
+    public var hasCustomVisibility: Bool {
+        !hidden.isEmpty || ringVisibilityOverrides.values.contains(false)
+    }
+
+    /// Reloads `ring-visibility.json` and `hidden-sources.json` from disk when configured.
     public func reload() {
-        guard let url = hiddenSourcesURL else { return }
-        let loaded = HiddenSources.load(from: url)
-        hidden = loaded.hidden
-        quotaOff = loaded.quotaOff
+        if let url = hiddenSourcesURL {
+            let loaded = HiddenSources.load(from: url)
+            legacyHidden = loaded.hidden
+            quotaOff = loaded.quotaOff
+        }
+        if let url = ringVisibilityURL {
+            ringVisibilityOverrides = Self.loadRingVisibility(from: url)
+        }
+        hidden = Self.effectiveHidden(overrides: ringVisibilityOverrides, legacyHidden: legacyHidden)
         saveError = nil
     }
 
     @discardableResult
+    public func setShown(_ id: String, _ shown: Bool) -> Bool {
+        guard !id.isEmpty else { return false }
+        if let ringURL = ringVisibilityURL {
+            var nextOverrides = ringVisibilityOverrides
+            nextOverrides[id] = shown
+            guard persistRingVisibility(nextOverrides, to: ringURL) else { return false }
+            var nextLegacyHidden = legacyHidden
+            if shown, Self.rawChannelID(from: id) == nil, nextLegacyHidden.contains(id) {
+                nextLegacyHidden.remove(id)
+                if let hiddenURL = hiddenSourcesURL {
+                    _ = persistHiddenSources(hidden: nextLegacyHidden, quotaOff: quotaOff, to: hiddenURL)
+                }
+            }
+            ringVisibilityOverrides = nextOverrides
+            legacyHidden = nextLegacyHidden
+            hidden = Self.effectiveHidden(overrides: nextOverrides, legacyHidden: nextLegacyHidden)
+            saveError = nil
+            return true
+        }
+
+        var nextLegacyHidden = legacyHidden
+        if shown { nextLegacyHidden.remove(id) } else { nextLegacyHidden.insert(id) }
+        if let hiddenURL = hiddenSourcesURL {
+            guard persistHiddenSources(hidden: nextLegacyHidden, quotaOff: quotaOff, to: hiddenURL) else {
+                return false
+            }
+        }
+        legacyHidden = nextLegacyHidden
+        ringVisibilityOverrides[id] = shown
+        hidden = Self.effectiveHidden(overrides: ringVisibilityOverrides, legacyHidden: nextLegacyHidden)
+        saveError = nil
+        return true
+    }
+
+    @discardableResult
     public func setHidden(_ id: String, _ isHidden: Bool) -> Bool {
-        var next = hidden
-        if isHidden { next.insert(id) } else { next.remove(id) }
-        return persist(hidden: next, quotaOff: quotaOff)
+        setShown(id, !isHidden)
     }
 
     @discardableResult
@@ -70,13 +166,20 @@ public final class QuotaRingPreferences {
         guard !Self.isUsageOnlySource(id) else { return false }
         var next = quotaOff
         if isOff { next.insert(id) } else { next.remove(id) }
-        return persist(hidden: hidden, quotaOff: next)
+        if let hiddenURL = hiddenSourcesURL {
+            guard persistHiddenSources(hidden: legacyHidden, quotaOff: next, to: hiddenURL) else {
+                return false
+            }
+        }
+        quotaOff = next
+        saveError = nil
+        return true
     }
 
     /// Filters out hidden rows and orders visible personal rows by `preferences.quotaRingOrder`,
     /// appending any sources absent from the saved order in their original relative order.
     public func orderedPersonal(_ rows: [QuotaRow]) -> [QuotaRow] {
-        let visible = rows.filter { !hidden.contains($0.id) }
+        let visible = rows.filter { isShown($0.id) }
         let customOrder = preferences.quotaRingOrder
         guard !customOrder.isEmpty else { return visible }
 
@@ -91,17 +194,38 @@ public final class QuotaRingPreferences {
         return ranked + unranked
     }
 
+    /// Filters out hidden channels and orders visible independent channels by `preferences.quotaRingOrder`.
+    public func orderedChannels(_ channels: [ChannelReading]) -> [ChannelReading] {
+        let visible = channels.filter { isShown(Self.channelRingID($0.id)) }
+        let customOrder = preferences.quotaRingOrder
+        guard !customOrder.isEmpty else { return visible }
+
+        var rank: [String: Int] = [:]
+        for id in customOrder where rank[id] == nil {
+            rank[id] = rank.count
+        }
+        let ranked = visible
+            .filter { rank[Self.channelRingID($0.id)] != nil }
+            .sorted {
+                (rank[Self.channelRingID($0.id)] ?? Int.max) < (rank[Self.channelRingID($1.id)] ?? Int.max)
+            }
+        let unranked = visible.filter { rank[Self.channelRingID($0.id)] == nil }
+        return ranked + unranked
+    }
+
     /// Returns the ordered list of personal source IDs to present in settings:
     /// all standard personal sources (`QuotaModel.personal`), plus any present extra rows
     /// (such as `minimax-code`) or previously configured `minimax-code`.
     public func personalSourceIDs(presentRows: [QuotaRow] = []) -> [String] {
         var baseline = QuotaModel.personal
-        for row in presentRows where !baseline.contains(row.id) && row.id != Self.companyID {
+        for row in presentRows where !baseline.contains(row.id) && row.id != Self.companyID
+            && Self.rawChannelID(from: row.id) == nil {
             baseline.append(row.id)
         }
         let minimax = QuotaModel.minimaxId
         if !baseline.contains(minimax),
-           hidden.contains(minimax) || quotaOff.contains(minimax) || preferences.quotaRingOrder.contains(minimax) {
+           hidden.contains(minimax) || quotaOff.contains(minimax)
+            || ringVisibilityOverrides[minimax] != nil || preferences.quotaRingOrder.contains(minimax) {
             baseline.append(minimax)
         }
         return orderedIDs(baseline)
@@ -132,7 +256,7 @@ public final class QuotaRingPreferences {
         var next = currentIDs
         let moved = next.remove(at: index)
         next.insert(moved, at: target)
-        // Keep any previously ordered IDs not currently shown (e.g. minimax-code when absent) at the end.
+        // Keep any previously ordered IDs not currently shown (e.g. other sections or absent rows) at the end.
         for extra in preferences.quotaRingOrder where !next.contains(extra) {
             next.append(extra)
         }
@@ -151,11 +275,21 @@ public final class QuotaRingPreferences {
     @discardableResult
     public func resetDefaults(restoreVisibility: Bool = true) -> Bool {
         preferences.quotaRingOrder = []
-        guard restoreVisibility, !hidden.isEmpty else {
+        guard restoreVisibility else {
             saveError = nil
             return true
         }
-        return persist(hidden: [], quotaOff: quotaOff)
+        if let ringURL = ringVisibilityURL, !ringVisibilityOverrides.isEmpty {
+            guard persistRingVisibility([:], to: ringURL) else { return false }
+        }
+        if let hiddenURL = hiddenSourcesURL, !legacyHidden.isEmpty {
+            guard persistHiddenSources(hidden: [], quotaOff: quotaOff, to: hiddenURL) else { return false }
+        }
+        ringVisibilityOverrides = [:]
+        legacyHidden = []
+        hidden = []
+        saveError = nil
+        return true
     }
 
     // MARK: - Persistence
@@ -163,6 +297,11 @@ public final class QuotaRingPreferences {
     private struct HiddenSourcesPayload: Codable {
         var hidden: [String]
         var quotaOff: [String]
+    }
+
+    private struct RingVisibilityPayload: Codable {
+        var shown: [String: Bool]
+        var version: Int
     }
 
     public enum SaveError: LocalizedError, Sendable, Equatable {
@@ -188,24 +327,58 @@ public final class QuotaRingPreferences {
         }
     }
 
-    private func persist(hidden nextHidden: Set<String>, quotaOff nextQuotaOff: Set<String>) -> Bool {
-        guard let url = hiddenSourcesURL else {
-            hidden = nextHidden
-            quotaOff = nextQuotaOff
-            saveError = nil
-            return true
+    private static func effectiveHidden(overrides: [String: Bool], legacyHidden: Set<String>) -> Set<String> {
+        var result = legacyHidden
+        for (id, shown) in overrides {
+            if shown {
+                result.remove(id)
+            } else {
+                result.insert(id)
+            }
         }
+        return result
+    }
 
+    private static func loadRingVisibility(from url: URL) -> [String: Bool] {
+        guard let data = try? Data(contentsOf: url),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let version = object["version"] as? Int, version == Self.ringVisibilityVersion,
+              let shown = object["shown"] as? [String: Any] else {
+            return [:]
+        }
+        var result: [String: Bool] = [:]
+        for (key, value) in shown where !key.isEmpty {
+            if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+                result[key] = number.boolValue
+            }
+        }
+        return result
+    }
+
+    private func persistRingVisibility(_ overrides: [String: Bool], to url: URL) -> Bool {
+        let payload = RingVisibilityPayload(shown: overrides, version: Self.ringVisibilityVersion)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        do {
+            var data = try encoder.encode(payload)
+            data.append(0x0A)
+            try Self.writeAtomically(data, to: url, tempPrefix: ".ring-visibility-")
+            return true
+        } catch {
+            saveError = error.localizedDescription
+            return false
+        }
+    }
+
+    private func persistHiddenSources(hidden nextHidden: Set<String>, quotaOff nextQuotaOff: Set<String>,
+                                      to url: URL) -> Bool {
         let payload = HiddenSourcesPayload(hidden: nextHidden.sorted(), quotaOff: nextQuotaOff.sorted())
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         do {
             var data = try encoder.encode(payload)
             data.append(0x0A)
-            try Self.writeAtomically(data, to: url)
-            hidden = nextHidden
-            quotaOff = nextQuotaOff
-            saveError = nil
+            try Self.writeAtomically(data, to: url, tempPrefix: ".hidden-sources-")
             return true
         } catch {
             saveError = error.localizedDescription
@@ -215,7 +388,7 @@ public final class QuotaRingPreferences {
 
     /// Atomically writes `data` to `url` using a `0600` temp file with `O_NOFOLLOW`,
     /// refusing to follow or overwrite a symlink target.
-    private static func writeAtomically(_ data: Data, to url: URL) throws {
+    private static func writeAtomically(_ data: Data, to url: URL, tempPrefix: String) throws {
         let parent = url.deletingLastPathComponent()
         let targetPath = url.path
 
@@ -237,7 +410,7 @@ public final class QuotaRingPreferences {
             throw SaveError.ioError(errno)
         }
 
-        let tempURL = parent.appendingPathComponent(".hidden-sources-\(UUID().uuidString).tmp")
+        let tempURL = parent.appendingPathComponent("\(tempPrefix)\(UUID().uuidString).tmp")
         let fd = open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
         guard fd >= 0 else {
             throw SaveError.ioError(errno)
