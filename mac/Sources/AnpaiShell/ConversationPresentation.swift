@@ -378,6 +378,7 @@ struct WorkerActivity: Equatable {
         case "opencode": "OpenCode"
         case "kimi-acp", "kimi": "Kimi"
         case "grok": "Grok"
+        case "antigravity", "agy": "Antigravity"
         default: clean(cli)
         }
     }
@@ -655,10 +656,28 @@ public struct ComposerRuntimeBadge: Equatable, Sendable {
         self.fullText = fullText
     }
 
+    public enum BrandIcon: Equatable, Sendable {
+        case model(ModelBrand)
+        case liang(sourceID: String)
+    }
+
+    /// LiangUI `SourceLogo` identifier when the CLI has a dedicated Liang brand mark.
+    public var liangSourceID: String? {
+        switch cli.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "antigravity", "agy": return "antigravity"
+        default: return nil
+        }
+    }
+
     public var brand: ModelBrand? {
         if let detected = ModelBrand.detect(model: model, cli: cli) { return detected }
         if cli.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "acp" { return .kimi }
         return nil
+    }
+
+    public var brandIcon: BrandIcon? {
+        if let sourceID = liangSourceID { return .liang(sourceID: sourceID) }
+        return brand.map(BrandIcon.model)
     }
 
     public static func cliTitle(for cli: String) -> String {
@@ -669,6 +688,7 @@ public struct ComposerRuntimeBadge: Equatable, Sendable {
         case "claude-code", "claude": return "Claude Code"
         case "acp", "kimi-acp", "kimi": return "Kimi Code"
         case "grok": return "Grok"
+        case "antigravity", "agy": return "Antigravity"
         default: return cleaned
         }
     }
