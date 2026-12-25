@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Observation
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum WorkspacePath {
     static func relative(_ text: String, workspace: URL = root()) -> String? {
@@ -29,6 +30,15 @@ enum WorkspacePath {
         let resolvedWorkspace = workspace.resolvingSymlinksInPath()
         guard let relative = relative(selected.path, workspace: resolvedWorkspace) else { return selected.path }
         return display(relative, workspace: workspace)
+    }
+
+    static func displayPickedFile(_ file: URL, workspace: URL = root()) -> String {
+        let selected = file.resolvingSymlinksInPath()
+        let resolvedWorkspace = workspace.resolvingSymlinksInPath()
+        if let relative = relative(selected.path, workspace: resolvedWorkspace) {
+            return relative
+        }
+        return selected.path
     }
 
     static func display(_ path: String, workspace: URL = root()) -> String {
@@ -165,6 +175,17 @@ enum ModelCatalog {
         }
         return sections
     }
+
+    /// Returns the trimmed query as a custom model candidate when it is a valid model ID and not
+    /// already present as an exact match in `sections`.
+    static func customCandidate(query: String, sections: [ModelSection]) -> String? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard AnpaiAPI.ConnectorModel.isValidID(trimmed) else { return nil }
+        let exists = sections.contains { section in
+            section.models.contains { $0.id == trimmed }
+        }
+        return exists ? nil : trimmed
+    }
 }
 
 /// Which thinking levels this connector and this model prove, and in which order the track shows them.
@@ -173,7 +194,21 @@ struct EffortSupport: Equatable {
     /// The catalog proved these levels for this exact combination.
     let proven: Bool
 
+    /// Whether the executor/model combination exposes more than one selectable level.
+    var isAdjustable: Bool { levels.count > 1 }
+
     static let known = ["default", "low", "medium", "high", "xhigh", "max"]
+
+    /// Known connector-level thinking levels used as fallback before the live catalog arrives.
+    static func defaultConnectorLevels(for cli: String) -> [String]? {
+        switch cli.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "codex": ["low", "medium", "high", "xhigh", "max"]
+        case "opencode": ["default", "low", "medium", "high"]
+        case "claude-code", "claude": ["default", "low", "medium", "high", "xhigh", "max"]
+        case "acp", "kimi-acp", "kimi", "grok": ["default"]
+        default: nil
+        }
+    }
 
     static func orderedLevels(_ values: [String]) -> [String] {
         var seen = Set<String>()
@@ -203,6 +238,126 @@ struct EffortSupport: Equatable {
     static func label(_ value: String) -> String {
         if value == "default" { return "默认" }
         return EffortLevel(rawValue: value)?.label ?? DisplayText.clean(value)
+    }
+}
+
+/// Visual brand mark for an executor CLI: reuses `ModelBrand` from `Brand.swift` wherever possible,
+/// with a dedicated geometric mark for OpenCode and a clean terminal fallback for custom CLIs.
+enum ExecutorBrand: Equatable, Sendable {
+    case model(ModelBrand)
+    case opencode
+    case generic
+}
+
+/// Pure presentation model for one executor CLI choice or current row value.
+/// Preserves unknown/custom CLI identifiers cleanly so the trigger never appears blank.
+struct ExecutorPresentation: Equatable, Sendable {
+    let id: String
+    let displayName: String
+    let cliTag: String?
+    let brand: ExecutorBrand
+    let available: Bool
+    let unavailableDetail: String?
+    let isRegistered: Bool
+
+    static func friendlyName(for cli: String) -> String {
+        let trimmed = cli.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        switch trimmed.lowercased() {
+        case "claude-code", "claude": return "Claude Code"
+        case "codex": return "Codex"
+        case "opencode": return "OpenCode"
+        case "acp", "kimi-acp", "kimi": return "Kimi Code"
+        case "grok": return "Grok"
+        default: return DisplayText.clean(trimmed)
+        }
+    }
+
+    static func brand(for cli: String) -> ExecutorBrand {
+        let trimmed = cli.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch trimmed {
+        case "claude-code", "claude": return .model(.claude)
+        case "codex": return .model(.openai)
+        case "opencode": return .opencode
+        case "acp", "kimi-acp", "kimi": return .model(.kimi)
+        case "grok": return .model(.grok)
+        default:
+            if let detected = ModelBrand.detect(model: "", cli: trimmed) {
+                return .model(detected)
+            }
+            return .generic
+        }
+    }
+
+    static func resolve(cli: String, connectors: [AnpaiAPI.Connector],
+                        connectorsLoaded: Bool) -> ExecutorPresentation {
+        let trimmed = cli.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanID = DisplayText.clean(trimmed)
+        let name = friendlyName(for: trimmed)
+        let tag = (!cleanID.isEmpty && name != cleanID) ? cleanID : nil
+        let resolvedBrand = brand(for: trimmed)
+
+        if let connector = connectors.first(where: { $0.id == trimmed }) {
+            let detail = connector.unavailable_reason.map(BotEditorModel.unavailableDetail)
+            return ExecutorPresentation(
+                id: trimmed,
+                displayName: name,
+                cliTag: tag,
+                brand: resolvedBrand,
+                available: detail == nil,
+                unavailableDetail: detail,
+                isRegistered: true
+            )
+        }
+
+        let unregistered = connectorsLoaded && !trimmed.isEmpty
+        return ExecutorPresentation(
+            id: trimmed,
+            displayName: name,
+            cliTag: tag,
+            brand: resolvedBrand,
+            available: !unregistered,
+            unavailableDetail: unregistered ? "未注册" : nil,
+            isRegistered: !unregistered
+        )
+    }
+}
+
+/// Renders the vector mark for a CLI executor without loading external assets.
+struct ExecutorBrandIcon: View {
+    let brand: ExecutorBrand
+    var size: CGFloat = 14
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let dark = scheme == .dark
+        switch brand {
+        case .model(let modelBrand):
+            ModelBrandIcon(brand: modelBrand, size: size)
+        case .opencode:
+            Canvas { context, canvasSize in
+                let scale = min(canvasSize.width, canvasSize.height) / 16
+                let move = CGAffineTransform(translationX: canvasSize.width / 2 - 8 * scale,
+                                             y: canvasSize.height / 2 - 8 * scale)
+                let transform = CGAffineTransform(scaleX: scale, y: scale).concatenating(move)
+                let outer = Path(roundedRect: CGRect(x: 2.2, y: 2.2, width: 11.6, height: 11.6),
+                                 cornerRadius: 2.8).applying(transform)
+                let inner = Path(roundedRect: CGRect(x: 5.4, y: 5.4, width: 5.2, height: 5.2),
+                                 cornerRadius: 1.2).applying(transform)
+                let ink = Color(hex: dark ? 0xE4E4E7 : 0x18181B)
+                context.stroke(outer, with: .color(ink),
+                               style: StrokeStyle(lineWidth: max(1.2, 1.5 * scale), lineCap: .round, lineJoin: .round))
+                context.fill(inner, with: .color(ink.opacity(0.85)))
+            }
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+        case .generic:
+            Image(systemName: "terminal")
+                .font(.system(size: size * 0.85, weight: .medium))
+                .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                .frame(width: size, height: size)
+                .accessibilityHidden(true)
+        }
     }
 }
 
@@ -266,6 +421,8 @@ final class BotEditorModel {
     /// Rows whose executor or model the person changed and whose stored level the new combination does
     /// not prove: the old value stays in the draft and the row asks for a level.
     private(set) var effortNeedsChoice: Set<UUID> = []
+    /// Rows whose CLI was explicitly switched and should re-sync effort once their catalog arrives.
+    private var pendingEffortSync: Set<UUID> = []
     private var catalogTickets: [UUID: Int] = [:]
     private var catalogClock = 0
     private var existingBots: [AnpaiAPI.Bot] = []
@@ -303,6 +460,8 @@ final class BotEditorModel {
         baseline = draft
         submitted = false
         leftExecutorBoxes = []
+        effortNeedsChoice = []
+        pendingEffortSync = []
         rowNotice = nil
         error = nil
         errorDetail = nil
@@ -368,6 +527,7 @@ final class BotEditorModel {
               let first = executors.first, first.cli == Self.defaultCLI else { return }
         executors[0].cli = alternative.id
         executors[0].model = modelChoices(for: alternative.id).first ?? ""
+        syncEffortAfterExecutorSwitch(row: first.id)
         baseline = draft
     }
 
@@ -383,6 +543,10 @@ final class BotEditorModel {
             }
             return ExecutorChoice(id: connector.id, title: DisplayText.clean(connector.id), available: true)
         }
+    }
+
+    func executorPresentation(for cli: String) -> ExecutorPresentation {
+        ExecutorPresentation.resolve(cli: cli, connectors: connectors, connectorsLoaded: connectorsLoaded)
     }
     /// Models other employees already use with this executor, most used first. Nothing is hard-coded: model names change.
     func modelChoices(for cli: String) -> [String] {
@@ -412,6 +576,9 @@ final class BotEditorModel {
             guard catalogTickets[id] == ticket,
                   let now = executors.first(where: { $0.id == id }), Self.trimmed(now.cli) == cli else { return }
             applyCatalog(items, cli: cli, refresh: refresh)
+            if pendingEffortSync.remove(id) != nil {
+                syncEffortAfterExecutorSwitch(row: id)
+            }
         } catch {
             guard catalogTickets[id] == ticket else { return }
             markCatalogStale(cli)
@@ -455,9 +622,16 @@ final class BotEditorModel {
     // MARK: thinking levels
 
     func effortSupport(for row: ExecutorRow) -> EffortSupport {
-        let catalog = catalogs[Self.trimmed(row.cli)]
+        let cli = Self.trimmed(row.cli)
+        let catalog = catalogs[cli]
         let model = catalog?.models.first { $0.id == row.model }?.supported_efforts
-        return EffortSupport.resolve(connector: catalog?.efforts, model: model)
+        if let connectorEfforts = catalog?.efforts {
+            return EffortSupport.resolve(connector: connectorEfforts, model: model)
+        }
+        if let fallback = EffortSupport.defaultConnectorLevels(for: cli) {
+            return EffortSupport(levels: fallback, proven: false)
+        }
+        return EffortSupport.resolve(connector: nil, model: model)
     }
 
     /// The sentence under the level control. Nothing here blocks a save: a level the new combination
@@ -493,8 +667,29 @@ final class BotEditorModel {
     func chooseExecutor(_ cli: String, row id: UUID) {
         guard let index = executors.firstIndex(where: { $0.id == id }) else { return }
         executors[index].cli = cli
+        pendingEffortSync.insert(id)
+        syncEffortAfterExecutorSwitch(row: id)
+    }
+
+    private func syncEffortAfterExecutorSwitch(row id: UUID) {
+        guard let index = executors.firstIndex(where: { $0.id == id }) else { return }
+        let support = effortSupport(for: executors[index])
+        let value = Self.trimmed(executors[index].effort)
+        if !support.isAdjustable {
+            if let only = support.levels.first {
+                executors[index].effort = only
+            }
+            effortNeedsChoice.remove(id)
+            return
+        }
+        if value.isEmpty || !support.levels.contains(value) {
+            if let fallback = EffortSupport.recommended(support.levels) ?? support.levels.first {
+                executors[index].effort = fallback
+            }
+            effortNeedsChoice.remove(id)
+            return
+        }
         noteCombination(row: id)
-        prefillEffort(row: id)
     }
 
     func noteCombination(row id: UUID) {
@@ -597,6 +792,8 @@ final class BotEditorModel {
         guard executors.count > 1, let index = executors.firstIndex(where: { $0.id == id }) else { return }
         executors.remove(at: index)
         leftExecutorBoxes.remove(id)
+        effortNeedsChoice.remove(id)
+        pendingEffortSync.remove(id)
     }
 
     // MARK: saving
@@ -657,7 +854,7 @@ final class BotEditorModel {
             name = bot.name; avatar = bot.avatar; role = bot.type; brief = bot.brief; studio = WorkspacePath.display(bot.studio)
             executors = bot.executors.map { ExecutorRow(cli: $0.cli, model: $0.model, effort: $0.effort, source: $0) }
             baseline = draft
-            submitted = false; leftExecutorBoxes = []; rowNotice = nil
+            submitted = false; leftExecutorBoxes = []; effortNeedsChoice = []; pendingEffortSync = []; rowNotice = nil
             error = nil; errorDetail = nil; conflict = false
         } catch {
             let detail = EventModel.errorDetail(error)
@@ -665,7 +862,7 @@ final class BotEditorModel {
         }
     }
 
-    static func unavailableDetail(_ reason: String) -> String {
+    nonisolated static func unavailableDetail(_ reason: String) -> String {
         switch reason {
         case let value where value.hasSuffix("CLI executable not found or not executable"): "找不到可执行的 CLI"
         case let value where value.hasSuffix("CLI --version timed out"): "CLI 探测超时"
@@ -691,9 +888,216 @@ final class BotEditorModel {
     }
 }
 
-/// The model layer: a title with a refresh button, a search box that takes the keyboard at once, the
-/// models grouped by where they come from, and the way to type an id by hand. Choosing only changes this
-/// row's draft; nothing is saved, no session starts and no model is called.
+/// A refined text-field container for the bot editor: paper surface with a subtle border that shifts
+/// to a crisp neutral edge on focus instead of drawing a heavy system blue focus rectangle.
+private struct EditorFieldBox<Content: View>: View {
+    let focused: Bool
+    var minHeight: CGFloat = FormMetrics.fieldHeight
+    var cornerRadius: CGFloat = FormMetrics.fieldRadius
+    @ViewBuilder let content: () -> Content
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let dark = scheme == .dark
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content()
+            .font(.system(size: Metrics.chatNote))
+            .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
+            .focusEffectDisabled()
+            .padding(.horizontal, Space.xs)
+            .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .leading)
+            .background(ChatPalette.surface(.paper, dark: dark), in: shape)
+            .overlay {
+                shape.strokeBorder(
+                    ChatPalette.composerEdge(focused: focused, dark: dark),
+                    lineWidth: focused ? 1.25 : 1
+                )
+                .allowsHitTesting(false).accessibilityHidden(true)
+            }
+            .animation(Motion.animation(.micro), value: focused)
+    }
+}
+
+/// Unified CLI executor picker popover: lists all connectors with brand marks, friendly names,
+/// availability dots/reasons, preserves any unknown current value, and includes a quiet collapsible
+/// custom CLI entry at the bottom for rare or unregistered runners.
+struct ExecutorPickerContent: View {
+    let editor: BotEditorModel
+    let rowID: UUID
+    let index: Int
+    let onSelect: (String) -> Void
+    let onClose: () -> Void
+    @State private var showsCustom = false
+    @State private var customCLI = ""
+    @FocusState private var customFocused: Bool
+    @Environment(\.colorScheme) private var scheme
+
+    private var row: BotEditorModel.ExecutorRow? { editor.executors.first { $0.id == rowID } }
+    private var currentCLI: String { row?.cli.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
+    private var currentIsListed: Bool {
+        !currentCLI.isEmpty && editor.executorChoices.contains { $0.id == currentCLI }
+    }
+    private var trimmedCustom: String { customCLI.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        let dark = scheme == .dark
+        VStack(alignment: .leading, spacing: Space.xs) {
+            Text("选择执行者")
+                .font(.system(size: Metrics.chatBody, weight: .semibold))
+                .padding(.horizontal, Space.xxs)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    if !currentCLI.isEmpty, !currentIsListed {
+                        let current = editor.executorPresentation(for: currentCLI)
+                        Text("当前值")
+                            .font(.system(size: Metrics.chatCaption))
+                            .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                            .padding(.horizontal, Space.s).padding(.top, Space.xxs)
+                        executorOptionRow(presentation: current, selected: true, enabled: true) {
+                            onClose()
+                        }
+                    }
+
+                    if editor.executorChoices.isEmpty {
+                        Text("读不到执行者列表")
+                            .font(.system(size: Metrics.chatNote))
+                            .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                            .padding(.horizontal, Space.s).padding(.vertical, Space.xs)
+                    } else {
+                        ForEach(editor.executorChoices) { choice in
+                            let presentation = editor.executorPresentation(for: choice.id)
+                            executorOptionRow(
+                                presentation: presentation,
+                                selected: choice.id == currentCLI,
+                                enabled: choice.available
+                            ) {
+                                onSelect(choice.id)
+                                onClose()
+                            }
+                            .accessibilityIdentifier("bot-executor-\(index)-cli-option-\(choice.id)")
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: FormMetrics.popoverListHeight)
+            .scrollIndicators(.never, axes: .vertical)
+
+            Hairline()
+
+            VStack(alignment: .leading, spacing: Space.xs) {
+                Button {
+                    withAnimation(Motion.animation(.micro)) {
+                        showsCustom.toggle()
+                        if showsCustom {
+                            customCLI = currentCLI
+                            customFocused = true
+                        }
+                    }
+                } label: {
+                    HStack(spacing: Space.xs) {
+                        Image(systemName: showsCustom ? "chevron.down" : "terminal")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                            .frame(width: 16)
+                        Text("自定义 CLI…")
+                            .font(.system(size: Metrics.chatNote))
+                            .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, Space.s)
+                    .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(ChatRowButtonStyle())
+                .focusEffectDisabled()
+                .accessibilityIdentifier("bot-executor-\(index)-cli-custom-toggle")
+
+                if showsCustom {
+                    HStack(spacing: Space.xs) {
+                        EditorFieldBox(focused: customFocused, minHeight: 32) {
+                            TextField("输入 CLI 标识", text: $customCLI)
+                                .textFieldStyle(.plain)
+                                .focused($customFocused)
+                                .onSubmit { applyCustom() }
+                                .accessibilityIdentifier("bot-executor-\(index)-cli")
+                        }
+                        Button("使用") { applyCustom() }
+                            .buttonStyle(ChatSecondaryButtonStyle(compact: true))
+                            .focusEffectDisabled()
+                            .disabled(trimmedCustom.isEmpty)
+                            .accessibilityIdentifier("bot-executor-\(index)-cli-custom-apply")
+                    }
+                    .padding(.horizontal, Space.xxs)
+                    .transition(Motion.insert(.micro))
+                }
+            }
+        }
+        .padding(Space.s)
+    }
+
+    private func executorOptionRow(
+        presentation: ExecutorPresentation,
+        selected: Bool,
+        enabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        let dark = scheme == .dark
+        return Button(action: action) {
+            HStack(spacing: Space.xs) {
+                ExecutorBrandIcon(brand: presentation.brand, size: 15)
+                    .frame(width: 20, height: 20)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: Space.xs) {
+                        Text(presentation.displayName)
+                            .font(.system(size: Metrics.chatNote, weight: selected ? .semibold : .medium))
+                            .foregroundStyle(ChatPalette.ink(enabled ? .primary : .secondary, dark: dark))
+                            .lineLimit(1)
+                        if let tag = presentation.cliTag {
+                            Text(tag)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                                .lineLimit(1)
+                        }
+                    }
+                    if let detail = presentation.unavailableDetail {
+                        Text(detail)
+                            .font(.system(size: 11))
+                            .foregroundStyle(ShellPalette.blockedText(dark))
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: Space.xs)
+                Circle()
+                    .fill(presentation.available ? ShellPalette.running : ShellPalette.muted(dark))
+                    .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
+                Image(systemName: "checkmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
+                    .opacity(selected ? 1 : 0)
+            }
+            .padding(.horizontal, Space.s)
+            .frame(maxWidth: .infinity, minHeight: FormMetrics.popoverRow, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(ChatRowButtonStyle(selected: selected))
+        .focusEffectDisabled()
+        .disabled(!enabled)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+
+    private func applyCustom() {
+        guard !trimmedCustom.isEmpty else { return }
+        editor.leftExecutorBoxes.insert(rowID)
+        onSelect(trimmedCustom)
+        onClose()
+    }
+}
+
+/// The model layer: a title with a refresh button, a clean search/custom box that takes focus at once,
+/// a top-row custom model action when typing an unlisted valid ID, and the models grouped by provider.
+/// Choosing only changes this row's draft; nothing is saved, no session starts and no model is called.
 struct ModelPickerContent: View {
     let editor: BotEditorModel
     let rowID: UUID
@@ -710,13 +1114,15 @@ struct ModelPickerContent: View {
     private var flat: [ModelChoice] { sections.flatMap { $0.models } }
     private var typed: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var typedIsID: Bool { AnpaiAPI.ConnectorModel.isValidID(typed) }
+    private var customCandidate: String? { ModelCatalog.customCandidate(query: query, sections: sections) }
     private var loading: Bool { row.map { editor.isLoadingCatalog(for: $0) } ?? false }
 
     var body: some View {
         let dark = scheme == .dark
         VStack(alignment: .leading, spacing: Space.xs) {
             HStack(spacing: Space.xs) {
-                Text("选择模型").font(.system(size: Metrics.chatBody, weight: .semibold))
+                Text("选择模型")
+                    .font(.system(size: Metrics.chatBody, weight: .semibold))
                 Spacer(minLength: Space.xs)
                 Button { Task { await editor.loadCatalog(row: rowID, refresh: true) } } label: {
                     ZStack {
@@ -727,16 +1133,25 @@ struct ModelPickerContent: View {
                     .frame(width: Metrics.headerControl, height: Metrics.headerControl)
                 }
                 .buttonStyle(ChatButtonStyle())
+                .focusEffectDisabled()
                 .help("重新读取模型目录")
                 .accessibilityLabel("重新读取模型目录")
                 .accessibilityIdentifier("bot-executor-\(index)-model-refresh")
             }
 
-            ChatFieldBox(focused: searching) {
-                TextField("搜索或输入模型 ID", text: $query)
-                    .textFieldStyle(.plain)
-                    .focused($searching)
-                    .accessibilityIdentifier("bot-executor-\(index)-model-search")
+            EditorFieldBox(focused: searching) {
+                HStack(spacing: Space.xxs) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                        .accessibilityHidden(true)
+                    TextField("搜索或输入自定义模型 ID", text: $query)
+                        .textFieldStyle(.plain)
+                        .focused($searching)
+                        .accessibilityIdentifier("bot-executor-\(index)-model-search")
+                    ChatFieldClearButton(visible: !query.isEmpty, help: "清空搜索") { query = "" }
+                        .focusEffectDisabled()
+                }
             }
             .onKeyPress(keys: [.upArrow, .downArrow, .return, .escape]) { press in
                 guard !ComposerKeys.composing() else { return .ignored }
@@ -758,6 +1173,13 @@ struct ModelPickerContent: View {
                 }
             }
 
+            if !typed.isEmpty, !typedIsID {
+                Text("模型 ID 不能有空格或控制字符，也不能以 - 开头")
+                    .font(.system(size: Metrics.chatCaption))
+                    .foregroundStyle(ShellPalette.blockedText(dark))
+                    .padding(.horizontal, Space.xxs)
+            }
+
             if let row, editor.catalog(for: row)?.stale == true {
                 HStack(spacing: Space.xs) {
                     Text("刷新失败，仍显示上次列表")
@@ -766,34 +1188,60 @@ struct ModelPickerContent: View {
                     Spacer(minLength: 0)
                     Button("重试") { Task { await editor.loadCatalog(row: rowID, refresh: true) } }
                         .buttonStyle(TextButtonStyle())
+                        .focusEffectDisabled()
                         .accessibilityIdentifier("bot-executor-\(index)-model-retry")
                 }
             }
 
-            list
-            manualEntry(dark: dark)
+            list(dark: dark)
         }
         .padding(Space.s)
         .onAppear { searching = true }
     }
 
-    private var list: some View {
-        let dark = scheme == .dark
+    private func list(dark: Bool) -> some View {
+        let cli = row?.cli ?? ""
         return ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 2) {
+                if let custom = customCandidate {
+                    Button { pick(custom) } label: {
+                        HStack(spacing: Space.xs) {
+                            Image(systemName: "plus.circle.fill")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(ChatPalette.focus(dark))
+                            Text("使用自定义模型：\(DisplayText.clean(custom))")
+                                .font(.system(size: Metrics.chatNote, weight: .semibold))
+                                .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, Space.s)
+                        .frame(maxWidth: .infinity, minHeight: FormMetrics.popoverRow, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(ChatRowButtonStyle())
+                    .focusEffectDisabled()
+                    .accessibilityIdentifier("bot-executor-\(index)-model-manual")
+
+                    if !sections.isEmpty {
+                        Hairline().padding(.vertical, Space.xxs)
+                    }
+                }
+
                 ForEach(sections) { section in
                     Text(section.title)
                         .font(.system(size: Metrics.chatCaption))
                         .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
-                        .padding(.horizontal, Space.s).padding(.top, Space.xs)
+                        .padding(.horizontal, Space.s).padding(.top, Space.xs).padding(.bottom, 2)
                     ForEach(section.models) { model in
-                        ChoiceRow(title: DisplayText.clean(model.id), detail: model.sourceLabel,
-                                  selected: model.id == row?.model) { pick(model.id) }
+                        modelOptionRow(model: model, cli: cli, selected: model.id == row?.model, dark: dark)
                             .accessibilityIdentifier("bot-executor-\(index)-model-option-\(model.id)")
                     }
                 }
-                if sections.isEmpty {
-                    Text("这个连接器没有给出模型，可以手填")
+
+                if sections.isEmpty, customCandidate == nil {
+                    Text(typed.isEmpty ? "这个连接器没有给出模型，可以直接在上方输入自定义 ID" : "没有匹配的模型")
                         .font(.system(size: Metrics.chatNote))
                         .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
                         .padding(.horizontal, Space.s).padding(.vertical, Space.xs)
@@ -805,32 +1253,36 @@ struct ModelPickerContent: View {
         .scrollIndicators(.never, axes: .vertical)
     }
 
-    private func manualEntry(dark: Bool) -> some View {
-        let emphasized = !flat.contains { $0.id == typed }
-        return VStack(alignment: .leading, spacing: Space.xxs) {
-            Hairline()
-            Button { if typedIsID { pick(typed) } } label: {
-                HStack(spacing: Space.xs) {
-                    Image(systemName: "pencil").font(.system(size: 12, weight: .medium))
-                    Text(typed.isEmpty ? "使用手填模型 ID" : "使用手填模型 ID「\(DisplayText.clean(typed))」")
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
+    private func modelOptionRow(model: ModelChoice, cli: String, selected: Bool, dark: Bool) -> some View {
+        let brand = ModelBrand.detect(model: model.id, cli: cli)
+        return Button { pick(model.id) } label: {
+            HStack(spacing: Space.xs) {
+                if let brand {
+                    ModelBrandIcon(brand: brand, size: 13)
+                        .frame(width: 16, height: 16)
                 }
-                .font(.system(size: Metrics.chatNote, weight: emphasized ? .semibold : .regular))
-                .foregroundStyle(typedIsID ? ChatPalette.focus(dark) : ChatPalette.ink(.disabled, dark: dark))
-                .padding(.horizontal, Space.s)
-                .frame(maxWidth: .infinity, minHeight: FormMetrics.popoverRow, alignment: .leading)
-                .contentShape(Rectangle())
+                Text(DisplayText.clean(model.id))
+                    .font(.system(size: Metrics.chatNote, weight: selected ? .semibold : .regular))
+                    .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: Space.xs)
+                Text(model.sourceLabel)
+                    .font(.system(size: 11))
+                    .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                    .lineLimit(1)
+                Image(systemName: "checkmark")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
+                    .opacity(selected ? 1 : 0)
             }
-            .buttonStyle(ChatRowButtonStyle())
-            .disabled(!typedIsID)
-            .accessibilityIdentifier("bot-executor-\(index)-model-manual")
-            if !typed.isEmpty, !typedIsID {
-                Text("模型 ID 不能有空格或控制字符，也不能以 - 开头")
-                    .font(.system(size: Metrics.chatCaption))
-                    .foregroundStyle(ShellPalette.blockedText(dark))
-            }
+            .padding(.horizontal, Space.s)
+            .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(ChatRowButtonStyle(selected: selected))
+        .focusEffectDisabled()
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
 
     private func pick(_ id: String) {
@@ -840,12 +1292,98 @@ struct ModelPickerContent: View {
 
     private func submit() {
         if flat.indices.contains(highlight) { pick(flat[highlight].id) }
+        else if let custom = customCandidate { pick(custom) }
         else if typedIsID { pick(typed) }
     }
 }
 
-/// The thinking-level layer: the current level and model on top, the blue track in the middle, and the
-/// way into the model page without leaving the layer.
+/// Inline single-row horizontal segmented pill bar for thinking effort levels.
+/// Renders only the levels supported by the current CLI/model, with zero popovers and zero blue focus rings.
+struct EffortSegmentedBar: View {
+    let support: EffortSupport
+    let selected: String
+    let index: Int
+    let onSelect: (String) -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    private var normalized: String { selected.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        let dark = scheme == .dark
+        Group {
+            if support.isAdjustable {
+                HStack(spacing: 3) {
+                    ForEach(support.levels, id: \.self) { level in
+                        let chosen = level == normalized
+                        Button { onSelect(level) } label: {
+                            Text(EffortSupport.label(level))
+                                .font(.system(size: Metrics.chatCaption, weight: chosen ? .semibold : .regular))
+                                .foregroundStyle(ChatPalette.ink(chosen ? .primary : .secondary, dark: dark))
+                                .lineLimit(1)
+                                .frame(maxWidth: .infinity, minHeight: 28)
+                                .background {
+                                    if chosen {
+                                        Capsule()
+                                            .fill(dark ? ChatPalette.surface(.selected, dark: true) : ChatPalette.surface(.paper, dark: false))
+                                            .overlay {
+                                                Capsule()
+                                                    .strokeBorder(dark ? Color.white.opacity(0.08) : ChatPalette.edge(false).opacity(0.6), lineWidth: 0.75)
+                                            }
+                                            .shadow(color: .black.opacity(dark ? 0.18 : 0.07), radius: 2, y: 1)
+                                    }
+                                }
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(ChatButtonStyle(radius: 14))
+                        .focusEffectDisabled()
+                        .accessibilityAddTraits(chosen ? [.isSelected] : [])
+                        .accessibilityIdentifier("bot-executor-\(index)-effort-\(level)")
+                    }
+                }
+                .padding(3)
+                .background(
+                    Capsule()
+                        .fill(dark ? ChatPalette.surface(.paper, dark: true) : ChatPalette.surface(.bubble, dark: false))
+                )
+                .overlay {
+                    Capsule()
+                        .strokeBorder(ChatPalette.line(dark), lineWidth: 1)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                }
+                .animation(Motion.animation(.micro), value: normalized)
+            } else {
+                HStack(spacing: Space.xs) {
+                    Text(EffortSupport.label(support.levels.first ?? "default"))
+                        .font(.system(size: Metrics.chatCaption, weight: .medium))
+                        .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                        .padding(.horizontal, Space.s)
+                        .frame(height: 26)
+                        .background(
+                            Capsule()
+                                .fill(dark ? ChatPalette.surface(.paper, dark: true) : ChatPalette.surface(.bubble, dark: false))
+                        )
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(ChatPalette.line(dark), lineWidth: 1)
+                                .allowsHitTesting(false).accessibilityHidden(true)
+                        }
+                    Text("默认（该执行者不支持调整思考程度）")
+                        .font(.system(size: Metrics.chatCaption))
+                        .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .frame(minHeight: 32)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("bot-executor-\(index)-effort-readonly")
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("bot-executor-\(index)-effort")
+    }
+}
+
+/// Kept for compatibility with tests or callers referencing the popover effort picker directly.
 struct EffortPickerContent: View {
     let editor: BotEditorModel
     let rowID: UUID
@@ -882,6 +1420,7 @@ struct EffortPickerContent: View {
                         Image(systemName: "bolt").frame(width: Metrics.headerControl, height: Metrics.headerControl)
                     }
                     .buttonStyle(ChatButtonStyle())
+                    .focusEffectDisabled()
                     .help("跳到最低一档")
                     .accessibilityLabel("跳到最低一档")
                 }
@@ -902,6 +1441,7 @@ struct EffortPickerContent: View {
                         .background(ChatPalette.surface(.selected, dark: dark), in: Capsule())
                     }
                     .buttonStyle(ChatButtonStyle(radius: 13))
+                    .focusEffectDisabled()
                     .accessibilityLabel("换一个模型")
                     .accessibilityIdentifier("bot-executor-\(index)-effort-model")
                 }
@@ -912,6 +1452,7 @@ struct EffortPickerContent: View {
                             .frame(width: Metrics.headerControl, height: Metrics.headerControl)
                     }
                     .buttonStyle(ChatButtonStyle())
+                    .focusEffectDisabled()
                     .help("回到推荐档")
                     .accessibilityLabel("回到推荐档")
                 }
@@ -942,8 +1483,7 @@ struct EffortPickerContent: View {
     }
 }
 
-/// The blue track: one point per level this connector and model prove, evenly spaced. Click a point, drag
-/// to snap, or use the left and right arrows; VoiceOver reads the level and can adjust it.
+/// Compatibility track control (with system blue focus box disabled).
 struct EffortTrack: View {
     let levels: [String]
     let value: String
@@ -996,6 +1536,7 @@ struct EffortTrack: View {
             }
         }
         .focusable()
+        .focusEffectDisabled()
         .onKeyPress(keys: [.leftArrow, .rightArrow]) { press in
             let next = press.key == .leftArrow ? max(0, shown - 1) : min(levels.count - 1, shown + 1)
             guard levels.indices.contains(next), next != shown else { return .ignored }
@@ -1141,6 +1682,24 @@ struct BotEditor: View {
 
     private var dark: Bool { scheme == .dark }
 
+    private var previewAvatarStyle: AvatarStyle {
+        let trimmed = editor.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return BotAvatarStyle.resolve(
+            id: editor.original?.id ?? (trimmed.isEmpty ? "preview" : trimmed),
+            type: editor.role,
+            avatar: editor.avatar,
+            dark: dark
+        )
+    }
+
+    private var sheetTitle: String {
+        if let original = editor.original {
+            let prefix = BotAvatarStyle.supervisorTypes.contains(original.type) ? "主管设定" : "员工设定"
+            return "\(prefix) · \(DisplayText.clean(original.name))"
+        }
+        return BotAvatarStyle.supervisorTypes.contains(editor.role) ? "新建主管" : "新建员工"
+    }
+
     var body: some View {
         Group {
             if embedded {
@@ -1163,16 +1722,28 @@ struct BotEditor: View {
 
     private var sheetBody: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(editor.original.map { "员工设定 · \(DisplayText.clean($0.name))" } ?? "招人")
-                .font(.system(size: 17, weight: .semibold))
-                .padding(.horizontal, Space.l).padding(.vertical, Space.m)
+            HStack(spacing: Space.s) {
+                Text(sheetTitle)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, Space.l)
+            .padding(.top, Space.m)
+            .padding(.bottom, Space.s)
+
+            Hairline()
+
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: Space.m) {
                         form.disabled(editor.busy || editor.retryAvailable)
                         feedback
                     }
-                    .padding(.horizontal, Space.l).padding(.vertical, Space.xxs)
+                    .padding(.horizontal, Space.l)
+                    .padding(.vertical, Space.m)
                 }
                 .onChange(of: editor.focusTick) { _, _ in
                     guard let field = editor.focusRequest else { return }
@@ -1180,11 +1751,13 @@ struct BotEditor: View {
                     proxy.scrollTo(field)
                 }
             }
-            Hairline().padding(.top, Space.s)
-            footer.padding(.horizontal, Space.l).padding(.vertical, Space.m)
+
+            Hairline()
+            footer.padding(.horizontal, Space.l).padding(.vertical, Space.s)
         }
         .frame(width: 580)
-        .frame(idealHeight: 590, maxHeight: 680)
+        .frame(idealHeight: 610, maxHeight: 700)
+        .background(ChatPalette.surface(.paper, dark: dark))
         .motionSheetLanding()
         .interactiveDismissDisabled(editor.closeDisposition != .dismiss)
         .onExitCommand(perform: requestClose)
@@ -1210,16 +1783,10 @@ struct BotEditor: View {
     }
 
     private var embeddedBody: some View {
-        let previewStyle = BotAvatarStyle.resolve(
-            id: editor.original?.id ?? (editor.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "preview" : editor.name),
-            type: editor.role,
-            avatar: editor.avatar,
-            dark: dark
-        )
-        return VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: Space.s) {
                 if editor.original != nil {
-                    BotAvatar(style: previewStyle, size: Metrics.rowIcon)
+                    BotAvatar(style: previewAvatarStyle, size: Metrics.rowIcon)
                 } else {
                     Image(systemName: "person.badge.plus")
                         .font(.system(size: 16, weight: .medium))
@@ -1282,18 +1849,21 @@ struct BotEditor: View {
                 if let onCancel {
                     Button("取消", action: onCancel)
                         .buttonStyle(ChatSecondaryButtonStyle())
+                        .focusEffectDisabled()
                         .disabled(editor.closeDisposition == .blocked)
                         .accessibilityIdentifier("bot-cancel")
                 }
             } else {
                 Button("还原") { editor.discardChanges() }
                     .buttonStyle(ChatSecondaryButtonStyle())
+                    .focusEffectDisabled()
                     .disabled(!editor.isDirty || editor.busy || editor.retryAvailable)
                     .accessibilityIdentifier("bot-reset")
             }
             if editor.conflict {
                 Button("载入最新") { Task { await editor.loadLatest() } }
                     .buttonStyle(ChatSecondaryButtonStyle())
+                    .focusEffectDisabled()
                     .disabled(editor.busy)
                     .accessibilityIdentifier("bot-reload")
                     .transition(Motion.insert(.micro))
@@ -1309,6 +1879,7 @@ struct BotEditor: View {
                 BotSaveLabel(title: saveTitle, saving: editor.saving)
             }
             .buttonStyle(ChatPrimaryButtonStyle())
+            .focusEffectDisabled()
             .disabled(editor.busy)
             .accessibilityLabel(saveTitle)
             .accessibilityIdentifier("bot-save")
@@ -1320,79 +1891,116 @@ struct BotEditor: View {
 
     private var form: some View {
         @Bindable var editor = self.editor
-        return VStack(alignment: .leading, spacing: Space.s) {
-            HStack(alignment: .top, spacing: Space.s) {
-                field("名称") {
-                    input(focused: focus == .name) {
-                        HStack(spacing: Space.xxs) {
-                            TextField("员工名称", text: $editor.name, prompt: Text("员工名称"))
-                                .focused($focus, equals: .name)
-                                .accessibilityIdentifier("bot-name")
-                            ChatFieldClearButton(visible: !editor.name.isEmpty, help: "清空名称") { editor.name = "" }
-                        }
-                    }
-                    hint(.name, id: "bot-name-error")
-                }
-                .frame(maxWidth: .infinity)
-                .id(BotEditorModel.Field.name)
+        return VStack(alignment: .leading, spacing: Space.m) {
+            // MARK: Basic info
+            VStack(alignment: .leading, spacing: Space.s) {
+                HStack(alignment: .bottom, spacing: Space.s) {
+                    BotAvatar(style: previewAvatarStyle, size: 38)
+                        .padding(.bottom, 1)
+                        .accessibilityHidden(true)
 
-                field("类型") {
-                    ChoicePopover(title: "类型", identifier: "bot-role", text: editor.roleTitle,
-                                  placeholder: "选一个类型", isOpen: pickerBinding("role")) {
-                        VStack(spacing: 0) {
-                            ChoiceRow(title: "主管", selected: editor.role == "supervisor") { editor.role = "supervisor" }
-                                .accessibilityIdentifier("bot-role-lead")
-                            ChoiceRow(title: "执行员", selected: editor.role == "worker") { editor.role = "worker" }
-                                .accessibilityIdentifier("bot-role-worker")
-                            ChoiceRow(title: "验收员", selected: editor.role == "reviewer") { editor.role = "reviewer" }
-                                .accessibilityIdentifier("bot-role-reviewer")
-                            if !["supervisor", "worker", "reviewer"].contains(editor.role) {
-                                ChoiceRow(title: DisplayText.clean(editor.role), selected: true) {}
-                                    .accessibilityIdentifier("bot-role-\(editor.role)")
+                    field("名称") {
+                        input(focused: focus == .name) {
+                            HStack(spacing: Space.xxs) {
+                                TextField("员工名称", text: $editor.name, prompt: Text("起个容易辨认的名字"))
+                                    .focused($focus, equals: .name)
+                                    .accessibilityIdentifier("bot-name")
+                                ChatFieldClearButton(visible: !editor.name.isEmpty, help: "清空名称") { editor.name = "" }
+                                    .focusEffectDisabled()
                             }
                         }
-                        .padding(Space.xs)
                     }
+                    .frame(maxWidth: .infinity)
+                    .id(BotEditorModel.Field.name)
+
+                    field("类型") {
+                        rolePicker
+                    }
+                    .frame(width: 120)
                 }
-                .frame(width: 134)
+                hint(.name, id: "bot-name-error")
+
+                if !BotAvatarStyle.supervisorTypes.contains(editor.role) {
+                    avatarPicker
+                }
             }
 
-            if !BotAvatarStyle.supervisorTypes.contains(editor.role) {
-                avatarPicker
-            }
-
-            field("工作目录") {
-                HStack(spacing: Space.xs) {
-                    input(focused: focus == .studio) {
-                        HStack(spacing: Space.xxs) {
-                            TextField("工作目录", text: $editor.studio, prompt: Text("工作区内的目录"))
-                                .focused($focus, equals: .studio)
-                                .accessibilityIdentifier("bot-studio")
-                            ChatFieldClearButton(visible: !editor.studio.isEmpty, help: "清空工作目录") { editor.studio = "" }
+            // MARK: Workspace & Brief
+            VStack(alignment: .leading, spacing: Space.s) {
+                field("工作目录") {
+                    HStack(spacing: Space.xs) {
+                        input(focused: focus == .studio) {
+                            HStack(spacing: Space.xxs) {
+                                TextField("工作目录", text: $editor.studio, prompt: Text("工作区内的目录"))
+                                    .focused($focus, equals: .studio)
+                                    .accessibilityIdentifier("bot-studio")
+                                ChatFieldClearButton(visible: !editor.studio.isEmpty, help: "清空工作目录") { editor.studio = "" }
+                                    .focusEffectDisabled()
+                            }
                         }
+                        Button("选择…", action: chooseDirectory)
+                            .buttonStyle(ChatSecondaryButtonStyle())
+                            .focusEffectDisabled()
+                            .accessibilityIdentifier("bot-studio-choose")
                     }
-                    Button("选择…", action: chooseDirectory)
-                        .buttonStyle(ChatSecondaryButtonStyle())
-                        .accessibilityIdentifier("bot-studio-choose")
+                    hint(.studio, id: "bot-studio-error")
                 }
-                hint(.studio, id: "bot-studio-error")
-            }
-            .id(BotEditorModel.Field.studio)
+                .id(BotEditorModel.Field.studio)
 
-            field("说明") {
-                input(focused: focus == .brief, minHeight: 76) {
-                    TextField("说明", text: $editor.brief, prompt: Text("说明文件的相对路径"), axis: .vertical)
-                        .lineLimit(3...6)
-                        .padding(.vertical, Space.xs)
-                        .focused($focus, equals: .brief)
-                        .accessibilityIdentifier("bot-brief")
+                VStack(alignment: .leading, spacing: Space.xxs) {
+                    HStack(spacing: Space.xs) {
+                        Text("说明")
+                            .font(.system(size: Metrics.chatCaption))
+                            .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                            .accessibilityHidden(true)
+                        Spacer(minLength: 0)
+                        Button(action: chooseBriefFile) {
+                            HStack(spacing: 3) {
+                                Image(systemName: "doc.text")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                Text("选择文件…")
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                            .padding(.horizontal, Space.xs)
+                            .frame(height: 22)
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(ChatPalette.line(dark))
+                                    .allowsHitTesting(false).accessibilityHidden(true)
+                            }
+                        }
+                        .buttonStyle(ChatButtonStyle(radius: 6))
+                        .focusEffectDisabled()
+                        .help("选择本地 Markdown 或文本说明文件")
+                        .accessibilityIdentifier("bot-brief-choose")
+                    }
+                    input(focused: focus == .brief, minHeight: 54) {
+                        TextField("说明", text: $editor.brief, prompt: Text("简述职责，或选择本地 .md 相对路径"), axis: .vertical)
+                            .lineLimit(2...4)
+                            .padding(.vertical, 6)
+                            .focused($focus, equals: .brief)
+                            .accessibilityIdentifier("bot-brief")
+                    }
+                    hint(.brief, id: "bot-brief-error")
                 }
-                hint(.brief, id: "bot-brief-error")
+                .id(BotEditorModel.Field.brief)
             }
-            .id(BotEditorModel.Field.brief)
 
+            // MARK: Executors
             VStack(alignment: .leading, spacing: Space.xs) {
-                Text("执行者顺序").font(.system(size: Metrics.chatNote, weight: .semibold))
+                HStack(spacing: Space.xs) {
+                    Text(editor.executors.count > 1 ? "执行者顺序" : "执行者")
+                        .font(.system(size: Metrics.chatNote, weight: .semibold))
+                        .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
+                    if editor.executors.count > 1 {
+                        Text("\(editor.executors.count) 项")
+                            .font(.system(size: 11))
+                            .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                    }
+                    Spacer(minLength: 0)
+                }
+
                 ForEach($editor.executors) { $row in
                     let index = editor.executors.firstIndex(where: { $0.id == row.id }) ?? 0
                     executorCard($row, id: row.id, index: index)
@@ -1400,117 +2008,284 @@ struct BotEditor: View {
                         .transition(Motion.appear)
                 }
                 hint(.executors, id: "bot-executors-error")
+
                 Button {
                     withAnimation(Motion.animation(.standard)) {
                         editor.executors.append(.init(cli: "", model: "", effort: "high"))
                     }
                 } label: {
-                    Label("添加执行者", systemImage: "plus")
+                    HStack(spacing: Space.xxs) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("添加备用执行者")
+                            .font(.system(size: Metrics.chatCaption, weight: .medium))
+                    }
+                    .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                    .padding(.horizontal, Space.s)
+                    .frame(height: 30)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(ChatPalette.edge(dark), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                            .allowsHitTesting(false).accessibilityHidden(true)
+                    }
                 }
-                .buttonStyle(ChatSecondaryButtonStyle())
+                .buttonStyle(ChatButtonStyle(radius: 8))
+                .focusEffectDisabled()
                 .accessibilityIdentifier("bot-executor-add")
             }
             .id(BotEditorModel.Field.executors)
         }
     }
 
-    private func executorCard(_ binding: Binding<BotEditorModel.ExecutorRow>, id: UUID, index: Int) -> some View {
-        let row = binding.wrappedValue
-        return VStack(alignment: .leading, spacing: Space.xs) {
-            HStack(alignment: .bottom, spacing: Space.s) {
-                field("执行者") {
-                    HStack(spacing: Space.xs) {
-                        input(focused: focus == .cli(id)) {
-                            HStack(spacing: Space.xxs) {
-                                TextField("执行者", text: binding.cli, prompt: Text("选一个执行者"))
-                                    .focused($focus, equals: .cli(id))
-                                    .accessibilityIdentifier("bot-executor-\(index)-cli")
-                                ChatFieldClearButton(visible: !row.cli.isEmpty, help: "清空执行者") {
-                                    binding.cli.wrappedValue = ""
-                                }
-                            }
-                        }
-                        ChoicePopover(title: "执行者", identifier: "bot-executor-\(index)-cli-menu",
-                                      text: "", placeholder: "选择执行者",
-                                      isOpen: pickerBinding("cli-\(id.uuidString)")) {
-                            VStack(spacing: 0) {
-                                if editor.connectors.isEmpty {
-                                    Text("读不到执行者列表")
-                                        .font(.system(size: Metrics.chatNote))
-                                        .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
-                                        .padding(.horizontal, Space.s).padding(.vertical, Space.xs)
-                                }
-                                ForEach(editor.executorChoices) { choice in
-                                    ChoiceRow(title: choice.title, selected: choice.id == row.cli,
-                                              enabled: choice.available) {
-                                        editor.chooseExecutor(choice.id, row: id)
-                                        Task { await editor.loadCatalog(row: id) }
-                                    }
-                                    .accessibilityIdentifier("bot-executor-\(index)-cli-option-\(choice.id)")
-                                }
-                            }
-                            .padding(Space.xs)
-                        }
-                        .frame(width: 116)
-                    }
+    private var rolePicker: some View {
+        let isOpen = pickerBinding("role")
+        return Button { isOpen.wrappedValue.toggle() } label: {
+            HStack(spacing: Space.xxs) {
+                Text(editor.roleTitle.isEmpty ? "选一个类型" : editor.roleTitle)
+                    .font(.system(size: Metrics.chatNote))
+                    .foregroundStyle(editor.roleTitle.isEmpty ? ChatPalette.ink(.mute, dark: dark) : ChatPalette.ink(.primary, dark: dark))
+                    .lineLimit(1)
+                Spacer(minLength: Space.xxs)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+            }
+            .padding(.horizontal, Space.xs)
+            .frame(maxWidth: .infinity, minHeight: FormMetrics.fieldHeight)
+            .background(ChatPalette.surface(.paper, dark: dark),
+                        in: RoundedRectangle(cornerRadius: FormMetrics.fieldRadius, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: FormMetrics.fieldRadius, style: .continuous)
+                    .strokeBorder(ChatPalette.composerEdge(focused: isOpen.wrappedValue, dark: dark),
+                                  lineWidth: isOpen.wrappedValue ? 1.25 : 1)
+                    .allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }
+        .buttonStyle(ChatButtonStyle(radius: FormMetrics.fieldRadius))
+        .focusEffectDisabled()
+        .popover(isPresented: isOpen, arrowEdge: .bottom) {
+            VStack(spacing: 0) {
+                ChoiceRow(title: "主管", selected: editor.role == "supervisor") {
+                    editor.role = "supervisor"
+                    openPicker = nil
                 }
-                .frame(maxWidth: .infinity)
-                .id(BotEditorModel.Field.cli(id))
-                field("模型") {
-                    HStack(spacing: Space.xs) {
-                        input(focused: focus == .model(id)) {
-                            HStack(spacing: Space.xxs) {
-                                TextField("模型", text: binding.model, prompt: Text("填一个模型"))
-                                    .focused($focus, equals: .model(id))
-                                    .accessibilityIdentifier("bot-executor-\(index)-model")
-                                ChatFieldClearButton(visible: !row.model.isEmpty, help: "清空模型") {
-                                    binding.model.wrappedValue = ""
-                                }
-                            }
-                        }
-                        ChoicePopover(title: "模型", identifier: "bot-executor-\(index)-model-menu",
-                                      text: "", placeholder: "选择模型",
-                                      isOpen: pickerBinding("model-\(id.uuidString)")) {
-                            ModelPickerContent(editor: editor, rowID: id, index: index,
-                                               onPick: { editor.chooseModel($0, row: id) },
-                                               onClose: { openPicker = nil })
-                        }
-                        .frame(width: 116)
-                    }
-                    .onChange(of: row.model) { _, _ in editor.noteCombination(row: id) }
+                .focusEffectDisabled()
+                .accessibilityIdentifier("bot-role-lead")
+                ChoiceRow(title: "执行员", selected: editor.role == "worker") {
+                    editor.role = "worker"
+                    openPicker = nil
                 }
-                .frame(maxWidth: .infinity)
-                .id(BotEditorModel.Field.model(id))
-                if editor.executors.count > 1 {
-                    HStack(spacing: Space.xxs) {
-                        executorAction("上移", symbol: "arrow.up", id: "bot-executor-\(index)-up") {
-                            editor.moveExecutor(id, by: -1)
-                        }
-                        .disabled(index == 0)
-                        executorAction("下移", symbol: "arrow.down", id: "bot-executor-\(index)-down") {
-                            editor.moveExecutor(id, by: 1)
-                        }
-                        .disabled(index == editor.executors.count - 1)
-                        executorAction("移除", symbol: "minus.circle", id: "bot-executor-\(index)-remove") {
-                            editor.removeExecutor(id)
-                        }
+                .focusEffectDisabled()
+                .accessibilityIdentifier("bot-role-worker")
+                ChoiceRow(title: "验收员", selected: editor.role == "reviewer") {
+                    editor.role = "reviewer"
+                    openPicker = nil
+                }
+                .focusEffectDisabled()
+                .accessibilityIdentifier("bot-role-reviewer")
+                if !["supervisor", "worker", "reviewer"].contains(editor.role) {
+                    ChoiceRow(title: DisplayText.clean(editor.role), selected: true) {
+                        openPicker = nil
                     }
-                    .frame(height: 34)
+                    .focusEffectDisabled()
+                    .accessibilityIdentifier("bot-role-\(editor.role)")
                 }
             }
-            hint(.cli(id), id: "bot-executor-\(index)-error")
-            hint(.model(id), id: "bot-executor-\(index)-model-error")
+            .padding(Space.xs)
+            .frame(width: 180)
+            .choicePopoverSurface()
+        }
+        .accessibilityLabel("类型")
+        .accessibilityIdentifier("bot-role")
+    }
 
+    private func executorCard(_ binding: Binding<BotEditorModel.ExecutorRow>, id: UUID, index: Int) -> some View {
+        let row = binding.wrappedValue
+        let presentation = editor.executorPresentation(for: row.cli)
+        let support = editor.effortSupport(for: row)
+        let cliOpen = pickerBinding("cli-\(id.uuidString)")
+        let modelOpen = pickerBinding("model-\(id.uuidString)")
+        let modelText = row.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let modelBrand = modelText.isEmpty ? nil : ModelBrand.detect(model: modelText, cli: row.cli)
+
+        return VStack(alignment: .leading, spacing: Space.s) {
+            // Row 1: Unified CLI selector + optional multi-row order actions
+            VStack(alignment: .leading, spacing: Space.xxs) {
+                HStack(spacing: Space.xs) {
+                    Text(editor.executors.count > 1 ? "执行者 #\(index + 1)\(index == 0 ? " · 主" : " · 备")" : "执行者（CLI）")
+                        .font(.system(size: Metrics.chatCaption))
+                        .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                    Spacer(minLength: 0)
+                    if editor.executors.count > 1 {
+                        HStack(spacing: 2) {
+                            executorAction("上移", symbol: "arrow.up", id: "bot-executor-\(index)-up") {
+                                editor.moveExecutor(id, by: -1)
+                            }
+                            .disabled(index == 0)
+                            executorAction("下移", symbol: "arrow.down", id: "bot-executor-\(index)-down") {
+                                editor.moveExecutor(id, by: 1)
+                            }
+                            .disabled(index == editor.executors.count - 1)
+                            executorAction("移除", symbol: "minus.circle", id: "bot-executor-\(index)-remove") {
+                                editor.removeExecutor(id)
+                            }
+                        }
+                    }
+                }
+
+                Button { cliOpen.wrappedValue.toggle() } label: {
+                    HStack(spacing: Space.xs) {
+                        if !presentation.id.isEmpty {
+                            ExecutorBrandIcon(brand: presentation.brand, size: 14)
+                                .frame(width: 18, height: 18)
+                            Text(presentation.displayName)
+                                .font(.system(size: Metrics.chatNote, weight: .medium))
+                                .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
+                                .lineLimit(1)
+                            if let tag = presentation.cliTag {
+                                Text(tag)
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                                    .lineLimit(1)
+                            }
+                            if let detail = presentation.unavailableDetail {
+                                Text(detail)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(ShellPalette.blockedText(dark))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(ChatTone.failure.hint(dark: dark) ?? .clear, in: Capsule())
+                                    .lineLimit(1)
+                            } else if editor.connectorsLoaded {
+                                Circle()
+                                    .fill(ShellPalette.running)
+                                    .frame(width: 6, height: 6)
+                                    .accessibilityHidden(true)
+                            }
+                        } else {
+                            Text("选择执行者")
+                                .font(.system(size: Metrics.chatNote))
+                                .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: Space.xs)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                    }
+                    .padding(.horizontal, Space.xs)
+                    .frame(maxWidth: .infinity, minHeight: FormMetrics.fieldHeight)
+                    .background(ChatPalette.surface(.paper, dark: dark),
+                                in: RoundedRectangle(cornerRadius: FormMetrics.fieldRadius, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: FormMetrics.fieldRadius, style: .continuous)
+                            .strokeBorder(ChatPalette.composerEdge(focused: cliOpen.wrappedValue, dark: dark),
+                                          lineWidth: cliOpen.wrappedValue ? 1.25 : 1)
+                            .allowsHitTesting(false).accessibilityHidden(true)
+                    }
+                }
+                .buttonStyle(ChatButtonStyle(radius: FormMetrics.fieldRadius))
+                .focusEffectDisabled()
+                .popover(isPresented: cliOpen, arrowEdge: .bottom) {
+                    ExecutorPickerContent(
+                        editor: editor,
+                        rowID: id,
+                        index: index,
+                        onSelect: { chosen in
+                            editor.chooseExecutor(chosen, row: id)
+                            Task { await editor.loadCatalog(row: id) }
+                        },
+                        onClose: { openPicker = nil }
+                    )
+                    .frame(width: FormMetrics.popoverWidth)
+                    .choicePopoverSurface()
+                }
+                .accessibilityLabel("执行者")
+                .accessibilityValue(presentation.id.isEmpty ? "未选择" : presentation.displayName)
+                .accessibilityIdentifier("bot-executor-\(index)-cli-menu")
+
+                hint(.cli(id), id: "bot-executor-\(index)-error")
+            }
+            .id(BotEditorModel.Field.cli(id))
+
+            // Row 2: Full-width unified model combobox
+            field("模型") {
+                ZStack(alignment: .trailing) {
+                    Button { modelOpen.wrappedValue.toggle() } label: {
+                        HStack(spacing: Space.xs) {
+                            if let modelBrand {
+                                ModelBrandIcon(brand: modelBrand, size: 13)
+                                    .frame(width: 16, height: 16)
+                            }
+                            Text(modelText.isEmpty ? "选择或输入模型" : DisplayText.clean(modelText))
+                                .font(.system(size: Metrics.chatNote))
+                                .foregroundStyle(modelText.isEmpty ? ChatPalette.ink(.mute, dark: dark) : ChatPalette.ink(.primary, dark: dark))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: Space.xs)
+                            if !modelText.isEmpty {
+                                Color.clear.frame(width: 22, height: 1)
+                            }
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                        }
+                        .padding(.horizontal, Space.xs)
+                        .frame(maxWidth: .infinity, minHeight: FormMetrics.fieldHeight)
+                        .background(ChatPalette.surface(.paper, dark: dark),
+                                    in: RoundedRectangle(cornerRadius: FormMetrics.fieldRadius, style: .continuous))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: FormMetrics.fieldRadius, style: .continuous)
+                                .strokeBorder(ChatPalette.composerEdge(focused: modelOpen.wrappedValue, dark: dark),
+                                              lineWidth: modelOpen.wrappedValue ? 1.25 : 1)
+                                .allowsHitTesting(false).accessibilityHidden(true)
+                        }
+                    }
+                    .buttonStyle(ChatButtonStyle(radius: FormMetrics.fieldRadius))
+                    .focusEffectDisabled()
+                    .popover(isPresented: modelOpen, arrowEdge: .bottom) {
+                        ModelPickerContent(
+                            editor: editor,
+                            rowID: id,
+                            index: index,
+                            onPick: { editor.chooseModel($0, row: id) },
+                            onClose: { openPicker = nil }
+                        )
+                        .frame(width: 400)
+                        .choicePopoverSurface()
+                    }
+                    .accessibilityLabel("模型")
+                    .accessibilityValue(modelText)
+                    .accessibilityIdentifier("bot-executor-\(index)-model-menu")
+
+                    if !modelText.isEmpty {
+                        ChatFieldClearButton(visible: true, help: "清空模型") {
+                            editor.chooseModel("", row: id)
+                        }
+                        .focusEffectDisabled()
+                        .padding(.trailing, 26)
+                        .accessibilityIdentifier("bot-executor-\(index)-model-clear")
+                    }
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityValue(row.model)
+                .accessibilityIdentifier("bot-executor-\(index)-model")
+
+                hint(.model(id), id: "bot-executor-\(index)-model-error")
+            }
+            .id(BotEditorModel.Field.model(id))
+
+            // Row 3: Inline horizontal segmented thinking-effort pill bar (zero popovers, zero blue focus box)
             field("思考程度") {
-                ChoicePopover(title: "思考程度", identifier: "bot-executor-\(index)-effort",
-                              text: effortTitle(row), placeholder: "选一档思考程度",
-                              isOpen: pickerBinding("effort-\(id.uuidString)")) {
-                    EffortPickerContent(editor: editor, rowID: id, index: index) { openPicker = nil }
+                EffortSegmentedBar(support: support, selected: row.effort, index: index) { level in
+                    editor.chooseEffort(level, row: id)
                 }
                 hint(.effort(id), id: "bot-executor-\(index)-effort-error")
                 if let notice = editor.effortNotice(for: row) {
-                    Text(notice).font(.caption)
+                    Text(notice)
+                        .font(.caption)
                         .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                        .fixedSize(horizontal: false, vertical: true)
                         .accessibilityIdentifier("bot-executor-\(index)-effort-note")
                 }
             }
@@ -1518,9 +2293,11 @@ struct BotEditor: View {
         }
         .accessibilityElement(children: .contain)
         .padding(Space.s)
-        .background(ChatPalette.surface(.card, dark: dark), in: RoundedRectangle(cornerRadius: 12))
+        .background(ChatPalette.surface(.card, dark: dark),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 12).strokeBorder(ChatPalette.edge(dark))
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(ChatPalette.edge(dark))
                 .allowsHitTesting(false).accessibilityHidden(true)
         }
     }
@@ -1559,18 +2336,21 @@ struct BotEditor: View {
                           systemImage: archive.isArchived ? "arrow.uturn.backward" : "archivebox")
                 }
                 .buttonStyle(ChatSecondaryButtonStyle())
+                .focusEffectDisabled()
                 .disabled(editor.archiveDisposition == .blocked)
                 .accessibilityIdentifier("bot-archive-toggle")
             }
             Spacer()
             Button("取消", action: requestClose)
                 .buttonStyle(ChatSecondaryButtonStyle())
+                .focusEffectDisabled()
                 .keyboardShortcut(.cancelAction)
                 .disabled(editor.closeDisposition == .blocked)
                 .accessibilityIdentifier("bot-cancel")
             if editor.conflict {
                 Button("载入最新") { Task { await editor.loadLatest() } }
                     .buttonStyle(ChatSecondaryButtonStyle())
+                    .focusEffectDisabled()
                     .disabled(editor.busy)
                     .accessibilityIdentifier("bot-reload")
                     .transition(Motion.insert(.micro))
@@ -1581,6 +2361,7 @@ struct BotEditor: View {
                 BotSaveLabel(title: saveTitle, saving: editor.saving)
             }
             .buttonStyle(ChatPrimaryButtonStyle())
+            .focusEffectDisabled()
             .disabled(editor.busy)
             .keyboardShortcut(.defaultAction)
             .accessibilityLabel(saveTitle)
@@ -1599,18 +2380,12 @@ struct BotEditor: View {
     }
 
     private var avatarPicker: some View {
-        let previewStyle = BotAvatarStyle.resolve(
-            id: editor.original?.id ?? (editor.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "preview" : editor.name),
-            type: editor.role,
-            avatar: editor.avatar,
-            dark: dark
-        )
+        let previewStyle = previewAvatarStyle
         let activePair = editor.selectedAvatarPair
         let isAuto = editor.avatar == BotAvatarStyle.defaultAvatar
-        return field("头像") {
+        return field("头像样式") {
             VStack(alignment: .leading, spacing: Space.xs) {
-                HStack(spacing: Space.s) {
-                    BotAvatar(style: previewStyle, size: 36)
+                HStack(spacing: Space.xs) {
                     Button {
                         editor.selectAvatarAuto()
                     } label: {
@@ -1620,6 +2395,7 @@ struct BotEditor: View {
                             .frame(height: 26)
                     }
                     .buttonStyle(ChatButtonStyle(selected: isAuto, radius: 7))
+                    .focusEffectDisabled()
                     .accessibilityIdentifier("bot-avatar-auto")
 
                     HStack(spacing: 4) {
@@ -1628,10 +2404,11 @@ struct BotEditor: View {
                             Button {
                                 editor.selectAvatarShape(shape)
                             } label: {
-                                BotAvatar(style: AvatarStyle(shape: shape, fill: previewStyle.fill, eyes: AvatarStyle.white), size: 22)
-                                    .frame(width: 28, height: 28)
+                                BotAvatar(style: AvatarStyle(shape: shape, fill: previewStyle.fill, eyes: AvatarStyle.white), size: 20)
+                                    .frame(width: 26, height: 26)
                             }
                             .buttonStyle(ChatButtonStyle(selected: chosen, radius: 7))
+                            .focusEffectDisabled()
                             .accessibilityIdentifier("bot-avatar-shape-\(shape.rawValue)")
                         }
                     }
@@ -1646,7 +2423,7 @@ struct BotEditor: View {
                         } label: {
                             Circle()
                                 .fill(Color(hex: tint.hex))
-                                .frame(width: 18, height: 18)
+                                .frame(width: 16, height: 16)
                                 .overlay {
                                     if chosen {
                                         Circle()
@@ -1663,6 +2440,7 @@ struct BotEditor: View {
                                 }
                         }
                         .buttonStyle(ChatButtonStyle(radius: 12))
+                        .focusEffectDisabled()
                         .accessibilityLabel(tint.rawValue)
                         .accessibilityIdentifier("bot-avatar-tint-\(tint.rawValue)")
                     }
@@ -1670,9 +2448,11 @@ struct BotEditor: View {
                 }
             }
             .padding(Space.s)
-            .background(ChatPalette.surface(.card, dark: dark), in: RoundedRectangle(cornerRadius: 12))
+            .background(ChatPalette.surface(.card, dark: dark),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 12).strokeBorder(ChatPalette.edge(dark))
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(ChatPalette.edge(dark))
                     .allowsHitTesting(false).accessibilityHidden(true)
             }
         }
@@ -1680,7 +2460,7 @@ struct BotEditor: View {
 
     private func input<Content: View>(focused: Bool = false, minHeight: CGFloat = FormMetrics.fieldHeight,
                                       @ViewBuilder content: @escaping () -> Content) -> some View {
-        ChatFieldBox(focused: focused, minHeight: minHeight) {
+        EditorFieldBox(focused: focused, minHeight: minHeight) {
             content().textFieldStyle(.plain)
         }
     }
@@ -1689,9 +2469,12 @@ struct BotEditor: View {
         Button {
             withAnimation(Motion.animation(.standard)) { action() }
         } label: {
-            Image(systemName: symbol).frame(width: Metrics.headerControl, height: Metrics.headerControl)
+            Image(systemName: symbol)
+                .font(.system(size: 11.5, weight: .medium))
+                .frame(width: 24, height: 24)
         }
         .buttonStyle(RowButtonStyle())
+        .focusEffectDisabled()
         .help(title)
         .accessibilityLabel(title)
         .accessibilityIdentifier(id)
@@ -1714,11 +2497,6 @@ struct BotEditor: View {
         Binding(get: { openPicker == key }, set: { openPicker = $0 ? key : nil })
     }
 
-    private func effortTitle(_ row: BotEditorModel.ExecutorRow) -> String {
-        let value = row.effort.trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.isEmpty ? "" : "思考 · \(EffortSupport.label(value))"
-    }
-
     private func chooseDirectory() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true
@@ -1732,6 +2510,26 @@ struct BotEditor: View {
         }
         guard panel.runModal() == .OK, let url = panel.url else { return }
         editor.studio = WorkspacePath.displayPickedDirectory(url, workspace: root)
+    }
+
+    private func chooseBriefFile() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        var types: [UTType] = [.plainText]
+        if let markdown = UTType(filenameExtension: "md") {
+            types.insert(markdown, at: 0)
+        }
+        panel.allowedContentTypes = types
+        let root = WorkspacePath.root()
+        if let relative = WorkspacePath.relative(editor.studio, workspace: root) {
+            panel.directoryURL = root.appendingPathComponent(relative, isDirectory: true)
+        } else {
+            panel.directoryURL = root
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        editor.brief = WorkspacePath.displayPickedFile(url, workspace: root)
     }
 
     private func requestClose() {
