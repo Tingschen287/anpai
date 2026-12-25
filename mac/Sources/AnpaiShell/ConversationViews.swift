@@ -691,14 +691,23 @@ private struct RichCodeBlock: View {
 
 struct ChatRoster {
     let leads: [AnpaiAPI.Bot]
+    let activeLeads: [AnpaiAPI.Bot]
+    let archivedLeads: [AnpaiAPI.Bot]
+    let isSearching: Bool
     var ids: [String] { leads.map(\.id) }
+    var activeIDs: [String] { activeLeads.map(\.id) }
+    var archivedIDs: [String] { archivedLeads.map(\.id) }
+    var showsArchivedExpandedBySearch: Bool { isSearching && !archivedLeads.isEmpty }
+    var showsAllArchivedEmptyState: Bool { !isSearching && activeLeads.isEmpty && !archivedLeads.isEmpty }
     let noMatch: String?
 
-    init(_ bots: [AnpaiAPI.Bot], query: String) {
-        let supervisors = bots.filter { BotAvatarStyle.supervisorTypes.contains($0.type) }
-        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        leads = supervisors.filter { term.isEmpty || DisplayText.clean($0.name).localizedCaseInsensitiveContains(term) }
-        noMatch = !term.isEmpty && leads.isEmpty ? "没找到「\(term)」" : nil
+    init(_ bots: [AnpaiAPI.Bot], query: String, archived: Set<String> = []) {
+        let partition = SupervisorRosterPartition(bots: bots, query: query, archivedIDs: archived)
+        leads = partition.leads
+        activeLeads = partition.activeLeads
+        archivedLeads = partition.archivedLeads
+        isSearching = partition.isSearching
+        noMatch = partition.noMatch
     }
 
     static func eventSummary(_ event: AnpaiAPI.Event?) -> String? {
@@ -737,7 +746,14 @@ struct ConversationList: View {
     // Windowless AX elements have no screen frame. Let a layout test read their local bounds.
     var measureRow: ((String, CGRect) -> Void)?
     #endif
+    private struct EditingBot: Identifiable {
+        let bot: AnpaiAPI.Bot
+        var id: String { bot.id }
+    }
+
     @State private var adding = false
+    @State private var editingBot: EditingBot?
+    @State private var archivedExpanded = false
     @State private var search = RosterSearch()
     /// Whether the search field holds the keyboard, for the shared focus ring.
     @State private var searchFocused = false
@@ -755,8 +771,16 @@ struct ConversationList: View {
         model.bots.filter { BotAvatarStyle.supervisorTypes.contains($0.type) }
     }
     private var searchable: Bool { Self.showsBotSearch(count: supervisors.count) }
-    private var roster: ChatRoster { ChatRoster(model.bots, query: searchable ? search.query : "") }
+    private var roster: ChatRoster {
+        let validArchived = model.archivedSupervisors.prune(existingBotIDs: supervisors.map(\.id))
+        return ChatRoster(model.bots, query: searchable ? search.query : "", archived: validArchived)
+    }
     private var dark: Bool { scheme == .dark }
+
+    private func navigableIDs(for list: ChatRoster) -> [String] {
+        let showsArchived = archivedExpanded || list.showsArchivedExpandedBySearch
+        return showsArchived ? list.activeIDs + list.archivedIDs : list.activeIDs
+    }
 
     private func choose(_ id: String) {
         search.cancel()
@@ -765,6 +789,19 @@ struct ConversationList: View {
         eventsShown = false
         state.select(leadID: id)
         model.selectBot(id)
+    }
+
+    private func archive(_ id: String) {
+        let previous = model.selectedBotID
+        model.archiveSupervisor(id)
+        if let next = model.selectedBotID, next != previous,
+           model.bots.contains(where: { $0.id == next && BotAvatarStyle.supervisorTypes.contains($0.type) }) {
+            state.select(leadID: next)
+        }
+    }
+
+    private func unarchive(_ id: String) {
+        model.unarchiveSupervisor(id)
     }
 
     private var head: some View {
@@ -777,9 +814,10 @@ struct ConversationList: View {
                 if searchOpen {
                     HStack(spacing: Space.xxs) {
                         ChatFieldBox(focused: searchFocused, minHeight: Metrics.chatAction) {
+                            let ids = navigableIDs(for: roster)
                             RosterField(query: $search.query, isFocused: $searchFocused,
-                                        move: { search.move($0, in: roster.ids) },
-                                        submit: { if let id = search.current(roster.ids) { choose(id) } },
+                                        move: { search.move($0, in: ids) },
+                                        submit: { if let id = search.current(ids) { choose(id) } },
                                         cancel: { search.cancel() })
                         }
                         .accessibilityIdentifier("bot-search")
@@ -928,19 +966,89 @@ struct ConversationList: View {
                 }
                 .buttonStyle(ChatRowButtonStyle(selected: selected))
                 .chatFocusRing(highlighted == bot.id)
+                .contextMenu {
+                    if !staff {
+                        Button { editingBot = EditingBot(bot: bot) } label: {
+                            Label("员工设定", systemImage: "pencil")
+                        }
+                        Divider()
+                        Button { archive(bot.id) } label: {
+                            Label("归档主管", systemImage: "archivebox")
+                        }
+                    }
+                }
                 .accessibilityIdentifier("lead-\(bot.id)")
                 #if DEBUG
                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { measureRow?("lead-\(bot.id)", $0) }
                 #endif
                 .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityAction(named: "归档主管") {
+                    if !staff { archive(bot.id) }
+                }
                 .id(bot.id)
             }
         }
     }
 
+    private func archivedSection(_ bots: [AnpaiAPI.Bot], expandedBySearch: Bool, highlighted: String?) -> some View {
+        let isExpanded = archivedExpanded || expandedBySearch
+        return VStack(alignment: .leading, spacing: Space.xxs) {
+            Button {
+                if expandedBySearch {
+                    return
+                }
+                if archivedExpanded {
+                    withAnimation(Motion.exit(.standard)) { archivedExpanded = false }
+                } else {
+                    withAnimation(Motion.animation(.standard)) { archivedExpanded = true }
+                }
+            } label: {
+                HStack(spacing: Space.xs) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                        .motionDisclosureRotation(isExpanded)
+                        .accessibilityHidden(true)
+                    Text("已归档（\(bots.count)）")
+                        .font(.system(size: Metrics.chatCaption, weight: .medium))
+                        .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, Space.s)
+                .frame(height: 32)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(ChatRowButtonStyle())
+            .accessibilityIdentifier("archived-supervisors-toggle")
+            .accessibilityValue(isExpanded ? "已展开" : "已收起")
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: Space.xxs) {
+                    ForEach(bots, id: \.id) { bot in
+                        let selected = !decisionsShown && !eventsShown && model.expandedDecision == nil && model.selectedBotID == bot.id
+                        ArchivedSupervisorRow(
+                            bot: bot,
+                            selected: selected,
+                            highlighted: highlighted == bot.id,
+                            showsArchivedBadge: expandedBySearch,
+                            dark: dark,
+                            onSelect: { choose(bot.id) },
+                            onUnarchive: { unarchive(bot.id) },
+                            onEdit: { editingBot = EditingBot(bot: bot) }
+                        )
+                        .id(bot.id)
+                    }
+                }
+                .transition(Motion.fade)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("archived-supervisors-section")
+    }
+
     var body: some View {
         let list = roster
-        let highlighted = search.current(list.ids)
+        let highlighted = search.current(navigableIDs(for: list))
         VStack(alignment: .leading, spacing: 0) {
             head
             entries
@@ -969,7 +1077,28 @@ struct ConversationList: View {
                             }
                             .padding(Space.s)
                         } else {
-                            people(list.leads, heading: list.leads.count > 1 ? "主管" : nil, highlighted: highlighted)
+                            if !list.activeLeads.isEmpty {
+                                people(list.activeLeads, heading: list.activeLeads.count > 1 ? "主管" : nil, highlighted: highlighted)
+                            } else if list.showsAllArchivedEmptyState {
+                                VStack(alignment: .leading, spacing: Space.xs) {
+                                    Text("当前没有在用主管，可从下方已归档恢复或新建主管")
+                                        .font(.system(size: Metrics.chatNote))
+                                        .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Button("新建主管") { adding = true }
+                                        .buttonStyle(ChatSecondaryButtonStyle(compact: true))
+                                        .accessibilityIdentifier("active-supervisors-empty-add")
+                                }
+                                .padding(.horizontal, Space.s)
+                                .padding(.vertical, Space.xs)
+                                .accessibilityElement(children: .contain)
+                                .accessibilityIdentifier("active-supervisors-empty")
+                            }
+                            if !list.archivedLeads.isEmpty {
+                                archivedSection(list.archivedLeads,
+                                                expandedBySearch: list.showsArchivedExpandedBySearch,
+                                                highlighted: highlighted)
+                            }
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, Space.xxs)
                         .background { OverlayScrollers().accessibilityHidden(true) }
@@ -995,10 +1124,108 @@ struct ConversationList: View {
                 }
             }
         }
+        .sheet(item: $editingBot) { item in
+            let archived = model.isSupervisorArchived(item.bot.id)
+            BotEditor(
+                client: model.client,
+                bot: item.bot,
+                isArchived: archived,
+                onToggleArchive: {
+                    if archived { unarchive(item.bot.id) } else { archive(item.bot.id) }
+                }
+            ) { saved in
+                model.savedBot(saved)
+                if BotAvatarStyle.supervisorTypes.contains(saved.type) {
+                    state.select(leadID: saved.id)
+                }
+            }
+        }
         .task(id: model.bots.map(\.id)) {
-            let leadIDs = supervisors.map(\.id)
+            let activeLeadIDs = model.activeSupervisors.map(\.id)
+            let leadIDs = activeLeadIDs.isEmpty ? supervisors.map(\.id) : activeLeadIDs
             if let picked = model.leadToRestore(routeLeadID: state.route.leadID, botIDs: leadIDs.isEmpty ? model.bots.map(\.id) : leadIDs) {
                 model.selectBot(picked)
+            }
+        }
+    }
+}
+
+/// Muted sidebar row for an archived supervisor: keeps avatar and name, allows read-only history
+/// review on click, and offers one-click restore on hover or via context menu.
+private struct ArchivedSupervisorRow: View {
+    let bot: AnpaiAPI.Bot
+    let selected: Bool
+    let highlighted: Bool
+    let showsArchivedBadge: Bool
+    let dark: Bool
+    let onSelect: () -> Void
+    let onUnarchive: () -> Void
+    let onEdit: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        HStack(spacing: Space.xxs) {
+            Button(action: onSelect) {
+                HStack(spacing: Space.s) {
+                    BotAvatar(style: BotAvatarStyle.resolve(id: bot.id, type: bot.type, avatar: bot.avatar, dark: dark),
+                              ringColor: ChatPalette.surface(selected ? .selected : .sidebar, dark: dark))
+                        .opacity(0.65)
+                    VStack(alignment: .leading, spacing: Space.xxs) {
+                        HStack(spacing: Space.xs) {
+                            Text(DisplayText.clean(bot.name))
+                                .font(.system(size: Metrics.chatList, weight: .medium))
+                                .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                            if showsArchivedBadge {
+                                Text("已归档")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(ChatPalette.surface(.hover, dark: dark), in: Capsule())
+                                    .fixedSize()
+                            }
+                        }
+                        if !showsArchivedBadge {
+                            Text("已归档")
+                                .font(.system(size: Metrics.chatCaption))
+                                .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                        }
+                    }
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.leading, Space.s)
+                .padding(.trailing, hovered ? Space.xxs : Space.s)
+                .frame(height: Metrics.chatPerson)
+            }
+            .buttonStyle(ChatRowButtonStyle(selected: selected))
+            .chatFocusRing(highlighted)
+            .accessibilityIdentifier("archived-lead-\(bot.id)")
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityAction(named: "取消归档", onUnarchive)
+
+            if hovered {
+                Button(action: onUnarchive) {
+                    Image(systemName: "arrow.uturn.backward")
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(ChatButtonStyle(radius: 6))
+                .help("取消归档")
+                .accessibilityLabel("取消归档")
+                .accessibilityIdentifier("unarchive-lead-\(bot.id)")
+                .padding(.trailing, Space.xs)
+                .transition(Motion.fade)
+            }
+        }
+        .onHover { hovered = $0 }
+        .contextMenu {
+            Button(action: onUnarchive) {
+                Label("取消归档", systemImage: "arrow.uturn.backward")
+            }
+            Divider()
+            Button(action: onEdit) {
+                Label("员工设定", systemImage: "pencil")
             }
         }
     }
@@ -1824,7 +2051,12 @@ struct ConversationView: View {
                                 .lineLimit(3)
                                 .frame(maxWidth: 420)
                         }
-                        if page == .empty {
+                        if model.selectedSupervisorIsArchived {
+                            Text("这位主管已归档")
+                            Button("取消归档") { model.unarchiveSupervisor(bot.id) }
+                                .buttonStyle(ChatSecondaryButtonStyle())
+                                .accessibilityIdentifier("conversation-unarchive-supervisor")
+                        } else if page == .empty {
                             Text("发条消息开始聊")
                         } else if model.startTitle != nil || (model.busy && model.retryStartAvailable) {
                             startButton("开始对话").buttonStyle(ChatPrimaryButtonStyle())
@@ -2007,7 +2239,15 @@ struct ConversationView: View {
                         retryStop
                     }
                     if showsReadOnly {
-                        StatusLabel(ChatStatus(.warning, "这段对话只能查看")).padding(.bottom, Space.xs)
+                        if model.selectedSupervisorIsArchived, let botID = model.selectedBotID {
+                            noticeLine(ChatStatus(.warning, "这位主管已归档，当前只读回看历史")) {
+                                Button("取消归档") { model.unarchiveSupervisor(botID) }
+                                    .accessibilityIdentifier("conversation-unarchive-supervisor")
+                            }
+                            .padding(.bottom, Space.xs)
+                        } else {
+                            StatusLabel(ChatStatus(.warning, "这段对话只能查看")).padding(.bottom, Space.xs)
+                        }
                     }
                 }
                 .font(.system(size: Metrics.chatNote))

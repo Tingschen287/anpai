@@ -972,4 +972,43 @@ extension ConversationModel {
     var chatPhase: String? {
         currentTurns.last.flatMap { ChatMessage.phase($0.state) }
     }
+
+    var selectedSupervisorIsArchived: Bool {
+        guard let bot = selectedBot, BotAvatarStyle.supervisorTypes.contains(bot.type) else { return false }
+        return archivedSupervisors.isArchived(bot.id)
+    }
+
+    func supervisorRoster(query: String = "") -> SupervisorRosterPartition {
+        let existingIDs = bots.lazy
+            .filter { BotAvatarStyle.supervisorTypes.contains($0.type) }
+            .map(\.id)
+        let validArchived = archivedSupervisors.prune(existingBotIDs: existingIDs)
+        return SupervisorRosterPartition(bots: bots, query: query, archivedIDs: validArchived)
+    }
+}
+
+/// Pure partition of supervisors into active and archived groups for the conversation sidebar,
+/// keeping search matching and order deterministic without a window.
+struct SupervisorRosterPartition: Equatable {
+    let leads: [AnpaiAPI.Bot]
+    let activeLeads: [AnpaiAPI.Bot]
+    let archivedLeads: [AnpaiAPI.Bot]
+    let isSearching: Bool
+    let noMatch: String?
+
+    var activeIDs: [String] { activeLeads.map(\.id) }
+    var archivedIDs: [String] { archivedLeads.map(\.id) }
+    var autoExpandsArchived: Bool { isSearching && !archivedLeads.isEmpty }
+    var showsAllArchivedEmptyState: Bool { !isSearching && activeLeads.isEmpty && !archivedLeads.isEmpty }
+
+    init(bots: [AnpaiAPI.Bot], query: String, archivedIDs: Set<String>) {
+        let supervisors = bots.filter { BotAvatarStyle.supervisorTypes.contains($0.type) }
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matched = supervisors.filter { term.isEmpty || DisplayText.clean($0.name).localizedCaseInsensitiveContains(term) }
+        leads = matched
+        activeLeads = matched.filter { !archivedIDs.contains($0.id) }
+        archivedLeads = matched.filter { archivedIDs.contains($0.id) }
+        isSearching = !term.isEmpty
+        noMatch = !term.isEmpty && matched.isEmpty ? "没找到「\(term)」" : nil
+    }
 }
