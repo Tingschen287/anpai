@@ -633,6 +633,123 @@ public struct StaffModelSubtitle: Equatable, Sendable {
     }
 }
 
+/// Active CLI, model, and effort level shown as a compact pill in the composer's bottom toolbar.
+/// Pure value type so resolution, formatting, and tooltip rules stay verifiable without a window.
+public struct ComposerRuntimeBadge: Equatable, Sendable {
+    public let cli: String
+    public let cliTitle: String
+    public let model: String
+    public let effortLabel: String?
+    public let tooltip: String
+    public let compactText: String
+    public let fullText: String
+
+    public init(cli: String, cliTitle: String, model: String, effortLabel: String?,
+                tooltip: String, compactText: String, fullText: String) {
+        self.cli = cli
+        self.cliTitle = cliTitle
+        self.model = model
+        self.effortLabel = effortLabel
+        self.tooltip = tooltip
+        self.compactText = compactText
+        self.fullText = fullText
+    }
+
+    public var brand: ModelBrand? {
+        if let detected = ModelBrand.detect(model: model, cli: cli) { return detected }
+        if cli.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "acp" { return .kimi }
+        return nil
+    }
+
+    public static func cliTitle(for cli: String) -> String {
+        let cleaned = clean(cli)
+        switch cleaned.lowercased() {
+        case "opencode": return "OpenCode"
+        case "codex": return "Codex"
+        case "claude-code", "claude": return "Claude Code"
+        case "acp", "kimi-acp", "kimi": return "Kimi Code"
+        case "grok": return "Grok"
+        default: return cleaned
+        }
+    }
+
+    public static func effortLabel(for effort: String) -> String? {
+        StaffModelSubtitle.effortSuffix(effort)
+    }
+
+    /// Resolves the active runtime metadata for the current conversation without fabricating placeholders:
+    /// 1) When a session is bound to `session.cli`, match the bot's executor for that CLI (falling back
+    ///    to `executors.first`), combining any runtime-reported model/effort with the executor's config.
+    /// 2) Before a session exists, use the selected bot's primary (`executors.first`) configuration.
+    /// 3) When no bot is selected or the bot has no executors, return `nil`.
+    public static func resolve(
+        bot: AnpaiAPI.Bot?,
+        session: AnpaiAPI.Session? = nil,
+        reportedModel: String? = nil,
+        reportedEffort: String? = nil
+    ) -> ComposerRuntimeBadge? {
+        guard let bot, !bot.executors.isEmpty else { return nil }
+
+        let matchingSession = session.flatMap { $0.bot_id == bot.id ? $0 : nil }
+        let sessionCLI = matchingSession.flatMap { nonEmpty($0.cli) }
+
+        let baseExecutor: AnpaiAPI.Executor
+        let rawCLI: String
+        if let sessionCLI {
+            if let matched = bot.executors.first(where: { clean($0.cli).lowercased() == sessionCLI.lowercased() }) {
+                baseExecutor = matched
+                rawCLI = clean(matched.cli)
+            } else {
+                baseExecutor = bot.executors[0]
+                rawCLI = sessionCLI
+            }
+        } else {
+            baseExecutor = bot.executors[0]
+            rawCLI = clean(baseExecutor.cli)
+        }
+
+        guard !rawCLI.isEmpty else { return nil }
+
+        let model = reportedModel.flatMap(nonEmpty) ?? clean(baseExecutor.model)
+        let effortRaw = reportedEffort.flatMap(nonEmpty) ?? clean(baseExecutor.effort)
+        let title = cliTitle(for: rawCLI)
+        let effort = effortLabel(for: effortRaw)
+
+        let fullParts = [title, model.isEmpty ? nil : model, effort].compactMap { $0 }
+        let fullText = fullParts.joined(separator: " · ")
+
+        let shortModel = clean(ModelBrand.stripProviderPrefix(model))
+        let compactParts = [title, shortModel.isEmpty ? nil : shortModel, effort].compactMap { $0 }
+        let compactText = compactParts.joined(separator: " · ")
+
+        var tooltipLines: [String] = []
+        tooltipLines.append(title == rawCLI ? "CLI：\(rawCLI)" : "CLI：\(title)（\(rawCLI)）")
+        if !model.isEmpty { tooltipLines.append("模型：\(model)") }
+        tooltipLines.append("思考程度：\(effort ?? "默认")")
+
+        return ComposerRuntimeBadge(
+            cli: rawCLI,
+            cliTitle: title,
+            model: model,
+            effortLabel: effort,
+            tooltip: tooltipLines.joined(separator: "\n"),
+            compactText: compactText,
+            fullText: fullText
+        )
+    }
+
+    private static func nonEmpty(_ value: String) -> String? {
+        let cleaned = clean(value)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    private static func clean(_ value: String) -> String {
+        DisplayText.clean(value)
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+    }
+}
+
 /// Compact tile model for the supervisor's top live workers strip: name above avatar, top-left status
 /// dot on the avatar, and a single-line task summary below.
 struct SupervisorWorkerTile: Identifiable, Equatable {
@@ -976,6 +1093,55 @@ extension ConversationModel {
     var selectedSupervisorIsArchived: Bool {
         guard let bot = selectedBot, BotAvatarStyle.supervisorTypes.contains(bot.type) else { return false }
         return archivedSupervisors.isArchived(bot.id)
+    }
+
+    var composerRuntimeBadge: ComposerRuntimeBadge? {
+        let run = selectedSession.flatMap { runtimeRun(forSessionID: $0.id) }
+        let reportedModel = run.map(\.model).flatMap(Self.nonEmptyRuntimeField) ?? latestReportedTurnModel
+        let reportedEffort = run.map(\.effort).flatMap(Self.nonEmptyRuntimeField)
+        return ComposerRuntimeBadge.resolve(
+            bot: selectedBot,
+            session: selectedSession,
+            reportedModel: reportedModel,
+            reportedEffort: reportedEffort
+        )
+    }
+
+    private var latestReportedTurnModel: String? {
+        for turn in currentTurns.reversed() {
+            for key in turn.toolEvents.keys.sorted(by: >) {
+                if let model = turn.toolEvents[key]?.payload["model"]?.string,
+                   let cleaned = Self.nonEmptyRuntimeField(model) {
+                    return cleaned
+                }
+            }
+        }
+        return nil
+    }
+
+    private func runtimeRun(forSessionID sessionID: String) -> AnpaiAPI.Run? {
+        if let finished = finishedRuns.values.first(where: { $0.run.session_id == sessionID }) {
+            return finished.run
+        }
+        for runs in taskRuns.values {
+            if let match = runs.last(where: { $0.session_id == sessionID }) {
+                return match
+            }
+        }
+        if let match = work.runs.last(where: { $0.session_id == sessionID }) {
+            return match
+        }
+        if let match = work.boardRuns.values.first(where: { $0.session_id == sessionID }) {
+            return match
+        }
+        return nil
+    }
+
+    private static func nonEmptyRuntimeField(_ raw: String) -> String? {
+        let value = DisplayText.clean(raw)
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+        return value.isEmpty ? nil : value
     }
 
     func supervisorRoster(query: String = "") -> SupervisorRosterPartition {
