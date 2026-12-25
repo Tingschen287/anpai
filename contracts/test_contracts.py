@@ -617,6 +617,56 @@ class SchemaTests(unittest.TestCase):
         fixture = next(f for f in FIXTURES if f['path'] == '/v1/connectors')
         self.assertNotIn('query', fixture)  # the legacy request carries no query at all
 
+    def test_bot_mcp_policy_fields_are_optional_and_bounded(self):
+        post_bot = next(f for f in FIXTURES if f['path'] == '/v1/bots' and f['method'] == 'post')
+        for schema_name, base in (('BotInput', post_bot['request']), ('Bot', post_bot['response'])):
+            schema = {'$ref': '#/components/schemas/' + schema_name}
+            validate(schema, base)
+            for patch in (
+                {'allowed_mcps': []},
+                {'allowed_mcps': ['mail', 'ssh-mcp-server', 'tool.v1_a']},
+                {'allow_slash_commands': False},
+                {'allow_slash_commands': True, 'allowed_mcps': ['onepage']},
+                {'allowed_mcps': [f'm{i}' for i in range(32)]},
+            ):
+                with self.subTest(schema=schema_name, patch=patch):
+                    validate(schema, base | patch)
+            for bad in (
+                {'allowed_mcps': ['']},
+                {'allowed_mcps': ['bad name']},
+                {'allowed_mcps': ['a/b']},
+                {'allowed_mcps': ['a' * 65]},
+                {'allowed_mcps': ['mail', 'mail']},
+                {'allowed_mcps': [f'm{i}' for i in range(33)]},
+                {'allowed_mcps': 'mail'},
+                {'allow_slash_commands': 'true'},
+                {'allow_slash_commands': 1},
+                {'allow_slash_commands': None},
+            ):
+                with self.subTest(schema=schema_name, bad=bad), self.assertRaises(ValidationError):
+                    validate(schema, base | bad)
+
+    def test_mcps_catalog_endpoint_shape(self):
+        op = API['paths']['/v1/mcps']['get']
+        self.assertEqual(op['operationId'], 'get_mcps')
+        schema = op['responses']['200']['content']['application/json']['schema']
+        validate(schema, {'items': []})
+        validate(schema, {'items': [
+            {'name': 'mail', 'sources': ['claude', 'opencode'], 'transport': 'stdio'},
+            {'name': 'remote.1', 'sources': ['claude'], 'transport': 'http'},
+            {'name': 'ag_tool', 'sources': ['antigravity', 'codex'], 'transport': 'unknown'},
+        ]})
+        for bad in (
+            {'items': [{'name': '', 'sources': ['claude'], 'transport': 'stdio'}]},
+            {'items': [{'name': 'bad/name', 'sources': ['claude'], 'transport': 'stdio'}]},
+            {'items': [{'name': 'mail', 'sources': [], 'transport': 'stdio'}]},
+            {'items': [{'name': 'mail', 'sources': ['claude', 'claude'], 'transport': 'stdio'}]},
+            {'items': [{'name': 'mail', 'sources': ['claude'], 'transport': 'sse'}]},
+            {'items': [{'name': 'mail', 'sources': ['claude'], 'transport': 'stdio', 'url': 'https://x'}]},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                validate(schema, bad)
+
     def test_resume_requires_bound_human_proof(self):
         request = {'lease_id':'lease-1','generation':1,'confirm':True,'proof':'x'*32}
         validate({'$ref':'#/components/schemas/ResumeInput'}, request)

@@ -146,6 +146,7 @@ class CLIProbe:
             'acp': rb'(?:kimi(?:, version)? |Kimi Code (?:CLI )?v?)?([0-9]+\.[0-9]+\.[0-9]+)',
             'opencode': rb'opencode v?([0-9]+\.[0-9]+\.[0-9]+)',
             'grok': rb'grok ([0-9]+\.[0-9]+\.[0-9]+)(?: \([a-f0-9]+, public [0-9.]+\) \[unified\])?',
+            'antigravity': rb'([0-9]+\.[0-9]+\.[0-9]+)',
         }
         match = re.fullmatch(banners[self.cli], result.stdout.strip()) if self.cli in banners else None
         self._version = match[1].decode('ascii') if match else None
@@ -241,12 +242,37 @@ class ClaudeCode(Connector):
         else:
             path = workspace_directory(self.workspace, spec['workdir'])
         effort = executor.get('effort')
-        self.sessions[spec['id']] = Session(spec['id'], str(path), resource, native, fresh=fresh,
-                                            model=executor.get('model'),
-                                            effort=effort if effort in EFFORTS else None, external=external,
-                                            external_dir_identity=spec.get('_external_dir_identity') if external else None,
-                                            restricted=self._restricted(spec, external))
+        restricted = self._restricted(spec, external)
+        allowed_mcps, allow_slash_commands = self._supervisor_policy(spec, restricted, external)
+        self.sessions[spec['id']] = Session(
+            spec['id'], str(path), resource, native, fresh=fresh,
+            model=executor.get('model'),
+            effort=effort if effort in EFFORTS else None, external=external,
+            external_dir_identity=spec.get('_external_dir_identity') if external else None,
+            restricted=restricted,
+            allowed_mcps=allowed_mcps,
+            allow_slash_commands=allow_slash_commands,
+        )
         return native
+
+    def _supervisor_policy(self, spec, restricted, external):
+        """Only an owner human supervisor session may opt into local MCPs or slash commands."""
+        if not restricted or external or spec.get('origin') == 'event' or not spec.get('bot_id'):
+            return (), False
+        try:
+            bot = self.store.get_bot(spec['bot_id'], spec.get('bot_version'))
+            definition = bot['definition']
+            if spec.get('bot_version') is not None and hasattr(self.store, '_session_bot_definition'):
+                current = self.store.get_bot(spec['bot_id'])
+                definition = self.store._session_bot_definition(spec, current)
+        except (StoreError, KeyError, TypeError, ValueError):
+            return (), False
+        if not isinstance(definition, dict) or definition.get('trust') != 'owner':
+            return (), False
+        raw_mcps = definition.get('allowed_mcps') or ()
+        if not isinstance(raw_mcps, (list, tuple)):
+            raw_mcps = ()
+        return tuple(raw_mcps), bool(definition.get('allow_slash_commands', False))
 
     def _restricted(self, spec, external):
         """A human session of a supervisor Bot launches under the verified tool policy, decided by

@@ -526,6 +526,8 @@ final class ConversationModel {
         capability = nil
         capabilityID = UUID()
         pictureCapabilityFailure = nil
+        slashMenuDismissed = false
+        slashSelectedIndex = 0
     }
 
     @discardableResult
@@ -754,7 +756,151 @@ final class ConversationModel {
             guard let key = selectedDraftKey else { return }
             var state = drafts[key] ?? DraftState()
             guard state.text != newValue else { return }
+            let hadSlashQuery = SlashCommandQuery.parse(draft: state.text) != nil
             state.text = newValue; state.version += 1; drafts[key] = state
+            if SlashCommandQuery.parse(draft: newValue) != nil {
+                ensureSlashCommandsLoaded(refreshIfStale: !hadSlashQuery)
+            }
+            slashMenuDismissed = false
+            slashSelectedIndex = 0
+        }
+    }
+    private(set) var slashCommands: [SlashCommandItem] = SlashCommandCatalog.builtinItems
+    private(set) var slashSelectedIndex: Int = 0
+    private(set) var slashMenuDismissed: Bool = false
+    @ObservationIgnored private var slashCommandsLoaded = false
+    @ObservationIgnored private var slashCommandsPinned = false
+    @ObservationIgnored private var lastSlashScanAt: Date?
+    @ObservationIgnored var slashCommandLoader: () -> [SlashCommandItem] = { SlashCommandCatalog.load() }
+    private static let slashCacheTTL: TimeInterval = 30
+
+    func setSlashCommands(_ items: [SlashCommandItem]) {
+        slashCommands = items
+        slashCommandsLoaded = true
+        slashCommandsPinned = true
+        slashSelectedIndex = 0
+    }
+
+    func reloadSlashCommands() {
+        slashCommandsPinned = false
+        slashCommands = slashCommandLoader()
+        slashCommandsLoaded = true
+        lastSlashScanAt = now()
+        let count = slashCandidates.count
+        if count == 0 {
+            slashSelectedIndex = 0
+        } else if slashSelectedIndex >= count {
+            slashSelectedIndex = count - 1
+        }
+    }
+
+    func ensureSlashCommandsLoaded(refreshIfStale: Bool = false) {
+        guard !slashCommandsPinned else { return }
+        if !slashCommandsLoaded {
+            reloadSlashCommands()
+            return
+        }
+        if refreshIfStale,
+           let last = lastSlashScanAt,
+           now().timeIntervalSince(last) > Self.slashCacheTTL {
+            reloadSlashCommands()
+        }
+    }
+
+    var slashQuery: String? {
+        canType ? SlashCommandQuery.parse(draft: draft) : nil
+    }
+
+    var slashCandidates: [SlashCommandItem] {
+        guard let query = slashQuery, !slashMenuDismissed else { return [] }
+        return SlashCommandCatalog.filter(items: slashCommands, query: query)
+    }
+
+    var isSlashMenuOpen: Bool { !slashCandidates.isEmpty }
+
+    var selectedSlashCommand: SlashCommandItem? {
+        let items = slashCandidates
+        guard !items.isEmpty else { return nil }
+        return items[min(max(0, slashSelectedIndex), items.count - 1)]
+    }
+
+    func selectSlashIndex(_ index: Int) {
+        let count = slashCandidates.count
+        guard count > 0 else { slashSelectedIndex = 0; return }
+        slashSelectedIndex = min(max(0, index), count - 1)
+    }
+
+    func moveSlashSelection(_ step: Int) {
+        let count = slashCandidates.count
+        guard count > 0 else { slashSelectedIndex = 0; return }
+        let current = min(max(0, slashSelectedIndex), count - 1)
+        slashSelectedIndex = ((current + step) % count + count) % count
+    }
+
+    func dismissSlashMenu() {
+        slashMenuDismissed = true
+    }
+
+    func completeSlashCommand(_ item: SlashCommandItem) {
+        draft = "/\(item.name) "
+        slashMenuDismissed = false
+        slashSelectedIndex = 0
+    }
+
+    func clearDraft() {
+        guard let key = selectedDraftKey else { return }
+        let version = (drafts[key]?.version ?? 0) + 1
+        drafts[key] = DraftState(text: "", pictures: [], version: version)
+        pictureIssue = nil
+        slashMenuDismissed = false
+        slashSelectedIndex = 0
+    }
+
+    var canArchiveSelectedSupervisor: Bool {
+        guard let bot = selectedBot else { return false }
+        return BotAvatarStyle.supervisorTypes.contains(bot.type) && !archivedSupervisors.isArchived(bot.id)
+    }
+
+    func resolvedOutgoingText(_ text: String, in session: AnpaiAPI.Session) -> String {
+        guard text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") else { return text }
+        ensureSlashCommandsLoaded()
+        let trust = selectedBot?.trust ?? "external"
+        let isExternal = session.origin != "human"
+        return SlashCommandExpander.resolveOutgoing(
+            text: text,
+            items: slashCommands,
+            trust: trust,
+            isExternal: isExternal
+        )
+    }
+
+    @discardableResult
+    func executeBuiltinSlashCommand(
+        _ command: BuiltinSlashCommand,
+        onStartNewSession: (() async -> Void)? = nil,
+        onOpenModelSettings: (() -> Void)? = nil
+    ) async -> Bool {
+        clearDraft()
+        switch command {
+        case .new:
+            if let onStartNewSession {
+                await onStartNewSession()
+            } else {
+                await startSession(forceNew: true)
+            }
+            return true
+        case .model:
+            onOpenModelSettings?()
+            return true
+        case .stop:
+            await interrupt()
+            return true
+        case .archive:
+            guard canArchiveSelectedSupervisor, let botID = selectedBotID else { return false }
+            archiveSupervisor(botID)
+            return true
+        case .clear:
+            return true
         }
     }
     var connection: ConnectionState = .connecting { didSet { if oldValue != connection { resetEditor() } } }
@@ -1611,13 +1757,18 @@ final class ConversationModel {
         let replies = history.dropFirst(start + 1).prefix { $0.isReply }.map(\.text).joined()
         return replies == turn.text
     }
-    func startSession() async {
+    func startSession(forceNew: Bool = false) async {
         guard !busy, connection == .connected else { return }
         let pending: PendingStart
         if let key = selectedDraftKey, let existing = pendingStarts[key] {
             pending = existing
         } else {
-            guard startTitle != nil, let bot = selectedBot, let key = selectedDraftKey else { return }
+            let allowed = forceNew
+                ? (selectedBot != nil && !selectedSupervisorIsArchived && !isReadOnly && activeTurn == nil
+                   && !retryStartAvailable && !retryResumeAvailable && !retrySendAvailable
+                   && !retryInterruptAvailable && !retryInboxResumeAvailable)
+                : (startTitle != nil)
+            guard allowed, let bot = selectedBot, let key = selectedDraftKey else { return }
             pending = PendingStart(body: .init(bot_id: bot.id, workdir: bot.studio), key: UUID().uuidString,
                                    conversationKey: key, originSessionID: selectedSessionID)
             pendingStarts[key] = pending
@@ -1976,6 +2127,10 @@ final class ConversationModel {
     }
     /// Send the draft: the echo appears at once and the box empties; the text stays in the echo.
     func send() async {
+        if canType, draftPictures.isEmpty, let builtin = SlashCommandQuery.parseBuiltin(draft: draft) {
+            _ = await executeBuiltinSlashCommand(builtin)
+            return
+        }
         guard canSend, let session = selectedSession, let key = selectedDraftKey else { return }
         let captured = drafts[key] ?? DraftState()
         guard !captured.pictures.isEmpty || !captured.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
@@ -1985,9 +2140,12 @@ final class ConversationModel {
             await refreshPictures()
             guard editor == editorID, selectedDraftKey == key, captured.version == draftVersion, canSend else { return }
         }
+        let outgoingText = resolvedOutgoingText(captured.text, in: session)
         drafts[key] = DraftState(text: "", version: captured.version + 1)
         pictureIssue = nil
-        await submitNew(captured.text, to: session, pictures: captured.pictures, clearedVersion: captured.version + 1)
+        slashMenuDismissed = false
+        slashSelectedIndex = 0
+        await submitNew(outgoingText, to: session, pictures: captured.pictures, clearedVersion: captured.version + 1)
     }
     /// Sends a message that was not delivered again, as a new request with a new identity.
     func retryEcho(_ mid: String) async {

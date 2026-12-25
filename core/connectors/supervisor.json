@@ -41,6 +41,13 @@
         "proof": "debug config 排除插件、附加指令和同名 MCP，覆盖禁用全部用户 MCP。debug agents 核验 build 最后一条 deny * 后只放行五个指定的 anpai 工具。",
         "session_adapter": "acp.py"
       }
+    },
+    "antigravity": {
+      "reason": "Antigravity CLI 尚未证明可以对主管会话关闭执行工具并只启用指定能力。",
+      "mapping": {
+        "current": "agy -p \"\" --input-format stream-json --output-format stream-json",
+        "required": "可验证的原生工具禁用和独立的指定工具入口"
+      }
     }
   }
 }

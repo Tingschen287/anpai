@@ -50,7 +50,12 @@ public enum AnpaiAPI {
         public var brief: String
         public var listen: ListenRules
         public var trust: String
-        public init(name: String, avatar: String, type: String, mode: String, executors: [Executor], studio: String, brief: String, listen: ListenRules, trust: String) {
+        public var allowed_mcps: [String]?
+        public var allow_slash_commands: Bool?
+
+        public init(name: String, avatar: String, type: String, mode: String, executors: [Executor],
+                    studio: String, brief: String, listen: ListenRules, trust: String,
+                    allowed_mcps: [String]? = nil, allow_slash_commands: Bool? = nil) {
             self.name = name
             self.avatar = avatar
             self.type = type
@@ -60,6 +65,35 @@ public enum AnpaiAPI {
             self.brief = brief
             self.listen = listen
             self.trust = trust
+            self.allowed_mcps = allowed_mcps
+            self.allow_slash_commands = allow_slash_commands
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case name, avatar, type, mode, executors, studio, brief, listen, trust
+            case allowed_mcps, allow_slash_commands
+        }
+
+        public func encode(to encoder: any Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(name, forKey: .name)
+            try c.encode(avatar, forKey: .avatar)
+            try c.encode(type, forKey: .type)
+            try c.encode(mode, forKey: .mode)
+            try c.encode(executors, forKey: .executors)
+            try c.encode(studio, forKey: .studio)
+            try c.encode(brief, forKey: .brief)
+            try c.encode(listen, forKey: .listen)
+            try c.encode(trust, forKey: .trust)
+            // Non-owner roles must never send non-empty allowed_mcps or allow_slash_commands: true.
+            if trust == "owner" {
+                if let mcps = allowed_mcps, !mcps.isEmpty {
+                    try c.encode(mcps, forKey: .allowed_mcps)
+                }
+                if allow_slash_commands == true {
+                    try c.encode(true, forKey: .allow_slash_commands)
+                }
+            }
         }
     }
     public struct Bot: Codable, Sendable, Equatable {
@@ -72,8 +106,28 @@ public enum AnpaiAPI {
         public var brief: String
         public var listen: ListenRules
         public var trust: String
+        public var allowed_mcps: [String]?
+        public var allow_slash_commands: Bool?
         public var id: String
         public var version: Int
+    }
+    public struct LocalMCPItem: Codable, Sendable, Equatable, Identifiable {
+        public var name: String
+        public var sources: [String]
+        public var transport: String
+        public var id: String { name }
+
+        public init(name: String, sources: [String], transport: String) {
+            self.name = name
+            self.sources = sources
+            self.transport = transport
+        }
+    }
+    public struct LocalMCPList: Codable, Sendable, Equatable {
+        public var items: [LocalMCPItem]
+        public init(items: [LocalMCPItem]) {
+            self.items = items
+        }
     }
     public struct BotVersion: Codable, Sendable, Equatable {
         public var bot_id: String

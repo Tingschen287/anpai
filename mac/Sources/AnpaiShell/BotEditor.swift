@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import LiangUI
 import Observation
 import SwiftUI
 import UniformTypeIdentifiers
@@ -113,6 +114,7 @@ enum ModelCatalog {
         case "claude-code": ["sonnet"]
         case "acp": ["kimi-code/kimi-for-coding"]
         case "grok": ["grok-4.7"]
+        case "antigravity": ["gemini-4-neon-high", "gemini-helium-high", "gemini-4-hydrogen-high"]
         default: []
         }
     }
@@ -205,6 +207,7 @@ struct EffortSupport: Equatable {
         case "codex": ["low", "medium", "high", "xhigh", "max"]
         case "opencode": ["default", "low", "medium", "high"]
         case "claude-code", "claude": ["default", "low", "medium", "high", "xhigh", "max"]
+        case "antigravity", "agy": ["default", "low", "medium", "high", "xhigh", "max"]
         case "acp", "kimi-acp", "kimi", "grok": ["default"]
         default: nil
         }
@@ -241,10 +244,11 @@ struct EffortSupport: Equatable {
     }
 }
 
-/// Visual brand mark for an executor CLI: reuses `ModelBrand` from `Brand.swift` wherever possible,
-/// with a dedicated geometric mark for OpenCode and a clean terminal fallback for custom CLIs.
+/// Visual brand mark for an executor CLI: reuses `ModelBrand` from `Brand.swift` and Liang `SourceLogo`
+/// wherever possible, with a dedicated geometric mark for OpenCode and a clean terminal fallback for custom CLIs.
 enum ExecutorBrand: Equatable, Sendable {
     case model(ModelBrand)
+    case liang(sourceID: String)
     case opencode
     case generic
 }
@@ -269,6 +273,7 @@ struct ExecutorPresentation: Equatable, Sendable {
         case "opencode": return "OpenCode"
         case "acp", "kimi-acp", "kimi": return "Kimi Code"
         case "grok": return "Grok"
+        case "antigravity", "agy": return "Antigravity"
         default: return DisplayText.clean(trimmed)
         }
     }
@@ -281,6 +286,7 @@ struct ExecutorPresentation: Equatable, Sendable {
         case "opencode": return .opencode
         case "acp", "kimi-acp", "kimi": return .model(.kimi)
         case "grok": return .model(.grok)
+        case "antigravity", "agy": return .liang(sourceID: "antigravity")
         default:
             if let detected = ModelBrand.detect(model: "", cli: trimmed) {
                 return .model(detected)
@@ -334,6 +340,9 @@ struct ExecutorBrandIcon: View {
         switch brand {
         case .model(let modelBrand):
             ModelBrandIcon(brand: modelBrand, size: size)
+        case .liang(let sourceID):
+            SourceLogo(id: sourceID, size: size)
+                .accessibilityHidden(true)
         case .opencode:
             Canvas { context, canvasSize in
                 let scale = min(canvasSize.width, canvasSize.height) / 16
@@ -357,6 +366,33 @@ struct ExecutorBrandIcon: View {
                 .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
                 .frame(width: size, height: size)
                 .accessibilityHidden(true)
+        }
+    }
+}
+
+/// One row in the owner supervisor's local MCP whitelist section.
+struct LocalMCPChoice: Identifiable, Equatable, Sendable {
+    let name: String
+    let sources: [String]
+    let transport: String
+    let detectedLocally: Bool
+    var id: String { name }
+
+    static func sourceLabel(_ source: String) -> String {
+        switch source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "claude", "claude-code": return "Claude"
+        case "opencode": return "OpenCode"
+        case "antigravity", "agy": return "Antigravity"
+        case "codex": return "Codex"
+        default: return DisplayText.clean(source)
+        }
+    }
+
+    var transportLabel: String? {
+        switch transport.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "stdio": return "stdio"
+        case "http": return "http"
+        default: return nil
         }
     }
 }
@@ -385,6 +421,8 @@ final class BotEditorModel {
         let studio: String
         let brief: String
         let executors: [[String]]
+        let allowedMCPs: [String]
+        let allowSlashCommands: Bool
     }
     private static let defaultCLI = "claude-code"
     private var baseline: Draft?
@@ -405,6 +443,12 @@ final class BotEditorModel {
     var studio: String
     var brief: String
     var executors: [ExecutorRow]
+    var allowedMCPs: Set<String>
+    var allowSlashCommands: Bool
+    private(set) var localMCPs: [AnpaiAPI.LocalMCPItem] = []
+    private(set) var localMCPsLoaded = false
+    private(set) var localMCPsLoading = false
+    private(set) var localMCPsError: String?
     /// One message for what no single box owns (service outcomes). Box-level hints come from `problems`.
     var error: String?
     var errorDetail: String?
@@ -446,6 +490,8 @@ final class BotEditorModel {
         brief = bot?.brief ?? ""
         executors = bot?.executors.map { ExecutorRow(cli: $0.cli, model: $0.model, effort: $0.effort, source: $0) }
             ?? [ExecutorRow(cli: Self.defaultCLI, model: "sonnet", effort: "high")]
+        allowedMCPs = Set(bot?.allowed_mcps ?? [])
+        allowSlashCommands = bot?.allow_slash_commands ?? false
         baseline = draft
     }
 
@@ -457,6 +503,8 @@ final class BotEditorModel {
         brief = bot.brief
         studio = WorkspacePath.display(bot.studio)
         executors = bot.executors.map { ExecutorRow(cli: $0.cli, model: $0.model, effort: $0.effort, source: $0) }
+        allowedMCPs = Set(bot.allowed_mcps ?? [])
+        allowSlashCommands = bot.allow_slash_commands ?? false
         baseline = draft
         submitted = false
         leftExecutorBoxes = []
@@ -758,10 +806,74 @@ final class BotEditorModel {
         let value = Self.trimmed(row.effort)
         return value.isEmpty || EffortLevel(rawValue: value) != nil ? nil : DisplayText.clean(value)
     }
+    var trust: String { original?.trust ?? "owner" }
+
+    /// Only local `owner` human supervisors may configure local MCP whitelists or slash commands.
+    var supportsSupervisorToolsPolicy: Bool {
+        BotAvatarStyle.supervisorTypes.contains(role) && trust == "owner"
+    }
+
+    private var effectiveAllowedMCPs: [String] {
+        supportsSupervisorToolsPolicy ? allowedMCPs.sorted() : []
+    }
+
+    private var effectiveAllowSlashCommands: Bool {
+        supportsSupervisorToolsPolicy && allowSlashCommands
+    }
+
+    var mcpChoices: [LocalMCPChoice] {
+        var byName: [String: LocalMCPChoice] = [:]
+        for item in localMCPs {
+            byName[item.name] = LocalMCPChoice(
+                name: item.name,
+                sources: item.sources,
+                transport: item.transport,
+                detectedLocally: true
+            )
+        }
+        let retained = allowedMCPs.union(original?.allowed_mcps ?? [])
+        for name in retained where byName[name] == nil {
+            byName[name] = LocalMCPChoice(
+                name: name,
+                sources: [],
+                transport: "unknown",
+                detectedLocally: false
+            )
+        }
+        return byName.values.sorted { $0.name < $1.name }
+    }
+
+    func isMCPAllowed(_ name: String) -> Bool {
+        allowedMCPs.contains(name)
+    }
+
+    func toggleAllowedMCP(_ name: String) {
+        if allowedMCPs.contains(name) {
+            allowedMCPs.remove(name)
+        } else {
+            allowedMCPs.insert(name)
+        }
+    }
+
+    func loadLocalMCPs() async {
+        localMCPsLoading = true
+        defer { localMCPsLoading = false }
+        do {
+            localMCPs = try await client.localMCPs()
+            localMCPsLoaded = true
+            localMCPsError = nil
+        } catch {
+            localMCPsLoaded = true
+            localMCPsError = "暂时读不到本机 MCP 目录，仍可正常保存当前设置"
+        }
+    }
+
     private var draft: Draft {
         Draft(name: Self.trimmed(name), avatar: avatar, role: role, studio: WorkspacePath.relative(studio) ?? Self.trimmed(studio),
               brief: Self.trimmed(brief),
-              executors: executors.map { [Self.trimmed($0.cli), Self.trimmed($0.model), Self.trimmed($0.effort)] })
+              executors: executors.map { [Self.trimmed($0.cli), Self.trimmed($0.model), Self.trimmed($0.effort)] },
+              allowedMCPs: effectiveAllowedMCPs,
+              allowSlashCommands: effectiveAllowSlashCommands)
     }
 
     var isDirty: Bool { draft != baseline }
@@ -809,10 +921,13 @@ final class BotEditorModel {
             }
             let directory = WorkspacePath.relative(studio) ?? studio
             let values = executors.map { AnpaiAPI.Executor(cli: Self.trimmed($0.cli), model: Self.trimmed($0.model), effort: Self.trimmed($0.effort), reasoning: $0.reasoning) }
+            let policyMCPs: [String]? = supportsSupervisorToolsPolicy && !effectiveAllowedMCPs.isEmpty ? effectiveAllowedMCPs : nil
+            let policySlash: Bool? = supportsSupervisorToolsPolicy && effectiveAllowSlashCommands ? true : nil
             let input = AnpaiAPI.BotInput(name: Self.trimmed(name), avatar: avatar, type: role,
                                          mode: original?.mode ?? (role == "supervisor" ? "resident" : "oneshot"), executors: values,
                                          studio: directory, brief: Self.trimmed(brief),
-                                         listen: original?.listen ?? .init(version: 1, rules: []), trust: original?.trust ?? "owner")
+                                         listen: original?.listen ?? .init(version: 1, rules: []), trust: trust,
+                                         allowed_mcps: policyMCPs, allow_slash_commands: policySlash)
             pending = Pending(input: input, key: UUID().uuidString, botID: original?.id, version: original?.version)
         }
         guard let request = pending else { return nil }
@@ -853,6 +968,8 @@ final class BotEditorModel {
             original = bot
             name = bot.name; avatar = bot.avatar; role = bot.type; brief = bot.brief; studio = WorkspacePath.display(bot.studio)
             executors = bot.executors.map { ExecutorRow(cli: $0.cli, model: $0.model, effort: $0.effort, source: $0) }
+            allowedMCPs = Set(bot.allowed_mcps ?? [])
+            allowSlashCommands = bot.allow_slash_commands ?? false
             baseline = draft
             submitted = false; leftExecutorBoxes = []; effortNeedsChoice = []; pendingEffortSync = []; rowNotice = nil
             error = nil; errorDetail = nil; conflict = false
@@ -1710,6 +1827,11 @@ struct BotEditor: View {
         }
         .task { await editor.load() }
         .task { await editor.loadCatalogs() }
+        .task(id: editor.supportsSupervisorToolsPolicy) {
+            if editor.supportsSupervisorToolsPolicy, (!editor.localMCPsLoaded || editor.localMCPsError != nil) {
+                await editor.loadLocalMCPs()
+            }
+        }
         .onChange(of: focus) { old, _ in
             if case .cli(let id)? = old { editor.leftExecutorBoxes.insert(id) }
         }
@@ -2034,7 +2156,163 @@ struct BotEditor: View {
                 .accessibilityIdentifier("bot-executor-add")
             }
             .id(BotEditorModel.Field.executors)
+
+            // MARK: Supervisor tools & MCP whitelist (owner human supervisor only)
+            if editor.supportsSupervisorToolsPolicy {
+                supervisorToolsSection
+            }
         }
+    }
+
+    private var supervisorToolsSection: some View {
+        @Bindable var editor = self.editor
+        return VStack(alignment: .leading, spacing: Space.xs) {
+            Text("权限与工具")
+                .font(.system(size: Metrics.chatNote, weight: .semibold))
+                .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
+
+            VStack(alignment: .leading, spacing: Space.s) {
+                HStack(alignment: .top, spacing: Space.s) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("允许 / 指令与本机 Skills")
+                            .font(.system(size: Metrics.chatNote, weight: .medium))
+                            .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
+                        Text("仅对本机 owner 人类主管生效，外部事件会话始终强隔离")
+                            .font(.system(size: Metrics.chatCaption))
+                            .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: Space.s)
+                    Toggle("", isOn: $editor.allowSlashCommands)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .accessibilityLabel("允许 / 指令与本机 Skills")
+                        .accessibilityIdentifier("bot-allow-slash-commands")
+                }
+
+                Hairline()
+
+                VStack(alignment: .leading, spacing: Space.xs) {
+                    HStack(spacing: Space.xs) {
+                        Text("本机 MCP 白名单")
+                            .font(.system(size: Metrics.chatCaption, weight: .medium))
+                            .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                        if !editor.allowedMCPs.isEmpty {
+                            Text("已选 \(editor.allowedMCPs.count) 项")
+                                .font(.system(size: 11))
+                                .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                        }
+                        Spacer(minLength: 0)
+                        if editor.localMCPsLoading {
+                            ProgressView().controlSize(.small)
+                        } else if editor.localMCPsError != nil {
+                            Button("重试") { Task { await editor.loadLocalMCPs() } }
+                                .buttonStyle(TextButtonStyle())
+                                .focusEffectDisabled()
+                                .accessibilityIdentifier("bot-mcp-retry")
+                        }
+                    }
+
+                    if let mcpError = editor.localMCPsError {
+                        Text(mcpError)
+                            .font(.system(size: Metrics.chatCaption))
+                            .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("bot-mcp-error")
+                    }
+
+                    if editor.mcpChoices.isEmpty {
+                        if editor.localMCPsLoaded && editor.localMCPsError == nil {
+                            Text("本机暂未扫描到可用 MCP 服务")
+                                .font(.system(size: Metrics.chatCaption))
+                                .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                                .accessibilityIdentifier("bot-mcp-empty")
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(editor.mcpChoices) { item in
+                                mcpOptionRow(item)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(Space.s)
+            .background(ChatPalette.surface(.card, dark: dark),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(ChatPalette.edge(dark))
+                    .allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("bot-supervisor-tools-section")
+    }
+
+    private func mcpOptionRow(_ item: LocalMCPChoice) -> some View {
+        let checked = editor.isMCPAllowed(item.name)
+        return Button {
+            editor.toggleAllowedMCP(item.name)
+        } label: {
+            HStack(spacing: Space.xs) {
+                Image(systemName: checked ? "checkmark.square.fill" : "square")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(checked ? ChatPalette.focus(dark) : ChatPalette.ink(.mute, dark: dark))
+                    .frame(width: 16, height: 16)
+                    .accessibilityHidden(true)
+
+                Text(DisplayText.clean(item.name))
+                    .font(.system(size: Metrics.chatNote, weight: checked ? .semibold : .regular, design: .monospaced))
+                    .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer(minLength: Space.xs)
+
+                if !item.detectedLocally {
+                    Text("未在本机检出")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(ShellPalette.blockedText(dark))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(ChatTone.warning.hint(dark: dark) ?? .clear, in: Capsule())
+                        .lineLimit(1)
+                }
+
+                ForEach(item.sources, id: \.self) { source in
+                    Text(LocalMCPChoice.sourceLabel(source))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(ChatPalette.surface(.bubble, dark: dark), in: Capsule())
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(ChatPalette.line(dark), lineWidth: 0.75)
+                                .allowsHitTesting(false).accessibilityHidden(true)
+                        }
+                        .lineLimit(1)
+                }
+
+                if let transport = item.transportLabel {
+                    Text(transport)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                        .lineLimit(1)
+                }
+            }
+            .padding(.horizontal, Space.xs)
+            .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(ChatRowButtonStyle(selected: checked))
+        .focusEffectDisabled()
+        .accessibilityLabel(item.name)
+        .accessibilityValue(checked ? "已启用" : "未启用")
+        .accessibilityAddTraits(checked ? [.isSelected] : [])
+        .accessibilityIdentifier("bot-mcp-option-\(item.name)")
     }
 
     private var rolePicker: some View {

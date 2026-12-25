@@ -4,6 +4,7 @@ import LiangCore
 import LiangUI
 import Observation
 import Quotas
+import SQLite3
 
 private final class RefreshLoop {
     var task: Task<Void, Never>?
@@ -18,33 +19,42 @@ public final class LiveQuotaModel: ShellChannelDataSource {
     private var core: QuotaModel
     private var configOverride: LocalConfig?
     private let persistentSnapshotURL: URL?
+    private let usageDetailsURL: URL?
+    private let now: @Sendable () -> Date
     private let refreshInterval: Duration
     /// Waits out the refresh interval. Tests substitute a pause they release themselves.
     private let pause: @Sendable (Duration) async throws -> Void
     private let refreshLoop = RefreshLoop()
     private let launch: (@escaping @MainActor () async -> Void) -> Task<Void, Never>
+    @ObservationIgnored private var channelUsageCache: ChannelUsageCache?
 
     public convenience init(core: QuotaModel, refreshInterval: Duration = .seconds(180)) {
-        self.init(core: core, persistentSnapshotURL: nil, refreshInterval: refreshInterval,
+        self.init(core: core, persistentSnapshotURL: nil, usageDetailsURL: nil, refreshInterval: refreshInterval,
                   pause: { try await Task.sleep(for: $0) },
                   launch: { operation in Task { await operation() } })
     }
 
-    init(core: QuotaModel, persistentSnapshotURL: URL? = nil, refreshInterval: Duration,
-         pause: @escaping @Sendable (Duration) async throws -> Void,
-         launch: @escaping (@escaping @MainActor () async -> Void) -> Task<Void, Never>) {
+    init(core: QuotaModel, persistentSnapshotURL: URL? = nil, usageDetailsURL: URL? = nil,
+         now: @escaping @Sendable () -> Date = { SyntheticRows.renderClock ?? Date() },
+         refreshInterval: Duration = .seconds(180),
+         pause: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+         launch: @escaping (@escaping @MainActor () async -> Void) -> Task<Void, Never> = { operation in Task { await operation() } }) {
         self.core = core
         self.persistentSnapshotURL = persistentSnapshotURL
+        self.usageDetailsURL = usageDetailsURL
+        self.now = now
         self.refreshInterval = refreshInterval
         self.pause = pause
         self.launch = launch
     }
 
     public convenience init() {
-        let configuredURL = Self.snapshotURL(in: FileManager.default.homeDirectoryForCurrentUser)
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let configuredURL = Self.snapshotURL(in: home)
         let snapshotURL = Self.resolvedSnapshotURL(for: configuredURL)
         self.init(core: QuotaModel(snapshots: LastSuccessfulSnapshots(url: snapshotURL)),
                   persistentSnapshotURL: snapshotURL,
+                  usageDetailsURL: Self.usageDetailsURL(in: home),
                   refreshInterval: .seconds(180),
                   pause: { try await Task.sleep(for: $0) },
                   launch: { operation in Task { await operation() } })
@@ -53,6 +63,10 @@ public final class LiveQuotaModel: ShellChannelDataSource {
     static func snapshotURL(in home: URL) -> URL {
         home.appendingPathComponent("Library/Application Support/Anpai", isDirectory: true)
             .appendingPathComponent("quota-snapshots.json")
+    }
+
+    static func usageDetailsURL(in home: URL) -> URL {
+        home.appendingPathComponent(".liang/usage-details.sqlite")
     }
 
     static func legacySnapshotBackupURL(for snapshotURL: URL) -> URL {
@@ -156,7 +170,7 @@ public final class LiveQuotaModel: ShellChannelDataSource {
     public var lastRefresh: Date? { core.lastRefresh }
     public var isRefreshing: Bool { core.isRefreshing }
     public var wantsYear: Bool { core.wantsYear }
-    public var quotaDisplayTime: Date { SyntheticRows.renderClock ?? Date() }
+    public var quotaDisplayTime: Date { now() }
 
     // The shell keeps unavailable personal sources visible as unknown rings,
     // plus Liang's model-family ring when local logs or a shared plan give it data.
@@ -245,16 +259,51 @@ public final class LiveQuotaModel: ShellChannelDataSource {
         }
     }
 
-    public func refresh() async { await core.refresh() }
+    public func refresh() async {
+        await core.refresh()
+        channelUsageCache = nil
+    }
     public func showYear() async { await core.showYear() }
 
     public func applyConfig(_ updated: LocalConfig) {
         configOverride = updated
+        channelUsageCache = nil
         guard let snapshotURL = persistentSnapshotURL else { return }
         core = QuotaModel(snapshots: .init(url: snapshotURL), config: updated)
         Task { @MainActor [weak self] in
             await self?.refresh()
         }
+    }
+
+    /// Reads local attributed usage for an independent channel from Liang's
+    /// local usage detail store (`~/.liang/usage-details.sqlite`, read-only).
+    /// Matches Liang's `RingUsage.project` semantics: explicit channel attribution only,
+    /// excluding `"official"` and `"archive/*"`.
+    public func shellChannelUsage(for channelID: String, span: UsageSpan) -> RingUsage? {
+        _ = core.lastRefresh
+        guard !channelID.isEmpty, channelID != "official", let usageDetailsURL else { return nil }
+        let now = quotaDisplayTime
+        let slices = cachedChannelUsageSlices(at: usageDetailsURL, now: now)
+        return ChannelUsageProjection.project(slices, channelID: channelID, span: span, now: now)
+    }
+
+    private func cachedChannelUsageSlices(at url: URL, now: Date,
+                                          timeZone: TimeZone = .current) -> [ChannelUsageSlice] {
+        guard let stamp = ChannelUsageReader.fileStamp(at: url) else {
+            channelUsageCache = nil
+            return []
+        }
+        let window = ChannelUsageProjection.weekWindow(containing: now, timeZone: timeZone)
+        if let cached = channelUsageCache,
+           cached.stamp == stamp,
+           cached.mondayKey == window.mondayKey,
+           cached.todayKey == window.todayKey {
+            return cached.slices
+        }
+        let slices = ChannelUsageReader.readSlices(at: url, fromDay: window.mondayKey, throughDay: window.todayKey)
+        channelUsageCache = ChannelUsageCache(stamp: stamp, mondayKey: window.mondayKey,
+                                              todayKey: window.todayKey, slices: slices)
+        return slices
     }
 
     public func makeChannelSettingsState(saveURL: URL? = LocalConfig.defaultURL) -> SettingsState {
@@ -424,5 +473,215 @@ public final class LiveQuotaModel: ShellChannelDataSource {
             }
         }
         return candidates.min { $0.quota.percentRemaining < $1.quota.percentRemaining }
+    }
+}
+
+struct ChannelUsageSlice: Sendable, Equatable {
+    let source: String
+    let day: String
+    let hour: Int?
+    let model: String?
+    let channel: String
+    let input: Int
+    let output: Int
+    let cacheWrite: Int
+    let cacheRead: Int
+    let cost: Decimal?
+}
+
+private struct ChannelUsageCache {
+    let stamp: ChannelUsageReader.FileStamp
+    let mondayKey: String
+    let todayKey: String
+    let slices: [ChannelUsageSlice]
+}
+
+enum ChannelUsageProjection {
+    struct WeekWindow {
+        let today: Date
+        let todayKey: String
+        let mondayKey: String
+        let week: [Date]
+        let weekIndices: [String: Int]
+    }
+
+    static func weekWindow(containing now: Date, timeZone: TimeZone = .current) -> WeekWindow {
+        var calendar = Calendar(identifier: .iso8601)
+        calendar.timeZone = timeZone
+        let today = calendar.startOfDay(for: now)
+        let monday = calendar.dateInterval(of: .weekOfYear, for: now)?.start ?? today
+        let week = (0..<7).compactMap { calendar.date(byAdding: .day, value: $0, to: monday) }
+        let format = DateFormatter()
+        format.calendar = calendar
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.timeZone = timeZone
+        format.dateFormat = "yyyy-MM-dd"
+        let todayKey = format.string(from: today)
+        let mondayKey = format.string(from: monday)
+        let weekIndices = Dictionary(uniqueKeysWithValues: week.enumerated().map {
+            (format.string(from: $0.element), $0.offset)
+        })
+        return WeekWindow(today: today, todayKey: todayKey, mondayKey: mondayKey,
+                          week: week, weekIndices: weekIndices)
+    }
+
+    /// Mirrors Liang's `RingUsage.project(_:scope:.channel(id),span:now:timeZone:)`.
+    static func project(_ slices: [ChannelUsageSlice], channelID: String, span: UsageSpan,
+                        now: Date, timeZone: TimeZone = .current) -> RingUsage? {
+        guard !slices.isEmpty, !channelID.isEmpty, channelID != "official" else { return nil }
+        let window = weekWindow(containing: now, timeZone: timeZone)
+        let dates = span == .week
+            ? window.week
+            : (0..<24).map { window.today.addingTimeInterval(Double($0) * 3600) }
+        var models = HourlyUsage(start: window.today)
+        var sources = HourlyUsage(start: window.today)
+        var modelBars = dates.map(HourlyUsage.init(start:))
+        var sourceBars = dates.map(HourlyUsage.init(start:))
+        var matched = false
+        var hasUntimedUsage = false
+
+        for slice in slices where slice.day <= window.todayKey {
+            guard slice.channel == channelID, !slice.source.hasPrefix("archive/") else { continue }
+            let index: Int?
+            switch span {
+            case .day:
+                guard slice.day == window.todayKey else { continue }
+                index = slice.hour
+            case .week:
+                guard let day = window.weekIndices[slice.day] else { continue }
+                index = day
+            }
+
+            matched = true
+            let model = slice.model ?? ""
+            models.add(model: model, input: slice.input, output: slice.output,
+                       cacheWrite: slice.cacheWrite, cacheRead: slice.cacheRead,
+                       cost: slice.cost, estimated: slice.cost != nil)
+            sources.add(model: slice.source, input: slice.input, output: slice.output,
+                        cacheWrite: slice.cacheWrite, cacheRead: slice.cacheRead,
+                        cost: slice.cost, estimated: slice.cost != nil)
+            if let index, dates.indices.contains(index) {
+                modelBars[index].add(model: model, input: slice.input, output: slice.output,
+                                     cacheWrite: slice.cacheWrite, cacheRead: slice.cacheRead,
+                                     cost: slice.cost, estimated: slice.cost != nil)
+                sourceBars[index].add(model: slice.source, input: slice.input, output: slice.output,
+                                      cacheWrite: slice.cacheWrite, cacheRead: slice.cacheRead,
+                                      cost: slice.cost, estimated: slice.cost != nil)
+            } else if slice.input != 0 || slice.output != 0 || slice.cacheWrite != 0
+                || slice.cacheRead != 0 || slice.cost != nil {
+                hasUntimedUsage = true
+            }
+        }
+
+        guard matched else { return nil }
+        var totals = UsageTotals()
+        totals.add(models)
+        return RingUsage(totals: totals, modelBars: modelBars, sourceBars: sourceBars,
+                         modelTotals: models, sourceTotals: sources, hasUntimedUsage: hasUntimedUsage)
+    }
+}
+
+enum ChannelUsageReader {
+    struct FileStamp: Equatable {
+        let inode: ino_t
+        let size: off_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let walInode: ino_t
+        let walSize: off_t
+        let walMtimeSec: Int
+        let walMtimeNsec: Int
+    }
+
+    static func fileStamp(at url: URL) -> FileStamp? {
+        var info = Darwin.stat()
+        guard lstat(url.path, &info) == 0,
+              (mode_t(info.st_mode) & S_IFMT) == S_IFREG,
+              info.st_uid == geteuid() else {
+            return nil
+        }
+        var walInfo = Darwin.stat()
+        let hasWal = lstat(url.path + "-wal", &walInfo) == 0
+            && (mode_t(walInfo.st_mode) & S_IFMT) == S_IFREG
+            && walInfo.st_uid == geteuid()
+        return FileStamp(
+            inode: info.st_ino,
+            size: info.st_size,
+            mtimeSec: info.st_mtimespec.tv_sec,
+            mtimeNsec: info.st_mtimespec.tv_nsec,
+            walInode: hasWal ? walInfo.st_ino : 0,
+            walSize: hasWal ? walInfo.st_size : -1,
+            walMtimeSec: hasWal ? walInfo.st_mtimespec.tv_sec : 0,
+            walMtimeNsec: hasWal ? walInfo.st_mtimespec.tv_nsec : 0
+        )
+    }
+
+    static func readSlices(at url: URL, fromDay: String, throughDay: String) -> [ChannelUsageSlice] {
+        guard fileStamp(at: url) != nil else { return [] }
+        guard let parent = realpath(url.deletingLastPathComponent().path, nil) else { return [] }
+        defer { free(parent) }
+        let resolvedPath = String(cString: parent) + "/" + url.lastPathComponent
+
+        var db: OpaquePointer?
+        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOFOLLOW
+        guard sqlite3_open_v2(resolvedPath, &db, flags, nil) == SQLITE_OK, let db else {
+            if let db { sqlite3_close(db) }
+            return []
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 100)
+
+        let sql = """
+            SELECT source, day, CAST(strftime('%H', at, 'unixepoch', 'localtime') AS INTEGER),
+                   NULLIF(lower(trim(model)), ''), channel,
+                   sum(input), sum(output), sum(cache_write), sum(cache_read),
+                   group_concat(cost)
+            FROM usage_details
+            WHERE day >= ? AND day <= ? AND channel IS NOT NULL AND channel != 'official'
+                  AND source NOT GLOB 'archive/*'
+            GROUP BY 1,2,3,4,5
+            """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return []
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        guard sqlite3_bind_text(stmt, 1, fromDay, Int32(fromDay.utf8.count), transient) == SQLITE_OK,
+              sqlite3_bind_text(stmt, 2, throughDay, Int32(throughDay.utf8.count), transient) == SQLITE_OK else {
+            return []
+        }
+
+        func string(_ col: Int32) -> String? {
+            guard let ptr = sqlite3_column_text(stmt, col) else { return nil }
+            let bytes = UnsafeBufferPointer(start: ptr, count: Int(sqlite3_column_bytes(stmt, col)))
+            return String(decoding: bytes, as: UTF8.self)
+        }
+        func int(_ col: Int32) -> Int { Int(sqlite3_column_int64(stmt, col)) }
+
+        let locale = Locale(identifier: "en_US_POSIX")
+        var result: [ChannelUsageSlice] = []
+        while true {
+            let step = sqlite3_step(stmt)
+            if step == SQLITE_DONE { return result }
+            guard step == SQLITE_ROW else { return [] }
+            guard let source = string(0), let day = string(1), let channel = string(4) else { continue }
+            let hour = sqlite3_column_type(stmt, 2) == SQLITE_NULL ? nil : int(2)
+            let cost: Decimal? = string(9).flatMap { values in
+                var sum = Decimal.zero
+                var any = false
+                for raw in values.split(separator: ",") {
+                    guard let amount = Decimal(string: String(raw), locale: locale) else { return nil }
+                    sum += amount
+                    any = true
+                }
+                return any ? sum : nil
+            }
+            result.append(ChannelUsageSlice(
+                source: source, day: day, hour: hour, model: string(3), channel: channel,
+                input: int(5), output: int(6), cacheWrite: int(7), cacheRead: int(8), cost: cost
+            ))
+        }
     }
 }

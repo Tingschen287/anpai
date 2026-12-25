@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import LiangUI
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -1430,10 +1431,10 @@ struct ChatTurnPhase: Equatable {
 
 extension ConversationModel {
     /// Request focus only if this action selected a new session for the same employee.
-    @MainActor func startChat(focus: Binding<String?>) async {
+    @MainActor func startChat(focus: Binding<String?>, forceNew: Bool = false) async {
         let bot = selectedBotID
         let knownSessions = Set(sessionChoices.map(\.id))
-        await startSession()
+        await startSession(forceNew: forceNew)
         if selectedBotID == bot, let id = selectedSessionID, !knownSessions.contains(id) {
             focus.wrappedValue = id
         }
@@ -1911,13 +1912,75 @@ struct ConversationView: View {
             .accessibilityIdentifier("conversation-stop-\(turn.sessionID)-\(turn.id)")
             .transition(Motion.appear)
         }
-        let enabled = inputAction() == .send
-        Button { submitDraft() } label: {
+        let directBuiltin = model.canType && model.draftPictures.isEmpty
+            ? SlashCommandQuery.parseBuiltin(draft: model.draft)
+            : nil
+        let enabled = directBuiltin != nil || inputAction() == .send
+        Button {
+            if let directBuiltin {
+                runBuiltinSlashCommand(directBuiltin)
+            } else {
+                submitDraft()
+            }
+        } label: {
             Image(systemName: "arrow.up").font(.system(size: 16, weight: .semibold))
         }
         .buttonStyle(ChatPrimaryButtonStyle(icon: true))
         .help(presentation.sendReason ?? "发送").accessibilityLabel("发送")
         .disabled(!enabled).accessibilityIdentifier("conversation-send")
+    }
+
+    private func handleSlashItemSelection(_ item: SlashCommandItem) {
+        if item.category == .builtin, let command = BuiltinSlashCommand(rawValue: item.name) {
+            runBuiltinSlashCommand(command)
+        } else {
+            model.completeSlashCommand(item)
+        }
+    }
+
+    private func runBuiltinSlashCommand(_ command: BuiltinSlashCommand) {
+        let openSettings = badgeEditAction
+        let focus = focusSession
+        Task {
+            _ = await model.executeBuiltinSlashCommand(
+                command,
+                onStartNewSession: { await model.startChat(focus: focus, forceNew: true) },
+                onOpenModelSettings: openSettings
+            )
+        }
+    }
+
+    private func handleSlashKeyAction(_ action: SlashCommandKeyAction) {
+        switch action {
+        case .moveUp:
+            model.moveSlashSelection(-1)
+        case .moveDown:
+            model.moveSlashSelection(1)
+        case .complete:
+            if let selected = model.selectedSlashCommand {
+                model.completeSlashCommand(selected)
+            }
+        case .dismiss:
+            model.dismissSlashMenu()
+        }
+    }
+
+    private func handleComposerReturn(presentation: ChatSessionPresentation) {
+        if model.isSlashMenuOpen, let selected = model.selectedSlashCommand {
+            handleSlashItemSelection(selected)
+            return
+        }
+        if model.canType, model.draftPictures.isEmpty,
+           let builtin = SlashCommandQuery.parseBuiltin(draft: model.draft) {
+            runBuiltinSlashCommand(builtin)
+            return
+        }
+        switch inputAction() {
+        case .send: submitDraft()
+        case .explain:
+            if presentation.sendReason != nil { emphasis += 1 }
+        case .ignore, .native: break
+        }
     }
 
     private func inputAction(marked: Bool = false, shift: Bool = false) -> ChatInput.Action {
@@ -2334,12 +2397,7 @@ struct ConversationView: View {
         return VStack(alignment: .leading, spacing: 0) {
             imageDraft(width: width)
             PictureEditor(model: model, editing: $editing, focusSession: focusSession) {
-                switch inputAction() {
-                case .send: submitDraft()
-                case .explain:
-                    if presentation.sendReason != nil { emphasis += 1 }
-                case .ignore, .native: break
-                }
+                handleComposerReturn(presentation: presentation)
             }
             .id(model.editorID)
             .frame(maxWidth: .infinity)
@@ -2451,7 +2509,49 @@ struct ConversationView: View {
         #if DEBUG
         .onGeometryChange(for: CGSize.self) { $0.size } action: { measureComposer?($0) }
         #endif
+        .overlay(alignment: .top) {
+            let candidates = model.slashCandidates
+            if !candidates.isEmpty {
+                SlashCommandPopover(
+                    items: candidates,
+                    selectedIndex: model.slashSelectedIndex,
+                    dark: dark,
+                    onSelect: handleSlashItemSelection,
+                    onHover: { model.selectSlashIndex($0) }
+                )
+                .frame(width: ChatLayout.readingWidth(width))
+                .padding(.bottom, Space.xs)
+                .alignmentGuide(.top) { $0[.bottom] }
+                .transition(Motion.popover)
+            }
+        }
+        .onKeyPress(keys: [.upArrow, .downArrow, .tab, .escape]) { press in
+            guard model.isSlashMenuOpen else { return .ignored }
+            switch press.key {
+            case .upArrow:
+                handleSlashKeyAction(.moveUp)
+                return .handled
+            case .downArrow:
+                handleSlashKeyAction(.moveDown)
+                return .handled
+            case .tab:
+                guard !press.modifiers.contains(.shift) else { return .ignored }
+                handleSlashKeyAction(.complete)
+                return .handled
+            case .escape:
+                handleSlashKeyAction(.dismiss)
+                return .handled
+            default:
+                return .ignored
+            }
+        }
+        .slashCommandKeyMonitor(
+            active: model.isSlashMenuOpen,
+            editorID: model.editorID,
+            onAction: handleSlashKeyAction
+        )
         .padding(.top, Space.xs).padding(.bottom, Space.l)
+        .zIndex(model.isSlashMenuOpen ? 2 : 0)
     }
 
     private func decisionDrawer(_ decision: AnpaiAPI.Decision, size: CGSize) -> some View {
@@ -2592,8 +2692,14 @@ struct ComposerRuntimeBadgeView: View {
 
     private var labelContent: some View {
         HStack(spacing: 4) {
-            if let brand = badge.brand {
+            switch badge.brandIcon {
+            case .liang(let sourceID):
+                SourceLogo(id: sourceID, size: 12)
+                    .accessibilityHidden(true)
+            case .model(let brand):
                 ModelBrandIcon(brand: brand, size: 12)
+            case nil:
+                EmptyView()
             }
             Text(verbatim: badge.cliTitle)
                 .font(.system(size: Metrics.chatCaption, weight: .medium))

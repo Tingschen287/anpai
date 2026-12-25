@@ -130,6 +130,8 @@ elif behavior == 'surrogate':
 elif behavior == 'many':
     if kind == 'opencode':
         lines(['p/m%d' % n for n in range(3000)])
+    elif kind == 'agy':
+        lines(['Fetching available models...', *('gemini-m%d\tGemini M%d' % (n, n) for n in range(3000))])
     else:
         emit(dict(models=[entry('m%d' % n) for n in range(3000)]))
 elif behavior == 'empty':
@@ -137,6 +139,9 @@ elif behavior == 'empty':
 elif behavior == 'ok':
     if kind == 'opencode':
         lines([*BUNDLED, BUNDLED[0], ''])
+    elif kind == 'agy':
+        lines(['Fetching available models...', 'gemini-4-neon-high\tGemini Neon (High)',
+               'gemini-4-neon-low\tGemini Neon (Low)', 'gemini-4-neon-high\tGemini Neon (High)', ''])
     else:
         emit(dict(models=[entry('gpt-6.3-astra'), entry('gpt-6-luna', levels=('low', 'medium', 'high', 'xhigh', 'max')),
                           entry('gpt-hidden', visibility='hide'), entry('gpt-unmarked', visibility=None),
@@ -148,6 +153,8 @@ else:
 '''
 VERSIONS = {'opencode': ('opencode v2.6.6', "['--standalone', 'models']"),
             'codex': ('codex-cli 0.177.4', "['debug', 'models', '--bundled']")}
+AGY_VERSION = ('1.6.4', "['models']")
+AGY_IDS = ['gemini-4-neon-high', 'gemini-4-neon-low']
 CODEX_IDS = sorted(['gpt-5.5', 'gpt-6.3-astra', 'gpt-6-luna', 'gpt-dup', 'gpt-legacy-id', 'gpt-nolevel', 'gpt-only-ultra',
                     'gpt-unmarked'])
 # The user's document as far as the catalog is concerned: model key names under a few providers,
@@ -176,7 +183,7 @@ USER_CONFIG = '''
 
 
 def script(kind):
-    version, arguments = VERSIONS[kind]
+    version, arguments = AGY_VERSION if kind == 'agy' else VERSIONS[kind]
     code = FAKE.replace('VERSION', repr(version)).replace('ARGUMENTS', arguments).replace('SLEEPER', repr(SLEEPER))
     return f'#!{sys.executable}\nBUNDLED = {BUNDLED!r}\n' + code
 
@@ -232,7 +239,7 @@ class CatalogCase(unittest.TestCase):
             path = self.bin / name
             path.write_text('#!/bin/sh\n[ "$1" = "--version" ] && printf "%s\\n" "' + banner + '"\n')
             path.chmod(0o700)
-        for kind in VERSIONS:
+        for kind in (*VERSIONS, 'agy'):
             self.install_fake(kind)
         self.store = self.enterContext(ledger(self.root / 'data'))
         self.store.register_principal('local', 'human', 'mac_signed')
@@ -285,12 +292,14 @@ class ListingTests(CatalogCase):
         status, body = self.call({})
         self.assertEqual(status, 200)
         self.assertEqual(body, {'items': connectors_view(self.backend, include_reason=True)})
-        self.assertEqual([item['id'] for item in body['items']], ['acp', 'claude-code', 'codex', 'grok', 'opencode'])
+        self.assertEqual([item['id'] for item in body['items']],
+                         ['acp', 'antigravity', 'claude-code', 'codex', 'grok', 'opencode'])
         for item in body['items']:
             strict(item, {'$ref': '#/components/schemas/Connector'})
             self.assertFalse({'models', 'supported_efforts', 'model_discovery_error'} & item.keys())
         self.assertEqual(self.catalog_runs('opencode'), [])
         self.assertEqual(self.catalog_runs('codex'), [])
+        self.assertEqual(self.catalog_runs('agy'), [])
         for query in ({'catalog': '0'}, {'refresh': '0'}, {'catalog': '0', 'refresh': '0'}):
             with self.subTest(query=query):
                 self.assertEqual(self.call(query), (status, body))
@@ -319,6 +328,10 @@ class ListingTests(CatalogCase):
         self.assertEqual(codex['gpt-legacy-id'], {'id': 'gpt-legacy-id', 'source': 'bundled'})  # id, no slug, no levels
         self.assertEqual({model['source'] for model in codex.values()}, {'bundled'})
         self.assertEqual(by_id['codex']['supported_efforts'], ['low', 'medium', 'high', 'xhigh', 'max'])
+        agy = by_id['antigravity']
+        self.assertEqual(agy['models'], [{'id': mid, 'source': 'bundled'} for mid in AGY_IDS])
+        self.assertEqual(agy['supported_efforts'], ['default', 'low', 'medium', 'high', 'xhigh', 'max'])
+        self.assertNotIn('model_discovery_error', agy)
         for cli, efforts in (('claude-code', ['default', 'low', 'medium', 'high', 'xhigh', 'max']),
                              ('acp', ['default']), ('grok', ['default'])):
             with self.subTest(cli=cli):
@@ -326,8 +339,10 @@ class ListingTests(CatalogCase):
                                                'model_discovery_error': 'unsupported'})
         self.assertEqual(len(self.catalog_runs('opencode')), 1)
         self.assertEqual(len(self.catalog_runs('codex')), 1)
+        self.assertEqual(len(self.catalog_runs('agy')), 1)
         self.assertEqual(EFFORTS, {'opencode': ('default', 'low', 'medium', 'high'),
                                    'codex': ('low', 'medium', 'high', 'xhigh', 'max'),
+                                   'antigravity': ('default', 'low', 'medium', 'high', 'xhigh', 'max'),
                                    'claude-code': ('default', 'low', 'medium', 'high', 'xhigh', 'max'),
                                    'acp': ('default',), 'grok': ('default',)})
 
@@ -494,6 +509,16 @@ class IsolationTests(CatalogCase):
                 self.assertEqual(env['CODEX_HOME'], env['HOME'])
             roots.add(Path(env['HOME']))
         self.assertEqual(len(roots), 2)
+        agy_run, = self.catalog_runs('agy')
+        agy_env = agy_run['env']
+        self.assertEqual(Path(agy_env['HOME']), self.home)
+        self.assertNotEqual(Path(agy_run['cwd']), self.home)
+        self.assertFalse(Path(agy_run['cwd']).exists())  # removed with the read
+        self.assertEqual({agy_env[name] for name in XDG}, {agy_run['cwd']})
+        self.assertEqual([key for key in agy_env if key.endswith('_KEY') or 'TOKEN' in key
+                          or key.startswith('ANPAI_') or key.lower().endswith('_proxy')], [])
+        self.assertEqual((agy_run['sid'], agy_run['pgid']), (agy_run['pid'], agy_run['pid']))
+        self.assertNotIn(SENTINEL, json.dumps(agy_run))
 
     def test_explicit_config_override_is_selected_by_metadata_too(self):
         explicit = self.root / 'custom.jsonc'
@@ -779,20 +804,24 @@ class CacheTests(CatalogCase):
     def test_parallel_connectors_read_side_by_side_within_their_own_budget(self):
         self.behavior('opencode', 'sleep:1.2')
         self.behavior('codex', 'sleep:1.2')
+        self.behavior('agy', 'sleep:1.2')
         started = time.monotonic()
         status, body = self.call({'catalog': '1'})
         self.assertEqual(status, 200)
-        self.assertLess(time.monotonic() - started, 2.4)  # one after the other would take at least 2.4 s
-        self.assertTrue(all('model_discovery_error' not in item for item in body['items'] if item['id'] in VERSIONS))
+        self.assertLess(time.monotonic() - started, 2.4)  # one after the other would take at least 3.6 s
+        self.assertTrue(all('model_discovery_error' not in item for item in body['items']
+                            if item['id'] in (*VERSIONS, 'antigravity')))
         strict(body)
         self.behavior('opencode', 'sleep:30')
         self.behavior('codex', 'sleep:30')
+        self.behavior('agy', 'sleep:30')
         self.catalog.timeout, self.catalog.clock = 0.5, time.monotonic
         started = time.monotonic()
         status, body = self.call({'refresh': '1'})
         self.assertLess(time.monotonic() - started, 10)
-        self.assertEqual({item['model_discovery_error'] for item in body['items'] if item['id'] in VERSIONS}, {'timeout'})
-        for kind in VERSIONS:
+        self.assertEqual({item['model_discovery_error'] for item in body['items']
+                          if item['id'] in (*VERSIONS, 'antigravity')}, {'timeout'})
+        for kind in (*VERSIONS, 'agy'):
             self.assertTrue(wait_until(lambda: gone(self.catalog_runs(kind)[-1]['pid'])), kind)
 
 

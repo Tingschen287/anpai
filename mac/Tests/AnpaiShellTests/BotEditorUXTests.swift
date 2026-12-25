@@ -31,30 +31,41 @@ private func uxModel(_ id: String, source: String = "configured", efforts: [Stri
     return item
 }
 
-private func uxBot(cli: String, model: String, effort: String, type: String = "supervisor") throws -> AnpaiAPI.Bot {
-    let raw: [String: Any] = [
+private func uxBot(cli: String, model: String, effort: String, type: String = "supervisor",
+                   trust: String = "owner", allowedMCPs: [String]? = nil,
+                   allowSlashCommands: Bool? = nil) throws -> AnpaiAPI.Bot {
+    var raw: [String: Any] = [
         "id": "bot-ux-1",
         "name": "研发主管",
         "avatar": "circle",
         "type": type,
-        "mode": type == "supervisor" ? "resident" : "oneshot",
+        "mode": (type == "supervisor" || type == "lead") ? "resident" : "oneshot",
         "executors": [["cli": cli, "model": model, "effort": effort]],
         "studio": "ai",
         "brief": "00.projects/demo/brief.md",
         "listen": ["version": 1, "rules": []],
-        "trust": "owner",
+        "trust": trust,
         "version": 1,
     ]
+    if let allowedMCPs { raw["allowed_mcps"] = allowedMCPs }
+    if let allowSlashCommands { raw["allow_slash_commands"] = allowSlashCommands }
     return try JSONDecoder().decode(AnpaiAPI.Bot.self, from: JSONSerialization.data(withJSONObject: raw))
 }
 
 private actor BotEditorUXTransport: APITransport {
     private let connectors: [[String: Any]]
     private let bots: [[String: Any]]
+    private let mcps: [[String: Any]]
+    private let mcpsStatus: Int
+    private(set) var lastWriteData: Data?
+    private(set) var requestedPaths: [String] = []
 
-    init(connectors: [[String: Any]] = [], bots: [[String: Any]] = []) {
+    init(connectors: [[String: Any]] = [], bots: [[String: Any]] = [],
+         mcps: [[String: Any]] = [], mcpsStatus: Int = 200) {
         self.connectors = connectors
         self.bots = bots
+        self.mcps = mcps
+        self.mcpsStatus = mcpsStatus
     }
 
     func socket(for request: URLRequest) async throws -> any APIEventSocket {
@@ -63,6 +74,7 @@ private actor BotEditorUXTransport: APITransport {
 
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let url = request.url!
+        requestedPaths.append(url.path)
         func reply(_ body: Any, status: Int = 200) throws -> (Data, HTTPURLResponse) {
             (try JSONSerialization.data(withJSONObject: body),
              HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!)
@@ -70,8 +82,21 @@ private actor BotEditorUXTransport: APITransport {
         if url.path == "/v1/connectors" {
             return try reply(["items": connectors])
         }
-        if url.path == "/v1/bots" {
+        if url.path == "/v1/mcps" {
+            if mcpsStatus != 200 {
+                return try reply(["error": ["code": "INTERNAL", "message": "boom", "request_id": "r1"]], status: mcpsStatus)
+            }
+            return try reply(["items": mcps])
+        }
+        if request.httpMethod == "GET" && url.path == "/v1/bots" {
             return try reply(["items": bots])
+        }
+        if let httpBody = request.httpBody,
+           var json = try JSONSerialization.jsonObject(with: httpBody) as? [String: Any] {
+            lastWriteData = httpBody
+            json["id"] = "bot-ux-1"
+            json["version"] = 2
+            return try reply(json)
         }
         return try reply(["items": []])
     }
@@ -337,5 +362,184 @@ struct BotEditorUXTests {
         let outside = URL(fileURLWithPath: "/private/tmp/external-brief.md")
         #expect(WorkspacePath.displayPickedFile(inside, workspace: workspace) == "00.projects/demo/brief.md")
         #expect(WorkspacePath.displayPickedFile(outside, workspace: workspace) == outside.path)
+    }
+
+    // 5. Antigravity CLI 名称、Liang 品牌图标、推荐模型与可用执行器列表对齐
+    @Test func antigravityCLIIsSupportedInPickerCatalogAndEfforts() async throws {
+        let transport = BotEditorUXTransport(connectors: [
+            uxConnector("claude-code", efforts: ["default", "low", "medium", "high", "xhigh", "max"]),
+            uxConnector("antigravity",
+                        models: [uxModel("gemini-4-neon-high", source: "bundled")],
+                        efforts: ["default", "low", "medium", "high", "xhigh", "max"]),
+            uxConnector("opencode", efforts: ["default", "low", "medium", "high"]),
+        ])
+        let (client, token) = try makeUXClient(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+
+        let editor = BotEditorModel(client: client, bot: try uxBot(cli: "antigravity", model: "gemini-4-neon-high", effort: "high"))
+        await editor.load()
+
+        let agy = editor.executorPresentation(for: "antigravity")
+        #expect(agy.displayName == "Antigravity")
+        #expect(agy.cliTag == "antigravity")
+        #expect(agy.brand == .liang(sourceID: "antigravity"))
+        #expect(agy.available && agy.isRegistered)
+        #expect(editor.executorChoices.map(\.id).contains("antigravity"))
+
+        #expect(ModelCatalog.suggestions(for: "antigravity")
+                == ["gemini-4-neon-high", "gemini-helium-high", "gemini-4-hydrogen-high"])
+        #expect(EffortSupport.defaultConnectorLevels(for: "antigravity")
+                == ["default", "low", "medium", "high", "xhigh", "max"])
+    }
+
+    // 6. APIModels 编解码向后兼容 + 非 owner 绝不发送非空 allowed_mcps / allow_slash_commands: true + GET /v1/mcps
+    @Test func apiModelsAndClientSupportLocalMCPsAndBackwardCompatibleBotPolicy() async throws {
+        // Legacy Bot JSON without allowed_mcps / allow_slash_commands decodes cleanly to nil.
+        let legacy = try uxBot(cli: "claude-code", model: "sonnet", effort: "high")
+        #expect(legacy.allowed_mcps == nil)
+        #expect(legacy.allow_slash_commands == nil)
+
+        // New Bot JSON decodes both fields.
+        let configured = try uxBot(cli: "claude-code", model: "sonnet", effort: "high",
+                                   allowedMCPs: ["mail", "onepage"], allowSlashCommands: true)
+        #expect(configured.allowed_mcps == ["mail", "onepage"])
+        #expect(configured.allow_slash_commands == true)
+
+        // Owner BotInput encodes non-empty allowed_mcps and allow_slash_commands: true.
+        let ownerInput = AnpaiAPI.BotInput(
+            name: "主管", avatar: "circle", type: "supervisor", mode: "resident",
+            executors: [.init(cli: "claude-code", model: "sonnet", effort: "high")],
+            studio: "ai", brief: "brief.md", listen: .init(version: 1, rules: []),
+            trust: "owner", allowed_mcps: ["mail"], allow_slash_commands: true
+        )
+        let ownerObj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ownerInput)) as! [String: Any]
+        #expect(ownerObj["allowed_mcps"] as? [String] == ["mail"])
+        #expect(ownerObj["allow_slash_commands"] as? Bool == true)
+
+        // Owner BotInput with empty/false omits both optional keys cleanly.
+        let emptyOwner = AnpaiAPI.BotInput(
+            name: "主管", avatar: "circle", type: "supervisor", mode: "resident",
+            executors: [.init(cli: "claude-code", model: "sonnet", effort: "high")],
+            studio: "ai", brief: "brief.md", listen: .init(version: 1, rules: []),
+            trust: "owner", allowed_mcps: [], allow_slash_commands: false
+        )
+        let emptyObj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(emptyOwner)) as! [String: Any]
+        #expect(emptyObj["allowed_mcps"] == nil)
+        #expect(emptyObj["allow_slash_commands"] == nil)
+
+        // Non-owner BotInput MUST never encode non-empty allowed_mcps or allow_slash_commands: true.
+        let externalInput = AnpaiAPI.BotInput(
+            name: "外部主管", avatar: "circle", type: "supervisor", mode: "resident",
+            executors: [.init(cli: "claude-code", model: "sonnet", effort: "high")],
+            studio: "ai", brief: "brief.md", listen: .init(version: 1, rules: []),
+            trust: "external", allowed_mcps: ["mail"], allow_slash_commands: true
+        )
+        let extObj = try JSONSerialization.jsonObject(with: JSONEncoder().encode(externalInput)) as! [String: Any]
+        #expect(extObj["allowed_mcps"] == nil)
+        #expect(extObj["allow_slash_commands"] == nil)
+
+        // APIClient.localMCPs() hits GET /v1/mcps and decodes LocalMCPItem.
+        let transport = BotEditorUXTransport(mcps: [
+            ["name": "mail", "sources": ["claude", "antigravity"], "transport": "stdio"],
+            ["name": "onepage", "sources": ["opencode"], "transport": "http"],
+        ])
+        let (client, token) = try makeUXClient(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+
+        let items = try await client.localMCPs()
+        #expect(items == [
+            AnpaiAPI.LocalMCPItem(name: "mail", sources: ["claude", "antigravity"], transport: "stdio"),
+            AnpaiAPI.LocalMCPItem(name: "onepage", sources: ["opencode"], transport: "http"),
+        ])
+        #expect(await transport.requestedPaths.contains("/v1/mcps"))
+    }
+
+    // 7. 权限与工具区仅对 owner 主管可见、支持脏检查/历史未检出项/保存排序去重/切员工隐藏且不发白名单
+    @Test func supervisorToolsPolicyUIEnforcesOwnerOnlyAndDirtyTrackingAndSafeSave() async throws {
+        let transport = BotEditorUXTransport(mcps: [
+            ["name": "onepage", "sources": ["opencode"], "transport": "http"],
+            ["name": "mail", "sources": ["claude", "antigravity"], "transport": "stdio"],
+        ])
+        let (client, token) = try makeUXClient(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+
+        // Existing owner supervisor with one undetected historical MCP.
+        let ownerSup = try uxBot(cli: "claude-code", model: "sonnet", effort: "high",
+                                 type: "supervisor", trust: "owner",
+                                 allowedMCPs: ["legacy-mcp"], allowSlashCommands: false)
+        let editor = BotEditorModel(client: client, bot: ownerSup)
+        #expect(editor.supportsSupervisorToolsPolicy)
+        #expect(!editor.isDirty)
+
+        await editor.loadLocalMCPs()
+        #expect(editor.localMCPsLoaded && editor.localMCPsError == nil)
+        #expect(editor.mcpChoices.map(\.name) == ["legacy-mcp", "mail", "onepage"])
+        let legacyChoice = try #require(editor.mcpChoices.first { $0.name == "legacy-mcp" })
+        #expect(!legacyChoice.detectedLocally)
+        #expect(LocalMCPChoice.sourceLabel("claude") == "Claude")
+        #expect(LocalMCPChoice.sourceLabel("opencode") == "OpenCode")
+        #expect(LocalMCPChoice.sourceLabel("antigravity") == "Antigravity")
+
+        // Toggling MCP & slash switch updates dirty state and saves sorted deduplicated list.
+        editor.toggleAllowedMCP("onepage")
+        editor.toggleAllowedMCP("mail")
+        editor.toggleAllowedMCP("legacy-mcp") // uncheck historical item
+        editor.allowSlashCommands = true
+        #expect(editor.isDirty)
+
+        let saved = await editor.save()
+        #expect(saved != nil)
+        let writeData = try #require(await transport.lastWriteData)
+        let writeBody = try #require(JSONSerialization.jsonObject(with: writeData) as? [String: Any])
+        #expect(writeBody["allowed_mcps"] as? [String] == ["mail", "onepage"])
+        #expect(writeBody["allow_slash_commands"] as? Bool == true)
+
+        // Switching role to worker hides policy UI and strips policy fields from save payload.
+        editor.role = "worker"
+        #expect(!editor.supportsSupervisorToolsPolicy)
+        let savedWorker = await editor.save()
+        #expect(savedWorker != nil)
+        let workerData = try #require(await transport.lastWriteData)
+        let workerBody = try #require(JSONSerialization.jsonObject(with: workerData) as? [String: Any])
+        #expect(workerBody["allowed_mcps"] == nil)
+        #expect(workerBody["allow_slash_commands"] == nil)
+
+        // External-trust supervisor hides policy UI even with role == supervisor.
+        let extSup = try uxBot(cli: "claude-code", model: "sonnet", effort: "high",
+                               type: "supervisor", trust: "external")
+        let extEditor = BotEditorModel(client: client, bot: extSup)
+        #expect(!extEditor.supportsSupervisorToolsPolicy)
+
+        // Failed GET /v1/mcps shows graceful non-blocking hint and still permits saving.
+        let failingTransport = BotEditorUXTransport(mcpsStatus: 500)
+        let (failClient, failToken) = try makeUXClient(failingTransport)
+        defer { try? FileManager.default.removeItem(at: failToken) }
+        let failEditor = BotEditorModel(client: failClient, bot: try uxBot(cli: "claude-code", model: "sonnet", effort: "high"))
+        await failEditor.loadLocalMCPs()
+        #expect(failEditor.localMCPsError != nil)
+        failEditor.allowSlashCommands = true
+        #expect(await failEditor.save() != nil)
+
+        // Windowless view checks: visible for owner supervisor, absent for worker & external supervisor.
+        let ownerHost = hostUXView(
+            BotEditor(editor: BotEditorModel(client: client, bot: ownerSup), embedded: true) { _ in },
+            size: CGSize(width: 580, height: 820)
+        )
+        let ownerMap = uxAccessibilityMap(ownerHost)
+        #expect(ownerMap["bot-supervisor-tools-section"] != nil)
+        #expect(ownerMap["bot-allow-slash-commands"] != nil)
+
+        let workerBot = try uxBot(cli: "claude-code", model: "sonnet", effort: "high", type: "worker", trust: "owner")
+        let workerHost = hostUXView(
+            BotEditor(editor: BotEditorModel(client: client, bot: workerBot), embedded: true) { _ in },
+            size: CGSize(width: 580, height: 820)
+        )
+        #expect(uxAccessibilityMap(workerHost)["bot-supervisor-tools-section"] == nil)
+
+        let extHost = hostUXView(
+            BotEditor(editor: extEditor, embedded: true) { _ in },
+            size: CGSize(width: 580, height: 820)
+        )
+        #expect(uxAccessibilityMap(extHost)["bot-supervisor-tools-section"] == nil)
     }
 }

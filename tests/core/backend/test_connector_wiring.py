@@ -332,7 +332,7 @@ else:
 
     def test_normal_registry_and_external_event_boundary(self):
         items = {item['id']: item for item in self.call('get_connectors')['items']}
-        self.assertEqual(set(items), {'acp', 'claude-code', 'codex', 'grok', 'opencode'})
+        self.assertEqual(set(items), {'acp', 'antigravity', 'claude-code', 'codex', 'grok', 'opencode'})
         work = self.backend.m3.work
         for cli, name in [('acp', 'kimi'), ('codex', 'codex'), ('grok', 'grok'), ('opencode', 'opencode')]:
             with self.subTest(cli=cli):
@@ -738,3 +738,133 @@ else:
         definition = {**seed.DEFAULT,
                       'executors': [{'cli': 'grok', 'model': 'fixture', 'effort': '--always-approve'}]}
         self.assert_conflict('post_bots', definition, 'grok requires a reasoning effort value')
+
+    def test_bots_reject_trailing_newline_in_allowed_mcps(self):
+        owner_def = {**seed.DEFAULT, 'name': 'lead-nl', 'trust': 'owner'}
+        with self.assertRaises(APIError) as caught:
+            self.call('post_bots', {**owner_def, 'allowed_mcps': ['mail\n']})
+        self.assertEqual((caught.exception.status, caught.exception.code), (400, 'INVALID_REQUEST'))
+
+        bot = self.call('post_bots', owner_def)
+        with self.assertRaises(APIError) as caught:
+            self.call('put_bots_id', {**owner_def, 'allowed_mcps': ['mail\n']},
+                      headers={'If-Match': '"1"'}, id=bot['id'])
+        self.assertEqual((caught.exception.status, caught.exception.code), (400, 'INVALID_REQUEST'))
+
+    def test_claude_supervisor_wiring_grants_policy_only_to_owner_human_supervisor(self):
+        adapter = self.backend.connectors['claude-code']
+        executor = {'cli': 'claude-code', 'model': 'sonnet', 'effort': 'high'}
+
+        # Owner supervisor receives configured allowed_mcps and allow_slash_commands.
+        owner_sup = self.call('post_bots', {
+            **seed.DEFAULT, 'name': 'owner-sup', 'type': 'supervisor', 'trust': 'owner',
+            'executors': [executor], 'allowed_mcps': ['mail', 'onepage'], 'allow_slash_commands': True,
+        })
+        with patch.object(adapter, '_supervisor_launch', return_value=((str(self.bin / 'claude'),), None)):
+            sup_session = self.call('post_sessions', {'bot_id': owner_sup['id'], 'workdir': '.'})
+            prepared = adapter.sessions[sup_session['id']]
+            self.assertTrue(prepared.restricted)
+            self.assertFalse(prepared.external)
+            self.assertEqual(prepared.allowed_mcps, ('mail', 'onepage'))
+            self.assertIs(prepared.allow_slash_commands, True)
+
+            # Worker bot (even with trust='owner' and policy fields) is not a restricted supervisor;
+            # its Session never receives supervisor MCP/slash flags.
+            owner_worker = self.call('post_bots', {
+                **seed.DEFAULT, 'name': 'owner-worker', 'type': 'worker', 'trust': 'owner',
+                'executors': [executor], 'allowed_mcps': ['mail'], 'allow_slash_commands': True,
+            })
+            worker_session = self.call('post_sessions', {'bot_id': owner_worker['id'], 'workdir': '.'})
+            worker_prepared = adapter.sessions[worker_session['id']]
+            self.assertFalse(worker_prepared.restricted)
+            self.assertEqual(worker_prepared.allowed_mcps, ())
+            self.assertIs(worker_prepared.allow_slash_commands, False)
+
+            # External-trust supervisor stays strictly isolated.
+            ext_sup = self.call('post_bots', {
+                **seed.DEFAULT, 'name': 'ext-sup', 'type': 'supervisor', 'trust': 'external',
+                'executors': [executor],
+            })
+            ext_human = self.call('post_sessions', {'bot_id': ext_sup['id'], 'workdir': '.'})
+            ext_prepared = adapter.sessions[ext_human['id']]
+            self.assertTrue(ext_prepared.restricted)
+            self.assertEqual(ext_prepared.allowed_mcps, ())
+            self.assertIs(ext_prepared.allow_slash_commands, False)
+
+        # Event-origin session on the owner supervisor is always strictly isolated.
+        ext_id = uuid.uuid4().hex
+        ext_dir = self.backend.data_dir / 'external' / ext_id
+        ext_dir.mkdir(parents=True)
+        ext_dir.chmod(0o700)
+        info = os.stat(ext_dir)
+        adapter.start({
+            'id': ext_id, 'bot_id': owner_sup['id'], 'bot_version': owner_sup['version'],
+            'origin': 'event', 'workdir': 'external/' + ext_id,
+            '_external_dir_identity': (info.st_dev, info.st_ino),
+        }, executor)
+        event_prepared = adapter.sessions[ext_id]
+        self.assertTrue(event_prepared.external)
+        self.assertFalse(event_prepared.restricted)
+        self.assertEqual(event_prepared.allowed_mcps, ())
+        self.assertIs(event_prepared.allow_slash_commands, False)
+
+    def test_opencode_supervisor_wiring_forwards_policy_only_for_owner_supervisor(self):
+        self.install('opencode', '[ "$1" = "--version" ] && printf "opencode v2.6.6\\n"')
+        adapter = self.backend.connectors['opencode']
+        executor = {'cli': 'opencode', 'model': 'fixture', 'effort': 'low'}
+
+        owner_sup = self.call('post_bots', {
+            **seed.DEFAULT, 'name': 'oc-owner-sup', 'type': 'supervisor', 'trust': 'owner',
+            'executors': [executor], 'allowed_mcps': ['mail'], 'allow_slash_commands': True,
+        })
+        ext_sup = self.call('post_bots', {
+            **seed.DEFAULT, 'name': 'oc-ext-sup', 'type': 'supervisor', 'trust': 'external',
+            'executors': [executor],
+        })
+        worker_bot = self.call('post_bots', {
+            **seed.DEFAULT, 'name': 'oc-worker', 'type': 'worker', 'trust': 'owner',
+            'executors': [executor], 'allowed_mcps': ['mail'], 'allow_slash_commands': True,
+        })
+
+        with patch.object(adapter.supervisor_probe, 'check', return_value=(None, 'probe-stop')) as probe_check:
+            # Allow post_sessions to proceed for supervisor bots by mocking supervisor_capabilities.
+            with patch.object(type(adapter), 'supervisor_capabilities',
+                              new_callable=lambda: property(lambda self: self.supervisor_probe.capabilities)):
+                owner_session = self.call('post_sessions', {'bot_id': owner_sup['id'], 'workdir': '.'})
+                ext_session = self.call('post_sessions', {'bot_id': ext_sup['id'], 'workdir': '.'})
+                worker_session = self.call('post_sessions', {'bot_id': worker_bot['id'], 'workdir': '.'})
+
+            owner_prepared = adapter.sessions[owner_session['id']]
+            self.assertTrue(owner_prepared.restricted)
+            self.assertEqual(owner_prepared.allowed_mcps, ('mail',))
+            self.assertIs(owner_prepared.allow_slash_commands, True)
+
+            ext_prepared = adapter.sessions[ext_session['id']]
+            self.assertTrue(ext_prepared.restricted)
+            self.assertEqual(ext_prepared.allowed_mcps, ())
+            self.assertIs(ext_prepared.allow_slash_commands, False)
+
+            worker_prepared = adapter.sessions[worker_session['id']]
+            self.assertFalse(worker_prepared.restricted)
+            self.assertEqual(worker_prepared.allowed_mcps, ())
+            self.assertIs(worker_prepared.allow_slash_commands, False)
+
+            # NativeCLI.send forwards session.allowed_mcps and session.allow_slash_commands to supervisor_probe.check.
+            owner_turn = Mock(session=owner_session, handle=('lease', 1), principal='local')
+            adapter.send(owner_turn, 'hi')
+            probe_check.assert_called_with(
+                (str(self.bin / 'opencode'),), fresh=True,
+                allowed_mcps=('mail',), allow_slash_commands=True,
+            )
+
+            probe_check.reset_mock()
+            ext_turn = Mock(session=ext_session, handle=('lease', 1), principal='local')
+            adapter.send(ext_turn, 'hi')
+            probe_check.assert_called_with((str(self.bin / 'opencode'),), fresh=True)
+
+            # Event-origin turns are rejected before ever touching supervisor_probe.
+            probe_check.reset_mock()
+            event_turn = Mock(session={**owner_session, 'origin': 'event'})
+            adapter.send(event_turn, 'untrusted')
+            probe_check.assert_not_called()
+            event_turn.finish.assert_called_once_with('failed', {'code': 'EXTERNAL_ISOLATION_UNAVAILABLE'})

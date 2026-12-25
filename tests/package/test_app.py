@@ -237,7 +237,7 @@ with ledger(data) as store:
         status, listing = self.request('GET', '/v1/connectors')
         self.assertEqual(status, 200)
         connectors = {item['id']: item for item in listing['items']}
-        self.assertEqual(set(connectors), {'claude-code', 'acp', 'codex', 'grok', 'opencode'})
+        self.assertEqual(set(connectors), {'claude-code', 'acp', 'antigravity', 'codex', 'grok', 'opencode'})
         self.assertIn('unavailable_reason', connectors['claude-code'])
         self.assertTrue(connectors['acp']['capabilities']['stream_json'])
         self.assertEqual(connectors['opencode']['version'], '2.6.6')
