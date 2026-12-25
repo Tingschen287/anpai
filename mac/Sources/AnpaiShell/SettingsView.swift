@@ -1,4 +1,5 @@
 import AppKit
+import LiangCore
 import LiangUI
 import SwiftUI
 
@@ -77,6 +78,7 @@ public struct SettingsView: View {
     @State private var workspaceSettings: WorkspaceSettingsModel?
     @State private var workspaceWizard: WorkspaceWizardModel?
     @State private var ringPreferences: QuotaRingPreferences
+    @State private var channelSettings: SettingsState?
 
     public init(preferences: ShellPreferences, initialSection: SettingsSection? = nil,
                 chooseFile: @escaping () -> URL? = { SettingsView.chooseWithPanel() }) {
@@ -87,6 +89,7 @@ public struct SettingsView: View {
         self.quota = nil
         _section = State(initialValue: initialSection ?? .appearance)
         _ringPreferences = State(initialValue: QuotaRingPreferences(preferences: preferences, hiddenSourcesURL: nil))
+        _channelSettings = State(initialValue: nil)
         onRequestClose = nil
     }
 
@@ -97,6 +100,7 @@ public struct SettingsView: View {
          workspaceWizard: WorkspaceWizardModel? = nil,
          ringPreferences: QuotaRingPreferences? = nil,
          quota: (any QuotaDataSource)? = nil,
+         channelSettings: SettingsState? = nil,
          chooseFile: @escaping () -> URL? = { SettingsView.chooseWithPanel() }) {
         self.preferences = preferences
         self.chooseFile = chooseFile
@@ -107,8 +111,18 @@ public struct SettingsView: View {
         self.onRequestClose = onRequestClose
         _workspaceSettings = State(initialValue: workspaceSettings ?? WorkspaceSettingsModel.local())
         _workspaceWizard = State(initialValue: workspaceWizard ?? WorkspaceWizardModel.local())
-        _ringPreferences = State(initialValue: ringPreferences
-            ?? QuotaRingPreferences(preferences: preferences, hiddenSourcesURL: nil))
+        let resolvedRings = ringPreferences
+            ?? QuotaRingPreferences(preferences: preferences, hiddenSourcesURL: nil)
+        _ringPreferences = State(initialValue: resolvedRings)
+        if let channelSettings {
+            _channelSettings = State(initialValue: channelSettings)
+        } else if let channelSource = quota as? any ShellChannelDataSource {
+            _channelSettings = State(initialValue: channelSource.makeChannelSettingsState(
+                saveURL: resolvedRings.localConfigURL
+            ))
+        } else {
+            _channelSettings = State(initialValue: nil)
+        }
     }
 
     public var body: some View {
@@ -163,7 +177,9 @@ public struct SettingsView: View {
                             .id(SettingsSection.appearance)
                     case .quotaRings:
                         QuotaRingSettingsView(preferences: preferences, ringConfig: ringPreferences,
-                                              presentPersonalRows: quota?.shownPersonal ?? [])
+                                              presentPersonalRows: quota?.shownPersonal ?? [],
+                                              floatingChannels: quota?.shellFloatingChannels ?? [],
+                                              channelSettings: channelSettings)
                             .accessibilityElement(children: .contain)
                             .accessibilityIdentifier("settings-section-quotaRings")
                             .id(SettingsSection.quotaRings)

@@ -71,9 +71,7 @@ public struct RailView: View {
                 .accessibilityIdentifier("work-section")
             }
             Spacer(minLength: Space.xs)
-            let visiblePersonal = ringPreferences?.orderedPersonal(quota.shownPersonal) ?? quota.shownPersonal
-            let showsCompany = quota.showsCompany && !(ringPreferences?.isHidden(QuotaRingPreferences.companyID) ?? false)
-            let hasVisibleRings = !visiblePersonal.isEmpty || showsCompany
+            let hasVisibleRings = !RailRings.visibleRingIDs(model: quota, ringConfig: ringPreferences).isEmpty
             VStack(spacing: Space.xxs) {
                 if hasVisibleRings {
                     RailRings(model: quota, state: ringState, actions: ringActions, ringConfig: ringPreferences)

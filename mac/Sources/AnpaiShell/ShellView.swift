@@ -25,8 +25,12 @@ public struct ShellView: View {
         let isolated = env["ANPAI_RENDER"] != nil || env["ANPAI_RENDER_QUOTA"] != nil
             || env["ANPAI_RENDER_LIVE"] != nil || env["ANPAI_PACKAGE_TEST_MODE"] == "1"
         _ringPreferences = State(initialValue: ringPreferences
-            ?? QuotaRingPreferences(preferences: preferences,
-                                    hiddenSourcesURL: isolated ? nil : QuotaRingPreferences.defaultHiddenSourcesURL))
+            ?? QuotaRingPreferences(
+                preferences: preferences,
+                hiddenSourcesURL: isolated ? nil : QuotaRingPreferences.defaultHiddenSourcesURL,
+                ringVisibilityURL: isolated ? nil : QuotaRingPreferences.defaultRingVisibilityURL,
+                localConfigURL: isolated ? nil : QuotaRingPreferences.defaultLocalConfigURL
+            ))
     }
 
     // The open card's height and readiness live inside `MeasuredQuotaCard`, rebuilt per ring below.
@@ -178,17 +182,49 @@ public struct ShellView: View {
                             let rect = proxy[anchor]
                             MeasuredQuotaCard(midY: rect.midY, railWidth: layout.rail,
                                               windowHeight: proxy.size.height) {
+                                let channelReading = quota.shellChannelReading(for: id)
+                                let selectedTier = channelReading.flatMap { ringState.channelTiers[$0.id] }
+                                let isStale = quota.shellRingIsStale(id, selectedChannelTier: selectedTier)
                                 VStack(alignment: .leading, spacing: Space.xxs) {
-                                    QuotaDetailView(model: quota, state: ringState, actions: ringActions) {
-                                        AnyView(Button(ringState.numbers ? "只显示圆环" : "显示数字") { toggleNumbersAnimated() })
+                                    if let channelReading {
+                                        ShellChannelDetailCard(
+                                            reading: channelReading,
+                                            model: quota,
+                                            ringState: ringState,
+                                            ringActions: ringActions,
+                                            maxHeight: max(280, proxy.size.height - Space.l * 2),
+                                            toggleNumbers: { toggleNumbersAnimated() }
+                                        )
+                                    } else {
+                                        QuotaDetailView(model: quota, state: ringState, actions: ringActions) {
+                                            AnyView(Button(ringState.numbers ? "只显示圆环" : "显示数字") { toggleNumbersAnimated() })
+                                        }
                                     }
-                                    if quota.shellRingIsStale(id) {
-                                        Label("数据已过期", systemImage: "clock")
-                                            .font(.system(size: Metrics.chatCaption))
-                                            .foregroundStyle(ChatTone.warning.text(dark: dark))
-                                            .padding(.horizontal, Space.s).padding(.vertical, Space.xxs)
-                                            .background(ShellPalette.background(dark), in: Capsule())
-                                            .overlay(Capsule().strokeBorder(ChatPalette.edge(dark)))
+                                    if isStale || channelReading != nil {
+                                        HStack(spacing: Space.xs) {
+                                            if isStale {
+                                                Label("数据已过期", systemImage: "clock")
+                                                    .font(.system(size: Metrics.chatCaption))
+                                                    .foregroundStyle(ChatTone.warning.text(dark: dark))
+                                                    .padding(.horizontal, Space.s).padding(.vertical, Space.xxs)
+                                                    .background(ShellPalette.background(dark), in: Capsule())
+                                                    .overlay(Capsule().strokeBorder(ChatPalette.edge(dark)))
+                                            }
+                                            if channelReading != nil {
+                                                Spacer(minLength: 0)
+                                                Button {
+                                                    Task { await quota.refresh() }
+                                                } label: {
+                                                    Label(quota.isRefreshing ? "刷新中…" : "刷新额度",
+                                                          systemImage: "arrow.clockwise")
+                                                        .font(.system(size: Metrics.chatCaption))
+                                                }
+                                                .buttonStyle(ChatSecondaryButtonStyle(compact: true))
+                                                .disabled(quota.isRefreshing)
+                                                .accessibilityIdentifier("channel-card-refresh")
+                                            }
+                                        }
+                                        .frame(width: channelReading != nil ? 340 : nil, alignment: .leading)
                                     }
                                 }
                                 .accessibilityElement(children: .contain)
@@ -386,6 +422,44 @@ public struct ShellView: View {
         let panels = SidebarPanelStore.local()
         panels.graph.projectMemory = .defaults(.standard)
         return panels
+    }
+}
+
+/// Wraps LiangUI's `ChannelDetailCard` for an independent channel ring in the shell rail.
+private struct ShellChannelDetailCard: View {
+    let reading: ChannelReading
+    let model: any QuotaDataSource
+    @Bindable var ringState: ShellRingState
+    let ringActions: ShellRingActions
+    let maxHeight: CGFloat
+    let toggleNumbers: () -> Void
+    @State private var span: UsageSpan = .day
+    @State private var byModel = false
+
+    var body: some View {
+        let channel = FloatingChannel(reading: reading, selectedTier: ringState.channelTiers[reading.id])
+        ChannelDetailCard(
+            channel: channel,
+            usage: nil,
+            maxHeight: maxHeight,
+            actions: ringActions,
+            span: $span,
+            selectedTier: Binding(
+                get: { ringState.channelTiers[reading.id] },
+                set: { ringState.channelTiers[reading.id] = $0 }
+            ),
+            byModel: $byModel
+        ) {
+            AnyView(Group {
+                Button(ringState.numbers ? "只显示圆环" : "显示数字") { toggleNumbers() }
+                Button(model.isRefreshing ? "刷新中…" : "刷新额度") {
+                    Task { await model.refresh() }
+                }
+                .disabled(model.isRefreshing)
+            })
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("channel-detail-card-\(reading.id)")
     }
 }
 
