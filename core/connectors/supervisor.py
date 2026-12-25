@@ -31,7 +31,7 @@ def configuration():
                        for cap, ops in capabilities.items())
                 or not isinstance(tools, dict) or not set(tools.values()) <= TOOL_OPERATIONS
                 or not isinstance(connectors, dict)
-                or set(connectors) != {'claude-code', 'codex', 'acp', 'grok', 'opencode'}):
+                or set(connectors) != {'claude-code', 'codex', 'acp', 'grok', 'opencode', 'antigravity'}):
             raise ValueError
         for item in connectors.values():
             if (not isinstance(item, dict) or set(item) != {'reason', 'mapping'}

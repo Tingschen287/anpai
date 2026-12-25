@@ -8,7 +8,8 @@ from core.connectors.supervisor import MAX_OPERATIONS, configuration
 class ConnectorSupervisorTests(unittest.TestCase):
     def test_configuration_records_all_native_connector_requirements(self):
         configured = configuration()
-        self.assertEqual(set(configured['connectors']), {'claude-code', 'acp', 'codex', 'grok', 'opencode'})
+        self.assertEqual(set(configured['connectors']),
+                         {'claude-code', 'acp', 'codex', 'grok', 'opencode', 'antigravity'})
         for item in configured['connectors'].values():
             self.assertTrue(item['reason'])
             self.assertTrue(item['mapping'])

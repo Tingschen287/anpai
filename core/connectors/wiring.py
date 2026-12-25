@@ -12,6 +12,7 @@ from core.store.sqlite import SUPERVISOR_TYPES
 
 from ._opencode_supervisor import OpenCodeSupervisorProbe, supervisor_mcp_servers
 from .acp import ACPConnector
+from .agy import AgyConnector, EFFORTS as AGY_EFFORTS
 from .claude import ConnectorError, LeaseGate, Session
 from .codex import CodexConnector, EFFORTS as CODEX_EFFORTS
 from .grok import GrokConnector, GrokLeaseGate
@@ -96,6 +97,11 @@ class NativeCLI(Connector):
             return 'acp does not support reasoning overrides; use effort "default"'
         if self.cli == 'codex' and effort not in CODEX_EFFORTS:
             return 'codex requires a supported reasoning effort'
+        if self.cli == 'antigravity':
+            if effort not in AGY_EFFORTS:
+                return 'antigravity requires a supported reasoning effort'
+            if executor.get('reasoning'):
+                return 'antigravity does not support reasoning overrides'
         if self.cli == 'opencode':
             if effort not in OPENCODE_EFFORTS:
                 return 'opencode requires a supported reasoning effort'
@@ -252,6 +258,10 @@ def production_connectors(store, workspace, claude_command):
                           LeaseGate(store.lease_status), turn_timeout=PRODUCTION_TURN_TIMEOUT,
                           idle_timeout=PRODUCTION_IDLE_TIMEOUT),
                           workspace, directory='.local/bin', persist_native=store.bind_native_session),
+        'antigravity': NativeCLI('antigravity', 'agy', AgyConnector(
+            LeaseGate(store.lease_status), turn_timeout=PRODUCTION_TURN_TIMEOUT,
+            idle_timeout=PRODUCTION_IDLE_TIMEOUT),
+            workspace, directory='.local/bin', persist_native=store.bind_native_session),
         'grok': NativeCLI('grok', 'grok', GrokConnector(GrokLeaseGate(store.lease_status),
                          model='grok-4.7', turn_timeout=PRODUCTION_TURN_TIMEOUT,
                          idle_timeout=PRODUCTION_IDLE_TIMEOUT), workspace, directory='.grok/bin',

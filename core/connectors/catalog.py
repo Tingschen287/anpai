@@ -27,6 +27,7 @@ from pathlib import Path
 
 from ._environment import child_environment
 from ._opencode_supervisor import ISOLATION_ENV, _identity, _Refused, _user_config
+from .agy import EFFORTS as AGY_EFFORTS
 from .codex import EFFORTS as CODEX_EFFORTS
 from .service import EFFORTS as CLAUDE_EFFORTS
 from .wiring import OPENCODE_EFFORTS
@@ -59,6 +60,7 @@ def _ordered(values):
 EFFORTS = {
     'opencode': _ordered(OPENCODE_EFFORTS),
     'codex': _ordered(CODEX_EFFORTS),
+    'antigravity': _ordered(AGY_EFFORTS),
     'claude-code': _ordered(('default', *CLAUDE_EFFORTS)),
     'acp': ('default',),
     'grok': ('default',),
@@ -126,6 +128,27 @@ def parse_opencode(output):
         if not _model_id(line):
             raise _DiscoveryError('invalid_output')
         found.add(Model(line, 'bundled', None))
+    return _ordered_models(found)
+
+
+def parse_agy(output):
+    """Tab-separated `agy models` output: skip status lines, take column 0 as model id."""
+    try:
+        text = output.decode('utf-8')
+    except UnicodeDecodeError:
+        raise _DiscoveryError('invalid_output') from None
+    found = set()
+    for raw_line in text.split('\n'):
+        line = raw_line.rstrip('\r')
+        if '\r' in line:
+            line = line.rsplit('\r', 1)[-1]
+        stripped = line.strip()
+        if not stripped or stripped.endswith('Fetching available models...'):
+            continue
+        model_id = line.split('\t', 1)[0].strip()
+        if not _model_id(model_id):
+            raise _DiscoveryError('invalid_output')
+        found.add(Model(model_id, 'bundled', None))
     return _ordered_models(found)
 
 
@@ -569,7 +592,32 @@ class _Codex:
         return parse_codex(output)
 
 
-PROBES = {'opencode': _OpenCode, 'codex': _Codex}
+class _Antigravity:
+    cli = 'antigravity'
+    arguments = ('models',)
+
+    @staticmethod
+    def config(env):
+        return None
+
+    @classmethod
+    def models(cls, executable, config, options):
+        # `agy models` requires the user's existing Antigravity sign-in under HOME
+        # (an empty HOME returns exit code 1 "Please sign in to view available models").
+        # Preserve HOME read-only while isolating cwd and XDG roots to a fresh 0o700
+        # directory, stripping proxies/certs and service callbacks, and never reading
+        # or exposing any credential files or raw CLI output.
+        with _private_directory('anpai-catalog-antigravity-') as root:
+            runtime = {name: value for name, value in child_environment(cls.cli).items()
+                       if name not in NETWORK_ENV}
+            xdg = {name: str(root) for name in ROOTS if name != 'HOME'}
+            output = run((str(executable), *cls.arguments),
+                         env={**runtime, **xdg}, cwd=root,
+                         timeout=options.timeout, limit=options.limit, clock=options.clock)
+        return parse_agy(output)
+
+
+PROBES = {'opencode': _OpenCode, 'codex': _Codex, 'antigravity': _Antigravity}
 
 
 def _command(driver):

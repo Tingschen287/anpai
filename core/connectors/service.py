@@ -146,6 +146,7 @@ class CLIProbe:
             'acp': rb'(?:kimi(?:, version)? |Kimi Code (?:CLI )?v?)?([0-9]+\.[0-9]+\.[0-9]+)',
             'opencode': rb'opencode v?([0-9]+\.[0-9]+\.[0-9]+)',
             'grok': rb'grok ([0-9]+\.[0-9]+\.[0-9]+)(?: \([a-f0-9]+, public [0-9.]+\) \[unified\])?',
+            'antigravity': rb'([0-9]+\.[0-9]+\.[0-9]+)',
         }
         match = re.fullmatch(banners[self.cli], result.stdout.strip()) if self.cli in banners else None
         self._version = match[1].decode('ascii') if match else None
