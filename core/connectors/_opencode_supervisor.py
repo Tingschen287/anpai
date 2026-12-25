@@ -18,6 +18,7 @@ from types import MappingProxyType
 from ._environment import child_environment
 from ._supervisor_launch import SUPERVISOR_CAPABILITIES, TOOL_SERVER
 from ._supervisor_tools import COMMANDS
+from .mcp_catalog import is_valid_mcp_name
 
 
 ISOLATION_ENV = MappingProxyType({
@@ -53,6 +54,22 @@ def supervisor_mcp_servers(callback_env):
 
 class _Refused(ValueError):
     """Only fixed diagnostics may leave the probe."""
+
+
+def _validate_allowed_mcps(allowed_mcps):
+    if isinstance(allowed_mcps, (str, bytes)):
+        raise _Refused('OpenCode 主管 MCP 白名单格式无效。')
+    names = []
+    seen = set()
+    for name in allowed_mcps:
+        if not is_valid_mcp_name(name):
+            raise _Refused('OpenCode 主管 MCP 白名单包含非法或保留名称。')
+        if name not in seen:
+            seen.add(name)
+            names.append(name)
+    if len(names) > 32:
+        raise _Refused('OpenCode 主管 MCP 白名单超出上限。')
+    return tuple(sorted(names))
 
 
 def _identity(path):
@@ -109,7 +126,7 @@ class _IsolatedEnv(Mapping):
         return len(self._values)
 
     def verify(self, command, env):
-        binary, config, runtime = self._key
+        binary, config, runtime = self._key[:3]
         if (command != (str(binary[0]),) or _identity(binary[0]) != binary
                 or tuple(sorted(env.items())) != runtime or _user_config(env) != config
                 or _check_directory(Path(self['XDG_CONFIG_HOME'])) != self._directory_id):
@@ -127,7 +144,7 @@ def _unique_fields(pairs):
     return result
 
 
-def _server_names(sources, root):
+def _server_names(sources, root, allow_slash_commands=False):
     names = set()
     for source in sources:
         if isinstance(source, dict) and source.get('type') == 'directory':
@@ -145,8 +162,9 @@ def _server_names(sources, root):
         info = source['info']
         if any(info.get(key) not in (None, '', [], {}) for key in ('plugin', 'plugins', 'instructions')):
             raise _Refused('OpenCode debug config 检出插件或附加指令，无法隔离主管。')
-        # User slash commands run inside the supervisor turn; refuse any non-empty definition.
-        if any(info.get(key) not in (None, '', [], {}) for key in ('command', 'commands')):
+        # User slash commands run inside the supervisor turn; refuse any non-empty definition
+        # unless explicitly enabled for an owner human supervisor.
+        if not allow_slash_commands and any(info.get(key) not in (None, '', [], {}) for key in ('command', 'commands')):
             raise _Refused('OpenCode debug config 检出用户自定义命令，无法隔离主管。')
         # Agent documents can replace the build prompt, so they cannot be isolated either.
         if any(info.get(key) not in (None, '', [], {}) for key in ('agent', 'agents')):
@@ -165,9 +183,17 @@ def _server_names(sources, root):
     return names
 
 
-def _config(names):
-    permissions = [_DENY, *(dict(action=name, resource='*', effect='allow') for name in _ACTIONS)]
-    servers = {name: dict(type='local', command=['false'], disabled=True) for name in sorted(names)}
+def _config(names, allowed_mcps=()):
+    allowed = set(_validate_allowed_mcps(allowed_mcps))
+    name_set = set(names)
+    granted = sorted(name_set & allowed)
+    disabled = sorted(name_set - allowed)
+    permissions = [
+        _DENY,
+        *(dict(action=name, resource='*', effect='allow') for name in _ACTIONS),
+        *(dict(action=f'{name}_*', resource='*', effect='allow') for name in granted),
+    ]
+    servers = {name: dict(type='local', command=['false'], disabled=True) for name in disabled}
     return dict(permissions=permissions, mcp=dict(servers=servers))
 
 
@@ -186,7 +212,10 @@ def restricted_launch(env, servers, command, runtime):
     return dict(env), tuple(private)
 
 
-def _verify_build(agents):
+def _verify_build(agents, allowed_mcps=()):
+    allowed_names = _validate_allowed_mcps(allowed_mcps)
+    permitted_mcps = {f'{name}_*' for name in allowed_names}
+    permitted = set(_ACTIONS) | permitted_mcps
     if any(not isinstance(agent, dict) or not isinstance(agent.get('id'), str) for agent in agents):
         raise _Refused('OpenCode debug agents 的代理列表无效。')
     builds = [agent for agent in agents if agent['id'] == 'build']
@@ -209,12 +238,14 @@ def _verify_build(agents):
                 and isinstance(rule.get('resource'), str)):
             # Even a resource-specific denial breaks an unrestricted grant.
             allowed.difference_update(name for name in _ACTIONS if fnmatchcase(name, rule['action']))
+            allowed.difference_update(name for name in permitted_mcps
+                                      if name == rule['action'] or fnmatchcase(name, rule['action']))
             continue
         action = rule.get('action')
-        if action not in _ACTIONS or rule != dict(action=action, resource='*', effect='allow'):
+        if action not in permitted or rule != dict(action=action, resource='*', effect='allow'):
             raise _Refused('OpenCode build 存在主管白名单以外的权限。')
         allowed.add(action)
-    if allowed != set(_ACTIONS):
+    if not (set(_ACTIONS) <= allowed):
         raise _Refused('OpenCode build 的 deny * 后缺少有效的主管工具授权。')
 
 
@@ -227,18 +258,21 @@ class OpenCodeSupervisorProbe:
         self.lock = threading.Lock()
         self.cached = None
 
-    def check(self, command, *, fresh=False):
+    def check(self, command, *, fresh=False, allowed_mcps=(), allow_slash_commands=False):
         if not command or len(command) != 1:
             return None, 'OpenCode 主管必须使用不带额外参数的 CLI。'
         with self.lock:
             try:
+                normalized_mcps = _validate_allowed_mcps(allowed_mcps)
+                if not isinstance(allow_slash_commands, bool):
+                    raise _Refused('OpenCode 主管斜杠指令开关必须为布尔值。')
                 env = child_environment('opencode')
                 found = shutil.which(command[0], path=env.get('PATH', os.defpath))
                 if not found or not TOOL_SERVER.is_file():
                     return None, '找不到可执行的 OpenCode CLI 或主管工具适配器。'
                 path = Path(found).resolve(strict=True)
                 config = _user_config(env)
-                key = (_identity(path), config, tuple(sorted(env.items())))
+                key = (_identity(path), config, tuple(sorted(env.items())), normalized_mcps, allow_slash_commands)
             except _Refused as exc:
                 return None, str(exc)
             except (OSError, RuntimeError, TypeError, ValueError):
@@ -246,7 +280,11 @@ class OpenCodeSupervisorProbe:
             if not fresh and self.cached and self.cached[0] == key and time.monotonic() < self.cached[1]:
                 return self.cached[2]
             try:
-                result = self._prove(str(path), env, key, fresh), None
+                result = self._prove(
+                    str(path), env, key, fresh,
+                    allowed_mcps=normalized_mcps,
+                    allow_slash_commands=allow_slash_commands,
+                ), None
             except _Refused as exc:
                 result = None, str(exc)
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
@@ -257,24 +295,29 @@ class OpenCodeSupervisorProbe:
                 self.cached = None
             return result
 
-    def _prove(self, executable, env, key, fresh):
+    def _prove(self, executable, env, key, fresh, allowed_mcps=(), allow_slash_commands=False):
         with ExitStack() as pending:
             directory = tempfile.TemporaryDirectory(prefix='anpai-opencode-xdg-')
             pending.callback(directory.cleanup)
             root = Path(directory.name).resolve(strict=True)
             directory_id = _check_directory(root)
             overrides = {**ISOLATION_ENV, 'XDG_CONFIG_HOME': str(root)}
+            if allow_slash_commands:
+                overrides.pop('OPENCODE_DISABLE_CLAUDE_CODE_SKILLS', None)
             config = key[1]
             if config is not None:
                 overrides['OPENCODE_CONFIG'] = str(config[0])
             # Discover server names before constructing the deny-by-default overlay.
             sources = self._debug(executable, 'config', {**env, **overrides})
-            names = _server_names(sources, root)
-            overrides['OPENCODE_CONFIG_CONTENT'] = json.dumps(_config(names), separators=(',', ':'))
+            names = _server_names(sources, root, allow_slash_commands=allow_slash_commands)
+            granted = tuple(sorted(names & set(allowed_mcps)))
+            overrides['OPENCODE_CONFIG_CONTENT'] = json.dumps(
+                _config(names, allowed_mcps=allowed_mcps), separators=(',', ':')
+            )
             isolated = _IsolatedEnv(overrides, directory, directory_id, key)
             command = (executable,)
             isolated.verify(command, child_environment('opencode'))
-            _verify_build(self._debug(executable, 'agents', {**env, **isolated}))
+            _verify_build(self._debug(executable, 'agents', {**env, **isolated}), allowed_mcps=granted)
             isolated.verify(command, child_environment('opencode'))
             if fresh:
                 pending.pop_all()  # The caller now owns the directory until ACP drains.

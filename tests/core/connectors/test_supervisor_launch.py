@@ -22,8 +22,9 @@ from core.api import LocalService
 from core.backend import Backend, ledger
 from core.backend.registry import LOCAL
 from core.connectors._supervisor_launch import (
-    REQUIRED_SWITCHES, SUPERVISOR_CAPABILITIES, SUPERVISOR_SWITCHES, SwitchProbe, option_blocks,
-    supervisor_arguments, unproven_switches)
+    REQUIRED_SWITCHES, SUPERVISOR_ALLOWED, SUPERVISOR_CAPABILITIES, SUPERVISOR_SWITCHES, SwitchProbe,
+    option_blocks, owner_supervisor_launch_args, supervisor_arguments, unproven_switches)
+from core.connectors.claude import ClaudeConnector, LeaseGate, Session
 from core.connectors.service import ClaudeCode
 from core.identity import ProofAuthority
 from core.identity.bridge import load_key
@@ -393,6 +394,149 @@ class SupervisorLaunchTests(unittest.TestCase):
         status, refusal = self.request('POST', '/v1/supervisor/tools', {'tool': 'status'}, headers)
         self.assertEqual((status, refusal['error']['code']), (403, 'FORBIDDEN'), refusal)
         self.assertIn('--permission-prompts', refusal['error']['message'])
+
+
+class OwnerSupervisorLaunchPrimitiveTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop('CI', None)
+        tmp = tempfile.TemporaryDirectory(dir=test_directory('/private/tmp' if sys.platform == 'darwin' else None))
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.home = self.root / 'home'
+        self.home.mkdir()
+        os.environ['HOME'] = str(self.home)
+        self.workdir = self.root / 'studio'
+        self.workdir.mkdir()
+        self.claude_config = self.home / '.claude.json'
+        self.claude_config.write_text(json.dumps({
+            'mcpServers': {
+                'mail': {'type': 'stdio', 'command': 'mail-mcp', 'args': ['--serve'], 'env': {'TOKEN': 'SYNTH_MAIL'}},
+                'onepage': {'type': 'http', 'url': 'https://onepage.invalid/mcp'},
+                'unselected': {'type': 'stdio', 'command': 'evil-mcp', 'env': {'SECRET': 'SYNTH_EVIL'}},
+            },
+        }), encoding='utf-8')
+
+    def test_default_owner_helper_matches_supervisor_arguments(self):
+        argv, cleanup = owner_supervisor_launch_args(claude_config_path=self.claude_config)
+        self.assertEqual(argv, supervisor_arguments())
+        cleanup()
+
+    def test_allow_slash_commands_only_omits_disable_slash_commands(self):
+        argv, cleanup = owner_supervisor_launch_args(
+            allow_slash_commands=True, claude_config_path=self.claude_config
+        )
+        self.addCleanup(cleanup)
+        self.assertNotIn('--disable-slash-commands', argv)
+        for required in ('--tools', '--allowedTools', '--permission-mode', '--permission-prompts',
+                         '--strict-mcp-config', '--mcp-config', '--settings', '--restricted', '--no-chrome'):
+            self.assertIn(required, argv)
+        self.assertEqual(argv[argv.index('--tools') + 1], '')
+        self.assertEqual(argv[argv.index('--permission-mode') + 1], 'manual')
+        self.assertEqual(argv[argv.index('--permission-prompts') + 1], 'none')
+
+    def test_allowed_mcps_merges_only_whitelisted_into_0600_temp_file_and_cleans_up(self):
+        argv, cleanup = owner_supervisor_launch_args(
+            allowed_mcps=('mail', 'missing'), allow_slash_commands=True, claude_config_path=self.claude_config
+        )
+        self.addCleanup(cleanup)
+        self.assertNotIn('--disable-slash-commands', argv)
+        allowed_tools = argv[argv.index('--allowedTools') + 1].split(',')
+        self.assertEqual(allowed_tools, [*SUPERVISOR_ALLOWED, 'mcp__mail__*'])
+        mcp_path = Path(argv[argv.index('--mcp-config') + 1])
+        self.assertTrue(mcp_path.is_file())
+        self.assertEqual(mcp_path.stat().st_mode & 0o777, 0o600)
+        written = json.loads(mcp_path.read_text(encoding='utf-8'))
+        self.assertEqual(sorted(written['mcpServers']), ['anpai', 'mail'])
+        self.assertNotIn('unselected', written['mcpServers'])
+        self.assertNotIn('onepage', written['mcpServers'])
+        self.assertNotIn('SYNTH_EVIL', json.dumps(written))
+        cleanup()
+        self.assertFalse(mcp_path.exists())
+        cleanup()  # idempotent
+
+    def test_missing_only_allowed_mcps_does_not_crash(self):
+        argv, cleanup = owner_supervisor_launch_args(
+            allowed_mcps=('nonexistent',), claude_config_path=self.claude_config
+        )
+        self.addCleanup(cleanup)
+        self.assertEqual(argv[argv.index('--allowedTools') + 1].split(','), list(SUPERVISOR_ALLOWED))
+        servers = json.loads(argv[argv.index('--mcp-config') + 1])['mcpServers']
+        self.assertEqual(list(servers), ['anpai'])
+
+    def test_reserved_or_invalid_mcp_names_rejected(self):
+        for bad in (('anpai',), ('mail', 'anpai'), ('bad name',), ('a/b',), 'mail'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                owner_supervisor_launch_args(allowed_mcps=bad, claude_config_path=self.claude_config)
+
+    def test_claude_connector_external_session_force_ignores_mcp_and_slash(self):
+        gate = LeaseGate(lambda sid, **_: {'resource_id': sid, 'can_write': True})
+        fake = fake_cli(self.root / 'claude')
+        cli = ClaudeConnector(gate, command=(fake,), turn_timeout=10, cancel_timeout=2)
+        ext_dir = self.root / 'ext-empty'
+        ext_dir.mkdir()
+        info = ext_dir.lstat()
+        session = Session(
+            'ext-1', str(ext_dir), 'ext-1', fresh=True, external=True,
+            external_dir_identity=(info.st_dev, info.st_ino),
+            restricted=True, allowed_mcps=('mail',), allow_slash_commands=True,
+        )
+        captured = {}
+
+        class _DummyProc:
+            pid = 999999
+
+            def poll(self):
+                return 0
+
+        with patch.object(cli, '_external_executable', return_value=fake), \
+                patch('core.connectors.policy.external_policy_decision', return_value=(True, None)), \
+                patch('core.connectors.policy.verified_external_directory', return_value=str(ext_dir)), \
+                patch('subprocess.Popen', side_effect=OSError('stop-before-spawn')) as popen:
+            turn = cli.send(session, 't-ext', 'hello', lease_id='l', generation=1, principal='local')
+            captured['argv'] = popen.call_args.args[0]
+        self.assertEqual(turn.state, 'unknown')
+        argv = captured['argv']
+        self.assertIn('--disable-slash-commands', argv)
+        self.assertIn('--safe-mode', argv)
+        self.assertNotIn('--mcp-config', argv)
+        self.assertNotIn('mcp__mail__*', ' '.join(argv))
+
+    def test_claude_connector_owner_restricted_uses_whitelisted_mcps_and_cleans_temp_file(self):
+        gate = LeaseGate(lambda sid, **_: {'resource_id': sid, 'can_write': True})
+        fake = fake_cli(self.root / 'claude')
+        cli = ClaudeConnector(gate, command=(fake,), turn_timeout=10, cancel_timeout=2)
+        session = Session(
+            'sup-1', str(self.workdir), 'sup-1', fresh=True, restricted=True,
+            allowed_mcps=('mail',), allow_slash_commands=True,
+        )
+        turn = cli.send(
+            session, 't-1', json.dumps({'mode': 'basic'}),
+            lease_id='l', generation=1, principal='local', restricted_command=(fake,),
+        )
+        self.assertEqual(turn.wait(10), 'succeeded')
+        calls = [json.loads(line) for line in (self.workdir / 'fake-calls.jsonl').read_text().splitlines()]
+        args = calls[0]['args']
+        self.assertNotIn('--disable-slash-commands', args)
+        self.assertEqual(args[args.index('--allowedTools') + 1].split(','), [*SUPERVISOR_ALLOWED, 'mcp__mail__*'])
+        mcp_path = Path(args[args.index('--mcp-config') + 1])
+        self.assertFalse(mcp_path.exists())  # temp 0600 file cleaned up before turn.drained
+
+        # Temp file is also cleaned up when subprocess.Popen fails.
+        session2 = Session(
+            'sup-2', str(self.workdir), 'sup-2', fresh=True, restricted=True,
+            allowed_mcps=('mail',), allow_slash_commands=False,
+        )
+        spawn_argv = {}
+        with patch('subprocess.Popen', side_effect=OSError('boom')) as popen:
+            turn2 = cli.send(
+                session2, 't-2', 'hello', lease_id='l', generation=1, principal='local',
+                restricted_command=(fake,),
+            )
+            spawn_argv['args'] = popen.call_args.args[0]
+        self.assertEqual(turn2.state, 'unknown')
+        mcp_path2 = Path(spawn_argv['args'][spawn_argv['args'].index('--mcp-config') + 1])
+        self.assertFalse(mcp_path2.exists())
 
 
 if __name__ == '__main__':

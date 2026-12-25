@@ -514,6 +514,8 @@ def _problem(schema, value, path=''):
         for index, item in enumerate(value):
             if not _valid(schema.get('items', {}), item):
                 return _problem(schema.get('items', {}), item, f'{path}[{index}]')
+        if schema.get('uniqueItems') and len({json.dumps(v, sort_keys=True, ensure_ascii=False) for v in value}) != len(value):
+            return f'{say}不能包含重复项。'
     if isinstance(value, dict):
         props = schema.get('properties', {})
         missing = [key for key in schema.get('required', []) if key not in value]
@@ -554,9 +556,12 @@ def _valid(schema, value):
     if isinstance(value, (int, float)) and not isinstance(value, bool) and not (
             schema.get('minimum', value) <= value <= schema.get('maximum', value)):
         return False
-    if isinstance(value, list) and (len(value) < schema.get('minItems', 0) or len(value) > schema.get('maxItems', len(value))
-                                    or not all(_valid(schema.get('items', {}), v) for v in value)):
-        return False
+    if isinstance(value, list):
+        if (len(value) < schema.get('minItems', 0) or len(value) > schema.get('maxItems', len(value))
+                or not all(_valid(schema.get('items', {}), v) for v in value)):
+            return False
+        if schema.get('uniqueItems') and len({json.dumps(v, sort_keys=True, ensure_ascii=False) for v in value}) != len(value):
+            return False
     if isinstance(value, dict):
         props = schema.get('properties', {})
         if (not set(schema.get('required', [])) <= value.keys() or len(value) < schema.get('minProperties', 0)

@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from ._environment import child_environment
 from ._timing import CodexTiming, claude_result
-from ._supervisor_launch import supervisor_arguments
+from ._supervisor_launch import owner_supervisor_launch_args, supervisor_arguments
 from .policy import account_home, claude_executable
 from . import policy as external_policy
 
@@ -150,6 +150,8 @@ class Session:
     external_dir_identity: tuple[int, int] | None = None
     restricted: bool = False  # a supervisor session: launched under the verified tool policy
     codex_task_timing: bool = False
+    allowed_mcps: tuple[str, ...] = ()
+    allow_slash_commands: bool = False
 
 
 @dataclass(frozen=True)
@@ -281,6 +283,7 @@ class Turn:
     image_write_started: bool = False
     codex_timing: CodexTiming | None = field(default=None, repr=False)
     last_activity: float | None = None  # monotonic stamp of the last child output or event
+    launch_cleanup: object | None = field(default=None, repr=False)
 
     def read(self, timeout=None):
         """One consumer; yields {type,data}. Service adds durable epoch/seq."""
@@ -385,62 +388,81 @@ class ClaudeConnector(IdleTimeout):
                 argv += ["--model", model]
             if session.effort:
                 argv += ["--effort", session.effort]
-            if session.external:
-                # These options select built-ins, disable customizations and confine file tools.
-                # This is a CLI policy, not an operating-system sandbox.
-                tools = ",".join(self.external_tools)
-                argv += ["--tools", tools]
-                if tools:
-                    argv += ["--allowedTools", tools]
-                argv += ["--safe-mode", "--restricted", "--strict-mcp-config", "--no-chrome",
-                         "--disable-slash-commands", "--no-session-persistence", "--system-prompt",
-                         self.external_system_prompt]
-                argv[0] = self._external_executable()
-            elif session.restricted:
-                # The service proved these switches against this CLI's --help and keeps the
-                # per-request allowlist; this is a CLI policy, not an operating-system sandbox.
-                argv += supervisor_arguments()
-            elif self.allowed_tools:
-                argv += ["--allowedTools", ",".join(self.allowed_tools)]
-            if session.native_id:
-                argv += ["--session-id" if session.fresh else "--resume", session.native_id]
-            env = ({"HOME": str(account_home()), "PATH": os.defpath}
-                   if session.external else child_environment("claude", session.env))
-            cwd = session.workdir
-            if session.external:
-                allowed, reason = external_policy.external_policy_decision(cwd)
-                if not allowed:
-                    raise ConnectorError('EXTERNAL_MANAGED_POLICY_REJECTED', reason)
-                try:
-                    cwd = external_policy.verified_external_directory(cwd, session.external_dir_identity)
-                except (OSError, ValueError):
-                    raise ConnectorError('EXTERNAL_WORKDIR_CHANGED',
-                                         '隔离目录已改变或不为空，外部会话不启动') from None
-            if images is not None:
-                images.check()
-            self.gate.turns[resource] = session.turn = turn
-            session.state = "busy"
-            # Prompts use stdin, never shell interpolation or process arguments.
+            launch_cleanup = None
+            handed_off = False
             try:
-                turn.process = subprocess.Popen(argv, cwd=cwd, env=env,
-                                                stdin=subprocess.PIPE,
-                                                stdout=subprocess.PIPE,
-                                                stderr=subprocess.PIPE,
-                                                start_new_session=True)
+                if session.external:
+                    # These options select built-ins, disable customizations and confine file tools.
+                    # This is a CLI policy, not an operating-system sandbox.
+                    tools = ",".join(self.external_tools)
+                    argv += ["--tools", tools]
+                    if tools:
+                        argv += ["--allowedTools", tools]
+                    argv += ["--safe-mode", "--restricted", "--strict-mcp-config", "--no-chrome",
+                             "--disable-slash-commands", "--no-session-persistence", "--system-prompt",
+                             self.external_system_prompt]
+                    argv[0] = self._external_executable()
+                elif session.restricted:
+                    # The service proved these switches against this CLI's --help and keeps the
+                    # per-request allowlist; this is a CLI policy, not an operating-system sandbox.
+                    if session.allowed_mcps or session.allow_slash_commands:
+                        sup_argv, launch_cleanup = owner_supervisor_launch_args(
+                            allowed_mcps=session.allowed_mcps,
+                            allow_slash_commands=session.allow_slash_commands,
+                        )
+                        argv += sup_argv
+                        turn.launch_cleanup = launch_cleanup
+                    else:
+                        argv += supervisor_arguments()
+                elif self.allowed_tools:
+                    argv += ["--allowedTools", ",".join(self.allowed_tools)]
+                if session.native_id:
+                    argv += ["--session-id" if session.fresh else "--resume", session.native_id]
+                env = ({"HOME": str(account_home()), "PATH": os.defpath}
+                       if session.external else child_environment("claude", session.env))
+                cwd = session.workdir
+                if session.external:
+                    allowed, reason = external_policy.external_policy_decision(cwd)
+                    if not allowed:
+                        raise ConnectorError('EXTERNAL_MANAGED_POLICY_REJECTED', reason)
+                    try:
+                        cwd = external_policy.verified_external_directory(cwd, session.external_dir_identity)
+                    except (OSError, ValueError):
+                        raise ConnectorError('EXTERNAL_WORKDIR_CHANGED',
+                                             '隔离目录已改变或不为空，外部会话不启动') from None
+                if images is not None:
+                    images.check()
+                self.gate.turns[resource] = session.turn = turn
+                session.state = "busy"
+                # Prompts use stdin, never shell interpolation or process arguments.
                 try:
-                    # The unreaped child still owns its PID while gate.lock is held.
-                    turn.root_identity = self._process_info(turn.process.pid)
-                except Exception:
-                    turn.root_identity = None
-            except OSError as exc:
-                turn.launch_error = ("connector_spawn", type(exc))
-                self._unknown(turn, "spawn_failed")
-                turn.stopped = True
-                turn.drained.set()
-                turn.events.put(None)
+                    turn.process = subprocess.Popen(argv, cwd=cwd, env=env,
+                                                    stdin=subprocess.PIPE,
+                                                    stdout=subprocess.PIPE,
+                                                    stderr=subprocess.PIPE,
+                                                    start_new_session=True)
+                    try:
+                        # The unreaped child still owns its PID while gate.lock is held.
+                        turn.root_identity = self._process_info(turn.process.pid)
+                    except Exception:
+                        turn.root_identity = None
+                except OSError as exc:
+                    turn.launch_error = ("connector_spawn", type(exc))
+                    self._unknown(turn, "spawn_failed")
+                    turn.stopped = True
+                    turn.drained.set()
+                    turn.events.put(None)
+                    return turn
+                threading.Thread(target=self._run, args=(turn, prompt, refresh_input_lease), daemon=True).start()
+                handed_off = True
                 return turn
-            threading.Thread(target=self._run, args=(turn, prompt, refresh_input_lease), daemon=True).start()
-            return turn
+            finally:
+                if launch_cleanup is not None and not handed_off:
+                    turn.launch_cleanup = None
+                    try:
+                        launch_cleanup()
+                    except Exception:
+                        pass
 
     def interrupt(self, session, *, lease_id, generation, principal):
         with self.gate.hold(session.id, lease_id, generation, principal, session.resource_id) as resource:
@@ -1124,5 +1146,12 @@ class ClaudeConnector(IdleTimeout):
                 with self.gate.lock:
                     self._unknown(turn, 'process_cleanup_unconfirmed')
             finally:
+                cleanup = turn.launch_cleanup
+                if cleanup is not None:
+                    turn.launch_cleanup = None
+                    try:
+                        cleanup()
+                    except Exception:
+                        pass
                 turn.drained.set()
                 turn.events.put(None)

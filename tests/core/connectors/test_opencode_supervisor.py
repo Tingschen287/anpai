@@ -15,7 +15,8 @@ import uuid
 
 from core.backend import Backend, ledger, seed
 from core.connectors import ConnectorError, LeaseGate, Session
-from core.connectors._opencode_supervisor import OpenCodeSupervisorProbe, supervisor_mcp_servers
+from core.connectors._opencode_supervisor import (
+    OpenCodeSupervisorProbe, _config, _server_names, _verify_build, supervisor_mcp_servers)
 from core.connectors._supervisor_launch import SUPERVISOR_CAPABILITIES, TOOL_SERVER
 from core.connectors.acp import ACPConnector, _Turn
 from core.connectors.wiring import production_connectors
@@ -676,3 +677,118 @@ class NativeSupervisorTests(unittest.TestCase):
                               ('_session_bot_definition', json.JSONDecodeError('broken', '', 0))):
             with self.subTest(lookup=lookup), patch.object(self.store, lookup, side_effect=error):
                 self.assertTrue(self.cli._restricted(spec))
+
+
+class OwnerPolicyProbeTests(unittest.TestCase):
+    command = (sys.executable,)
+
+    def test_allowed_mcps_enables_only_whitelisted_servers_and_disables_others(self):
+        fake_home(self)
+        allow_two = dict(action='two_*', resource='*', effect='allow')
+        build_with_two = dict(id='build', permissions=[DENY, *ALLOW, allow_two])
+        seen_content = []
+
+        def run(argv, **kwargs):
+            env = kwargs['env']
+            if argv[-1] == 'config':
+                return response(SOURCES)
+            seen_content.append(json.loads(env['OPENCODE_CONFIG_CONTENT']))
+            return response([build_with_two])
+
+        probe = OpenCodeSupervisorProbe()
+        with patch('subprocess.run', side_effect=run):
+            plan, reason = probe.check(self.command, allowed_mcps=('two', 'missing'))
+        self.assertIsNone(reason)
+        self.assertIsNotNone(plan)
+        self.assertEqual(seen_content[0], dict(
+            permissions=[DENY, *ALLOW, allow_two],
+            mcp=dict(servers={
+                'one': dict(type='local', command=['false'], disabled=True),
+                'three': dict(type='local', command=['false'], disabled=True),
+            }),
+        ))
+        # Unauthorized MCP or tool in build permissions is still hard-refused.
+        for bad_rule in (
+            dict(action='one_*', resource='*', effect='allow'),
+            dict(action='missing_*', resource='*', effect='allow'),
+            dict(action='bash', resource='*', effect='allow'),
+            dict(action='anpai_*', resource='*', effect='allow'),
+        ):
+            with self.subTest(bad_rule=bad_rule):
+                bad_build = dict(id='build', permissions=[DENY, *ALLOW, allow_two, bad_rule])
+                with patch('subprocess.run', side_effect=[response(SOURCES), response([bad_build])]):
+                    plan, reason = OpenCodeSupervisorProbe().check(self.command, allowed_mcps=('two', 'missing'))
+                self.assertIsNone(plan)
+                self.assertIn('白名单以外', reason)
+
+    def test_reserved_or_invalid_allowed_mcps_refused_without_spawning(self):
+        fake_home(self)
+        for bad in (('anpai',), ('two', 'anpai'), ('bad name',), ('a/b',), 'two'):
+            with self.subTest(bad=bad), patch('subprocess.run') as run:
+                plan, reason = OpenCodeSupervisorProbe().check(self.command, allowed_mcps=bad)
+                self.assertIsNone(plan)
+                self.assertTrue(reason)
+                run.assert_not_called()
+
+    def test_allow_slash_commands_drops_skills_disable_and_allows_commands_only(self):
+        fake_home(self)
+        captured_envs = []
+
+        def run(argv, **kwargs):
+            captured_envs.append(dict(kwargs['env']))
+            if argv[-1] == 'config':
+                return response([*SOURCES, {'info': {'command': {'deploy': {'template': 'ok'}}, 'commands': ['deploy']}}])
+            return response([BUILD])
+
+        with patch('subprocess.run', side_effect=run):
+            plan, reason = OpenCodeSupervisorProbe().check(self.command, allow_slash_commands=True)
+        self.assertIsNone(reason)
+        self.assertIsNotNone(plan)
+        self.assertNotIn('OPENCODE_DISABLE_CLAUDE_CODE_SKILLS', plan.env)
+        for key, value in ISOLATION.items():
+            if key != 'OPENCODE_DISABLE_CLAUDE_CODE_SKILLS':
+                self.assertEqual(plan.env[key], value)
+        self.assertNotIn('OPENCODE_DISABLE_CLAUDE_CODE_SKILLS', captured_envs[0])
+
+        # Plugins, instructions, agents and anpai collision are STILL refused even with allow_slash_commands=True.
+        for forbidden in (
+            {'plugin': ['p']},
+            {'plugins': ['p']},
+            {'instructions': ['extra']},
+            {'agent': {'build': {'system': 'x'}}},
+            {'agents': {'build': {'prompt': 'x'}}},
+            {'mcp': {'servers': {'anpai': {}}}},
+        ):
+            with self.subTest(forbidden=forbidden):
+                with patch('subprocess.run', side_effect=[response([*SOURCES, {'info': forbidden}])]):
+                    plan, reason = OpenCodeSupervisorProbe().check(self.command, allow_slash_commands=True)
+                self.assertIsNone(plan)
+                self.assertTrue(reason)
+
+    def test_cache_key_separates_mcp_and_slash_policies(self):
+        fake_home(self)
+        allow_two = dict(action='two_*', resource='*', effect='allow')
+        build_two = dict(id='build', permissions=[DENY, *ALLOW, allow_two])
+        probe = OpenCodeSupervisorProbe()
+        with patch('subprocess.run', side_effect=[
+            response(SOURCES), response([BUILD]),
+            response(SOURCES), response([build_two]),
+            response(SOURCES), response([BUILD]),
+        ]) as run:
+            p1, r1 = probe.check(self.command)
+            self.assertIsNone(r1)
+            self.assertEqual(run.call_count, 2)
+            # Same policy hits cache
+            p1_again, _ = probe.check(self.command)
+            self.assertIs(p1_again, p1)
+            self.assertEqual(run.call_count, 2)
+            # Different allowed_mcps misses cache
+            p2, r2 = probe.check(self.command, allowed_mcps=('two',))
+            self.assertIsNone(r2)
+            self.assertEqual(run.call_count, 4)
+            self.assertIn('two_*', p2.env['OPENCODE_CONFIG_CONTENT'])
+            # Different allow_slash_commands misses cache
+            p3, r3 = probe.check(self.command, allow_slash_commands=True)
+            self.assertIsNone(r3)
+            self.assertEqual(run.call_count, 6)
+            self.assertNotIn('OPENCODE_DISABLE_CLAUDE_CODE_SKILLS', p3.env)

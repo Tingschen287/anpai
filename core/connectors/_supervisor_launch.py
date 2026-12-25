@@ -12,20 +12,23 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
 from ._environment import child_environment
 from ._supervisor_tools import COMMANDS
+from .mcp_catalog import MAX_FILE_BYTES, _read_safe_file, is_valid_mcp_name
 from .policy import check_managed_settings, managed_settings_locations, read_managed_files
 
 SUPERVISOR_TOOLS = ()
 SUPERVISOR_ALLOWED = tuple(f'mcp__anpai__{name}' for name in COMMANDS)
 TOOL_SERVER = Path(__file__).with_name('_supervisor_tools.py').resolve()
-MCP_CONFIG = json.dumps({'mcpServers': {'anpai': {
+_ANPAI_MCP_SERVER = {
     'type': 'stdio', 'command': sys.executable, 'args': ['-I', '-B', str(TOOL_SERVER)], 'alwaysLoad': True,
     'env': {'ANPAI_BASE_URL': '${ANPAI_BASE_URL}', 'ANPAI_SESSION': '${ANPAI_SESSION}'},
-}}}, separators=(',', ':'))
+}
+MCP_CONFIG = json.dumps({'mcpServers': {'anpai': _ANPAI_MCP_SERVER}}, separators=(',', ':'))
 # `includeGitInstructions` and env.CLAUDE_CODE_DISABLE_FILE_MENTIONS are settings keys that --help
 # does not describe. They stop the CLI from adding git context and from expanding `@file` mentions on
 # its own, with no built-in tool involved. Both were verified with synthetic files against the real
@@ -59,6 +62,113 @@ def supervisor_arguments():
         if value is not None:
             argv.append(value)
     return argv
+
+
+def _noop_cleanup():
+    return None
+
+
+def _normalize_allowed_mcps(allowed_mcps):
+    if isinstance(allowed_mcps, (str, bytes)):
+        raise ValueError('allowed_mcps must be a sequence of MCP server names')
+    names = []
+    seen = set()
+    for name in allowed_mcps:
+        if not is_valid_mcp_name(name):
+            raise ValueError(f'invalid or reserved MCP server name: {name!r}')
+        if name not in seen:
+            seen.add(name)
+            names.append(name)
+    if len(names) > 32:
+        raise ValueError('allowed_mcps exceeds maximum of 32 items')
+    return tuple(sorted(names))
+
+
+def _load_claude_allowed_servers(claude_config_path, allowed_names):
+    path = Path(claude_config_path) if claude_config_path is not None else Path.home() / '.claude.json'
+    data = _read_safe_file(path, MAX_FILE_BYTES)
+    if data is None:
+        return {}
+    try:
+        doc = json.loads(data.decode('utf-8'))
+    except (UnicodeDecodeError, ValueError, TypeError, RecursionError):
+        return {}
+    if not isinstance(doc, dict):
+        return {}
+    servers = doc.get('mcpServers')
+    if not isinstance(servers, dict):
+        return {}
+    matched = {}
+    for name in allowed_names:
+        entry = servers.get(name)
+        if isinstance(entry, dict):
+            matched[name] = entry
+    return matched
+
+
+def owner_supervisor_launch_args(allowed_mcps=(), allow_slash_commands=False, claude_config_path=None):
+    """Build restricted launch args for an owner human supervisor with optional MCP whitelist / slash commands.
+
+    Returns `(argv_list, cleanup_callable)`. Never mutates `~/.claude.json`; when whitelisted MCP
+    servers are matched, merges only those entries with `anpai` into a 0600 temporary JSON file
+    for `--mcp-config` and returns a cleanup callable that safely removes it.
+    """
+    if not isinstance(allow_slash_commands, bool):
+        raise ValueError('allow_slash_commands must be a boolean')
+    normalized = _normalize_allowed_mcps(allowed_mcps)
+    if not normalized and not allow_slash_commands:
+        return supervisor_arguments(), _noop_cleanup
+
+    matched = _load_claude_allowed_servers(claude_config_path, normalized) if normalized else {}
+    temp_path = None
+    cleanup = _noop_cleanup
+    if matched:
+        merged = {'mcpServers': {'anpai': dict(_ANPAI_MCP_SERVER), **matched}}
+        payload = json.dumps(merged, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        fd, raw_path = tempfile.mkstemp(prefix='anpai-mcp-', suffix='.json')
+        temp_path = Path(raw_path)
+        try:
+            os.fchmod(fd, 0o600)
+            view = memoryview(payload)
+            written = 0
+            while written < len(payload):
+                written += os.write(fd, view[written:])
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        else:
+            os.close(fd)
+
+        def _cleanup(target=temp_path):
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        cleanup = _cleanup
+
+    matched_names = tuple(sorted(matched))
+    allowed_tools = (*SUPERVISOR_ALLOWED, *(f'mcp__{name}__*' for name in matched_names))
+    argv = []
+    for switch, value, _ in SUPERVISOR_SWITCHES:
+        if switch == '--disable-slash-commands' and allow_slash_commands:
+            continue
+        if switch == '--allowedTools':
+            argv.extend((switch, ','.join(allowed_tools)))
+        elif switch == '--mcp-config' and temp_path is not None:
+            argv.extend((switch, str(temp_path)))
+        else:
+            argv.append(switch)
+            if value is not None:
+                argv.append(value)
+    return argv, cleanup
 
 
 def option_blocks(help_text):

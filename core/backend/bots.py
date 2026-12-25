@@ -19,9 +19,19 @@ def load(store, bot_id):
     return view(store.get_bot(bot_id))
 
 
+def _validate_mcp_policy(body):
+    allowed_mcps = body.get('allowed_mcps') or []
+    allow_slash = body.get('allow_slash_commands') is True
+    if 'anpai' in allowed_mcps:
+        raise APIError(400, 'INVALID_REQUEST', 'anpai 为系统保留 MCP 名称')
+    if body.get('trust') != 'owner' and (bool(allowed_mcps) or allow_slash):
+        raise APIError(400, 'INVALID_REQUEST', '仅本机 owner 角色可开启本机 MCP 白名单或斜杠指令')
+
+
 def create(backend, params, query, body, headers):
     validate('BotInput', body)
     caller(headers)
+    _validate_mcp_policy(body)
     if not all(valid_path(body[key]) for key in ('studio', 'brief')):
         raise APIError(400, 'INVALID_REQUEST', '工作目录和岗位说明须使用工作区内的相对路径。')
 
@@ -40,6 +50,7 @@ def create(backend, params, query, body, headers):
 def replace(backend, params, query, body, headers):
     validate('BotInput', body)
     caller(headers)
+    _validate_mcp_policy(body)
     if not all(valid_path(body[key]) for key in ('studio', 'brief')):
         raise APIError(400, 'INVALID_REQUEST', '工作目录和岗位说明须使用工作区内的相对路径。')
     version = if_match(headers)
