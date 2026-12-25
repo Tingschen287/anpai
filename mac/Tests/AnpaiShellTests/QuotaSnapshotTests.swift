@@ -1,3 +1,4 @@
+import AppKit
 import DataSources
 import Foundation
 import LiangCore
@@ -6,6 +7,8 @@ import LiangUI
 import Observation
 import Providers
 import Quotas
+import SQLite3
+import SwiftUI
 import Testing
 @testable import Anpai
 @testable import AnpaiShell
@@ -467,6 +470,457 @@ struct QuotaSnapshotTests {
         #expect(reloaded.channel("new-api")?.enabled == false)
     }
 
+    @Test func liveQuotaModelReadsAttributedChannelUsageFromLocalSQLiteAndDegradesGracefully() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("anpai-channel-usage-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbURL = LiveQuotaModel.usageDetailsURL(in: dir)
+        #expect(dbURL == dir.appendingPathComponent(".liang/usage-details.sqlite"))
+
+        var calendar = Calendar(identifier: .iso8601)
+        calendar.timeZone = .current
+        // Wednesday 14:30 local time so Monday/Tuesday are in the same ISO week, and Thursday is in the future.
+        let now = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 23, hour: 14, minute: 30)))
+        let todayAt10 = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 23, hour: 10, minute: 15)))
+        let mondayAt9 = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 21, hour: 9, minute: 0)))
+        let prevSunday = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 11, minute: 0)))
+        let tomorrow = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 24, hour: 11, minute: 0)))
+
+        let core = QuotaModel(providers: [:], sourceIDs: [], snapshots: LastSuccessfulSnapshots(url: nil), now: { now })
+        // Without a usage details URL, degrades cleanly to nil.
+        let isolated = LiveQuotaModel(core: core)
+        #expect(isolated.shellChannelUsage(for: "new-api", span: .day) == nil)
+        #expect(isolated.shellChannelUsage(for: "new-api", span: .week) == nil)
+
+        // Missing DB file also degrades cleanly to nil.
+        let live = LiveQuotaModel(core: core, usageDetailsURL: dbURL, now: { now })
+        #expect(live.shellChannelUsage(for: "new-api", span: .day) == nil)
+
+        try FileManager.default.createDirectory(at: dbURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Self.writeSyntheticUsageDetailsDB(at: dbURL, rows: [
+            // Today, new-api, claude + opencode-go
+            ("opencode-go", "2026-12-23", "e1", todayAt10, "deepseek-v3", "new-api", 1000, 500, 100, 200, "0.25"),
+            ("kimi", "2026-12-23", "e2", todayAt10, "kimi-k2", "new-api", 400, 100, 0, 50, "0.10"),
+            // Monday (same ISO week), new-api
+            ("opencode-go", "2026-12-21", "e3", mondayAt9, "deepseek-v3", "new-api", 2000, 800, 0, 0, "0.50"),
+            // Untimed legacy row today for new-api
+            ("kimi", "2026-12-23", "e4", nil, "kimi-k2", "new-api", 50, 25, 0, 0, nil),
+            // Must be excluded: archive source, official channel, other channel, previous week, future day
+            ("archive/old", "2026-12-23", "e5", todayAt10, "deepseek-v3", "new-api", 9999, 0, 0, 0, "9.00"),
+            ("opencode-go", "2026-12-23", "e6", todayAt10, "deepseek-v3", "official", 8888, 0, 0, 0, "8.00"),
+            ("opencode-go", "2026-12-23", "e7", todayAt10, "deepseek-v3", "other-ch", 7777, 0, 0, 0, "7.00"),
+            ("opencode-go", "2026-12-20", "e8", prevSunday, "deepseek-v3", "new-api", 6666, 0, 0, 0, "6.00"),
+            ("opencode-go", "2026-12-24", "e9", tomorrow, "deepseek-v3", "new-api", 5555, 0, 0, 0, "5.00"),
+        ])
+
+        let day = try #require(live.shellChannelUsage(for: "new-api", span: .day))
+        #expect(day.totals.input == 1450)
+        #expect(day.totals.output == 625)
+        #expect(day.totals.cacheWrite == 100)
+        #expect(day.totals.cacheRead == 250)
+        #expect(day.totals.cost == Decimal(string: "0.35"))
+        #expect(day.modelTotals.total == 2175)
+        #expect(day.sourceTotals.byModel["opencode-go"] == 1600)
+        #expect(day.sourceTotals.byModel["kimi"] == 575)
+        #expect(day.modelBars.count == 24)
+        #expect(day.modelBars[10].total == 2100)
+        #expect(day.hasUntimedUsage)
+
+        let week = try #require(live.shellChannelUsage(for: "new-api", span: .week))
+        #expect(week.totals.input == 3450)
+        #expect(week.totals.output == 1425)
+        #expect(week.totals.cost == Decimal(string: "0.85"))
+        #expect(week.modelBars.count == 7)
+        #expect(week.modelBars[0].total == 2800) // Monday
+        #expect(week.modelBars[2].total == 2175) // Wednesday (includes untimed row in day bucket)
+        #expect(!week.hasUntimedUsage)
+
+        // Official channel is never exposed as a standalone channel usage scope.
+        #expect(live.shellChannelUsage(for: "official", span: .day) == nil)
+        #expect(live.shellChannelUsage(for: "missing-ch", span: .day) == nil)
+
+        // Updating the SQLite DB invalidates the file-stamp cache and surfaces the new record.
+        try Self.appendSyntheticUsageDetail(
+            at: dbURL,
+            row: ("opencode-go", "2026-12-23", "e10", todayAt10, "deepseek-v3", "new-api", 300, 100, 0, 0, "0.05")
+        )
+        let refreshedDay = try #require(live.shellChannelUsage(for: "new-api", span: .day))
+        #expect(refreshedDay.totals.input == 1750)
+        #expect(refreshedDay.totals.output == 725)
+        #expect(refreshedDay.totals.cost == Decimal(string: "0.40"))
+
+        // Symlinked DB path must be rejected without crashing.
+        let symlinkURL = dir.appendingPathComponent("symlink-usage.sqlite")
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: dbURL)
+        let symLive = LiveQuotaModel(core: core, usageDetailsURL: symlinkURL, now: { now })
+        #expect(symLive.shellChannelUsage(for: "new-api", span: .day) == nil)
+    }
+
+    @Test func channelDetailCardStaysCompactInTallWindowAndCapsInTinyWindow() throws {
+        NSApplication.shared.setValue(true, forKey: "accessibilityEnhancedUserInterface")
+        let prefs = ShellPreferences(defaults: nil)
+        let ringState = ShellRingState(numbers: false)
+        let ringActions = ShellRingActions(state: ringState, preferences: prefs) {}
+        let reading = ChannelReading(
+            id: "new-api",
+            name: "JWIPC",
+            type: "new-api",
+            status: .ok,
+            enabled: true,
+            quotaEnabled: true,
+            usageEnabled: false,
+            tiers: [
+                ChannelTier(label: "员工周限额", left: 86, amount: "剩余 ¥430 / ¥500", deadline: "重置 2026-12-28 00:00"),
+            ],
+            stale: false,
+            binds: ["opencode-go", "kimi"],
+            hasSnapshot: true
+        )
+
+        // 1. No usage in a tall 1000pt window: card must hug content (< 520pt), never stretch to 900pt+.
+        let emptyModel = StubChannelDetailModel(reading: reading, usage: nil)
+        let tallWindowHeight: CGFloat = 1000
+        var measuredEmptySize = CGSize.zero
+        var measuredCompositeSize = CGSize.zero
+        let emptyHost = NSHostingView(rootView:
+            GeometryReader { proxy in
+                ZStack(alignment: .topLeading) {
+                    MeasuredQuotaCard(midY: 220, railWidth: Metrics.rail, windowHeight: proxy.size.height) {
+                        VStack(alignment: .leading, spacing: Space.xs) {
+                            ShellChannelDetailCard(
+                                reading: reading,
+                                model: emptyModel,
+                                ringState: ringState,
+                                ringActions: ringActions,
+                                maxHeight: ShellChannelDetailCard.maxHeight(forWindowHeight: proxy.size.height),
+                                toggleNumbers: {}
+                            )
+                            .onGeometryChange(for: CGSize.self) { $0.size } action: { measuredEmptySize = $0 }
+                            HStack(spacing: Space.xs) {
+                                Spacer(minLength: 0)
+                                Button {} label: {
+                                    Label("刷新额度", systemImage: "arrow.clockwise")
+                                        .font(.system(size: Metrics.chatCaption))
+                                }
+                                .buttonStyle(ChatSecondaryButtonStyle(compact: true))
+                            }
+                            .frame(width: 340, alignment: .leading)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .onGeometryChange(for: CGSize.self) { $0.size } action: { measuredCompositeSize = $0 }
+                    }
+                }
+            }
+            .frame(width: 900, height: tallWindowHeight)
+        )
+        emptyHost.frame = NSRect(x: 0, y: 0, width: 900, height: tallWindowHeight)
+        emptyHost.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+        emptyHost.layoutSubtreeIfNeeded()
+
+        #expect(abs(measuredEmptySize.width - 340) < 1)
+        #expect(measuredEmptySize.height > 150)
+        #expect(measuredEmptySize.height < 520, "Channel card stretched in tall window: \(measuredEmptySize.height)pt")
+        #expect(measuredCompositeSize.height > measuredEmptySize.height)
+        #expect(measuredCompositeSize.height < 520,
+                "Channel card + refresh bar stretched in tall window: \(measuredCompositeSize.height)pt")
+
+        let directEmptyHost = NSHostingView(rootView: ShellChannelDetailCard(
+            reading: reading,
+            model: emptyModel,
+            ringState: ringState,
+            ringActions: ringActions,
+            maxHeight: ShellChannelDetailCard.maxHeight(forWindowHeight: tallWindowHeight),
+            toggleNumbers: {}
+        ))
+        directEmptyHost.layoutSubtreeIfNeeded()
+        #expect(directEmptyHost.fittingSize.height > 150)
+        #expect(directEmptyHost.fittingSize.height < 520,
+                "Direct fittingSize stretched: \(directEmptyHost.fittingSize.height)pt")
+
+        // 2. With real local RingUsage in a tall window: still compact (hugs content, does not fill 900pt+)
+        //    and displays real local usage instead of the empty fallback string.
+        let now = Date(timeIntervalSince1970: 1_798_000_000)
+        let sampleUsage = try #require(ChannelUsageProjection.project([
+            ChannelUsageSlice(source: "opencode-go", day: ChannelUsageProjection.weekWindow(containing: now).todayKey,
+                              hour: 10, model: "deepseek-v3", channel: "new-api",
+                              input: 12_000, output: 3_500, cacheWrite: 500, cacheRead: 4_000,
+                              cost: Decimal(string: "0.42")),
+        ], channelID: "new-api", span: .day, now: now))
+        let populatedModel = StubChannelDetailModel(reading: reading, usage: sampleUsage)
+
+        var measuredPopulatedSize = CGSize.zero
+        let populatedHost = NSHostingView(rootView:
+            GeometryReader { proxy in
+                ZStack(alignment: .topLeading) {
+                    MeasuredQuotaCard(midY: 260, railWidth: Metrics.rail, windowHeight: proxy.size.height) {
+                        ShellChannelDetailCard(
+                            reading: reading,
+                            model: populatedModel,
+                            ringState: ringState,
+                            ringActions: ringActions,
+                            maxHeight: ShellChannelDetailCard.maxHeight(forWindowHeight: proxy.size.height),
+                            toggleNumbers: {}
+                        )
+                        .onGeometryChange(for: CGSize.self) { $0.size } action: { measuredPopulatedSize = $0 }
+                    }
+                }
+            }
+            .frame(width: 900, height: tallWindowHeight)
+        )
+        populatedHost.frame = NSRect(x: 0, y: 0, width: 900, height: tallWindowHeight)
+        populatedHost.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+        populatedHost.layoutSubtreeIfNeeded()
+
+        #expect(abs(measuredPopulatedSize.width - 340) < 1)
+        #expect(measuredPopulatedSize.height > measuredEmptySize.height)
+        #expect(measuredPopulatedSize.height < 760,
+                "Populated channel card stretched in tall window: \(measuredPopulatedSize.height)pt")
+        let populatedTexts = Self.axStrings(in: populatedHost)
+        #expect(!populatedTexts.contains(where: { $0.contains("该范围暂无可归属的本机记录") }))
+        #expect(populatedTexts.contains(where: { $0.contains("OpenCode") && $0.contains("16K") }))
+
+        // 3. In a very short window (e.g. 320pt -> maxHeight 240pt), the card must cap at maxHeight.
+        let shortWindowHeight: CGFloat = 320
+        let expectedCap = ShellChannelDetailCard.maxHeight(forWindowHeight: shortWindowHeight)
+        var measuredShortSize = CGSize.zero
+        let shortHost = NSHostingView(rootView:
+            GeometryReader { proxy in
+                ZStack(alignment: .topLeading) {
+                    MeasuredQuotaCard(midY: 160, railWidth: Metrics.rail, windowHeight: proxy.size.height) {
+                        ShellChannelDetailCard(
+                            reading: reading,
+                            model: populatedModel,
+                            ringState: ringState,
+                            ringActions: ringActions,
+                            maxHeight: ShellChannelDetailCard.maxHeight(forWindowHeight: proxy.size.height),
+                            toggleNumbers: {}
+                        )
+                        .onGeometryChange(for: CGSize.self) { $0.size } action: { measuredShortSize = $0 }
+                    }
+                }
+            }
+            .frame(width: 900, height: shortWindowHeight)
+        )
+        shortHost.frame = NSRect(x: 0, y: 0, width: 900, height: shortWindowHeight)
+        shortHost.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+        shortHost.layoutSubtreeIfNeeded()
+
+        #expect(measuredShortSize.height > 150)
+        #expect(measuredShortSize.height <= expectedCap + 2,
+                "Short-window card exceeded maxHeight cap: \(measuredShortSize.height) > \(expectedCap)")
+
+        // 4. Full ShellView end-to-end check: opening channel:new-api in a 1000pt tall shell
+        //    renders a compact quota-card (card + compact refresh bar) and never stretches to window height.
+        let envKeys = ["ANPAI_RENDER", "ANPAI_DATA_DIR", "ANPAI_API_PORT"]
+        let savedEnv = Dictionary(uniqueKeysWithValues: envKeys.map { ($0, getenv($0).map { String(cString: $0) }) })
+        defer {
+            for key in envKeys {
+                if let value = savedEnv[key] ?? nil { setenv(key, value, 1) } else { unsetenv(key) }
+            }
+        }
+        setenv("ANPAI_RENDER", "1", 1)
+        setenv("ANPAI_DATA_DIR", FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path, 1)
+        setenv("ANPAI_API_PORT", "1", 1)
+
+        let shellSuite = "AnpaiTests.ChannelCardShell.\(UUID().uuidString)"
+        let shellDefaults = try #require(UserDefaults(suiteName: shellSuite))
+        defer { shellDefaults.removePersistentDomain(forName: shellSuite) }
+        let shellPrefs = ShellPreferences(defaults: shellDefaults)
+        let shellRingConfig = QuotaRingPreferences(preferences: shellPrefs, hiddenSourcesURL: nil,
+                                                   ringVisibilityURL: nil, localConfigURL: nil)
+        let shellRing = ShellRingState(numbers: false)
+        let shellActions = ShellRingActions(state: shellRing, preferences: shellPrefs) {}
+        let shellRoot = ShellView(
+            store: ProjectStore(snapshot: .fixture),
+            quota: emptyModel,
+            preferences: shellPrefs,
+            state: ShellState(preferences: shellPrefs),
+            ringState: shellRing,
+            ringActions: shellActions,
+            ringPreferences: shellRingConfig
+        )
+        let shellHost = NSHostingView(rootView: shellRoot)
+        shellHost.frame = NSRect(x: 0, y: 0, width: 1200, height: tallWindowHeight)
+        shellHost.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+        shellHost.layoutSubtreeIfNeeded()
+
+        shellRing.open = "channel:new-api"
+        shellHost.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+        shellHost.layoutSubtreeIfNeeded()
+
+        let shellIDs = Self.axIdentifiers(in: shellHost)
+        #expect(shellIDs.contains("quota-card"))
+        #expect(shellIDs.contains("channel-detail-card-new-api"))
+        #expect(shellIDs.contains("channel-card-refresh"))
+    }
+
+    private static func axIdentifiers(in root: Any) -> Set<String> {
+        var result: Set<String> = []
+        func walk(_ element: Any, _ depth: Int) {
+            guard depth < 60 else { return }
+            let obj = element as AnyObject
+            if let id = obj.accessibilityIdentifier?(), !id.isEmpty {
+                result.insert(id)
+            }
+            for child in (obj.accessibilityChildren?() ?? nil) ?? [] { walk(child, depth + 1) }
+        }
+        walk(root, 0)
+        return result
+    }
+
+    private static func appendSyntheticUsageDetail(
+        at url: URL,
+        row: (source: String, day: String, event: String, at: Date?, model: String?,
+              channel: String?, input: Int, output: Int, cacheWrite: Int, cacheRead: Int, cost: String?)
+    ) throws {
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let db else {
+            if let db { sqlite3_close(db) }
+            throw NSError(domain: "QuotaSnapshotTests", code: 5)
+        }
+        defer { sqlite3_close(db) }
+        var stmt: OpaquePointer?
+        let insertSQL = "INSERT INTO usage_details VALUES(?,?,?,?,?,NULL,NULL,?,?,?,?,?,?,?,'event',NULL)"
+        guard sqlite3_prepare_v2(db, insertSQL, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw NSError(domain: "QuotaSnapshotTests", code: 6)
+        }
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, 1, row.source, -1, transient)
+        sqlite3_bind_text(stmt, 2, row.day, -1, transient)
+        sqlite3_bind_text(stmt, 3, row.event, -1, transient)
+        if let at = row.at { sqlite3_bind_double(stmt, 4, at.timeIntervalSince1970) }
+        else { sqlite3_bind_null(stmt, 4) }
+        if let model = row.model { sqlite3_bind_text(stmt, 5, model, -1, transient) }
+        else { sqlite3_bind_null(stmt, 5) }
+        if let channel = row.channel { sqlite3_bind_text(stmt, 6, channel, -1, transient) }
+        else { sqlite3_bind_null(stmt, 6) }
+        sqlite3_bind_int64(stmt, 7, Int64(row.input))
+        sqlite3_bind_int64(stmt, 8, Int64(row.output))
+        sqlite3_bind_int64(stmt, 9, Int64(row.cacheWrite))
+        sqlite3_bind_int64(stmt, 10, Int64(row.cacheRead))
+        sqlite3_bind_int64(stmt, 11, Int64(row.input + row.output + row.cacheWrite))
+        if let cost = row.cost { sqlite3_bind_text(stmt, 12, cost, -1, transient) }
+        else { sqlite3_bind_null(stmt, 12) }
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw NSError(domain: "QuotaSnapshotTests", code: 7)
+        }
+    }
+
+    private static func writeSyntheticUsageDetailsDB(
+        at url: URL,
+        rows: [(source: String, day: String, event: String, at: Date?, model: String?,
+                channel: String?, input: Int, output: Int, cacheWrite: Int, cacheRead: Int, cost: String?)]
+    ) throws {
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil) == SQLITE_OK,
+              let db else {
+            if let db { sqlite3_close(db) }
+            throw NSError(domain: "QuotaSnapshotTests", code: 1)
+        }
+        defer { sqlite3_close(db) }
+        let createSQL = """
+            CREATE TABLE usage_details (
+              source TEXT NOT NULL, day TEXT NOT NULL, event TEXT NOT NULL,
+              at REAL, model TEXT, project TEXT, route TEXT, channel TEXT,
+              input INTEGER NOT NULL, output INTEGER NOT NULL, cache_write INTEGER NOT NULL,
+              cache_read INTEGER NOT NULL, total INTEGER NOT NULL, cost TEXT,
+              kind TEXT NOT NULL CHECK(kind IN ('event','legacy')),
+              snapshot TEXT, PRIMARY KEY(source,day,event)
+            ) WITHOUT ROWID;
+            CREATE INDEX usage_by_day ON usage_details(day,channel);
+            PRAGMA user_version=1;
+            """
+        guard sqlite3_exec(db, createSQL, nil, nil, nil) == SQLITE_OK else {
+            throw NSError(domain: "QuotaSnapshotTests", code: 2)
+        }
+        var stmt: OpaquePointer?
+        let insertSQL = "INSERT INTO usage_details VALUES(?,?,?,?,?,NULL,NULL,?,?,?,?,?,?,?,'event',NULL)"
+        guard sqlite3_prepare_v2(db, insertSQL, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw NSError(domain: "QuotaSnapshotTests", code: 3)
+        }
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for row in rows {
+            sqlite3_bind_text(stmt, 1, row.source, -1, transient)
+            sqlite3_bind_text(stmt, 2, row.day, -1, transient)
+            sqlite3_bind_text(stmt, 3, row.event, -1, transient)
+            if let at = row.at { sqlite3_bind_double(stmt, 4, at.timeIntervalSince1970) }
+            else { sqlite3_bind_null(stmt, 4) }
+            if let model = row.model { sqlite3_bind_text(stmt, 5, model, -1, transient) }
+            else { sqlite3_bind_null(stmt, 5) }
+            if let channel = row.channel { sqlite3_bind_text(stmt, 6, channel, -1, transient) }
+            else { sqlite3_bind_null(stmt, 6) }
+            sqlite3_bind_int64(stmt, 7, Int64(row.input))
+            sqlite3_bind_int64(stmt, 8, Int64(row.output))
+            sqlite3_bind_int64(stmt, 9, Int64(row.cacheWrite))
+            sqlite3_bind_int64(stmt, 10, Int64(row.cacheRead))
+            sqlite3_bind_int64(stmt, 11, Int64(row.input + row.output + row.cacheWrite))
+            if let cost = row.cost { sqlite3_bind_text(stmt, 12, cost, -1, transient) }
+            else { sqlite3_bind_null(stmt, 12) }
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw NSError(domain: "QuotaSnapshotTests", code: 4)
+            }
+            sqlite3_reset(stmt)
+        }
+    }
+
+    private static func axStrings(in root: Any) -> [String] {
+        var result: [String] = []
+        func walk(_ element: Any, _ depth: Int) {
+            guard depth < 60 else { return }
+            let obj = element as AnyObject
+            if let title = obj.accessibilityTitle?(), !title.isEmpty { result.append(title) }
+            if let label = obj.accessibilityLabel?(), !label.isEmpty { result.append(label) }
+            if let proto = element as? NSAccessibilityProtocol,
+               let value = proto.accessibilityValue() as? String, !value.isEmpty {
+                result.append(value)
+            }
+            for child in (obj.accessibilityChildren?() ?? nil) ?? [] { walk(child, depth + 1) }
+        }
+        walk(root, 0)
+        return result
+    }
+
+}
+
+@MainActor
+private final class StubChannelDetailModel: ShellChannelDataSource {
+    let reading: ChannelReading
+    let usage: RingUsage?
+    var localConfig: LocalConfig = .builtIn
+
+    init(reading: ChannelReading, usage: RingUsage?) {
+        self.reading = reading
+        self.usage = usage
+    }
+
+    var rows: [QuotaRow] { [] }
+    var shownPersonal: [QuotaRow] { [] }
+    var floatingChannels: [ChannelReading] { [reading] }
+    var showsCompany: Bool { false }
+    var companyRows: [QuotaRow] { [] }
+    var companyTightest: UsageQuota? { nil }
+    var lastRefresh: Date? { nil }
+    var isRefreshing: Bool { false }
+    var wantsYear: Bool { false }
+
+    func makeChannelSettingsState(saveURL: URL?) -> SettingsState {
+        SettingsState(config: localConfig, saveURL: saveURL, persistChanges: saveURL != nil)
+    }
+    func applyConfig(_ updated: LocalConfig) { localConfig = updated }
+    func shellChannelUsage(for channelID: String, span: UsageSpan) -> RingUsage? {
+        channelID == reading.id ? usage : nil
+    }
+    func refresh() async {}
+    func showYear() async {}
 }
 
 @MainActor
