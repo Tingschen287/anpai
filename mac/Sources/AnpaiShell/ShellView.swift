@@ -12,7 +12,8 @@ public struct ShellView: View {
     let sessionDefaults: UserDefaults?
 
     public init(store: ProjectStore, quota: any QuotaDataSource, preferences: ShellPreferences, state: ShellState,
-                ringState: ShellRingState, ringActions: ShellRingActions, sessionDefaults: UserDefaults? = nil) {
+                ringState: ShellRingState, ringActions: ShellRingActions, sessionDefaults: UserDefaults? = nil,
+                ringPreferences: QuotaRingPreferences? = nil) {
         self.sessionDefaults = sessionDefaults
         self.store = store
         self.quota = quota
@@ -20,9 +21,16 @@ public struct ShellView: View {
         self.state = state
         self.ringState = ringState
         self.ringActions = ringActions
+        let env = ProcessInfo.processInfo.environment
+        let isolated = env["ANPAI_RENDER"] != nil || env["ANPAI_RENDER_QUOTA"] != nil
+            || env["ANPAI_RENDER_LIVE"] != nil || env["ANPAI_PACKAGE_TEST_MODE"] == "1"
+        _ringPreferences = State(initialValue: ringPreferences
+            ?? QuotaRingPreferences(preferences: preferences,
+                                    hiddenSourcesURL: isolated ? nil : QuotaRingPreferences.defaultHiddenSourcesURL))
     }
 
     // The open card's height and readiness live inside `MeasuredQuotaCard`, rebuilt per ring below.
+    @State private var ringPreferences: QuotaRingPreferences
     @State private var conversation = ConversationModel.local()
     /// The right column's panels and their actions live as long as the shell.
     /// Closing the column, or the events page or the board taking its place,
@@ -64,6 +72,7 @@ public struct ShellView: View {
                     RailView(quota: quota, ringState: ringState, ringActions: ringActions,
                              preferences: preferences, state: state,
                              pendingDecisions: pending,
+                             ringPreferences: ringPreferences,
                              returnToChat: {
                                  conversation.closeExpandedDecision()
                                  eventsShown = false; decisionsShown = false
@@ -203,7 +212,9 @@ public struct ShellView: View {
             })) {
                 SettingsView(preferences: preferences, pluginSettings: pluginSettings,
                              initialSection: settingsPresentation.section,
-                             onRequestClose: { settingsPresentation.requestClose(state: state, model: pluginSettings) })
+                             onRequestClose: { settingsPresentation.requestClose(state: state, model: pluginSettings) },
+                             ringPreferences: ringPreferences,
+                             quota: quota)
                     .motionSheetLanding()
                     .alert(settingsPresentation.unsavedCloseTitle(pluginSettings),
                            isPresented: Binding(get: { settingsPresentation.showsUnsavedCloseAlert },

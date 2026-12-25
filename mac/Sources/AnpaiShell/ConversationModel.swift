@@ -330,6 +330,8 @@ final class ConversationModel {
     let client: APIClient
     let work: WorkModel
     let events: EventModel
+    let archivedSupervisors: ArchivedSupervisorsStore
+    static weak var activeLocal: ConversationModel?
     private let proof: any HumanProofProviding
     private var streamMailbox: StreamMailbox?
     private var connectionGeneration = 0
@@ -964,7 +966,8 @@ final class ConversationModel {
         return selectedSession == nil ? "开始对话" : "新开对话"
     }
     var canStartNewSession: Bool {
-        selectedBot != nil && (selectedSession == nil || ["unknown", "ended"].contains(selectedSession!.state))
+        selectedBot != nil && !selectedSupervisorIsArchived
+            && (selectedSession == nil || ["unknown", "ended"].contains(selectedSession!.state))
     }
     var currentTurns: [Turn] {
         let ids = Set(selectedSessionID.map { [$0] + conversationSessions($0).map(\.id) } ?? [])
@@ -977,7 +980,8 @@ final class ConversationModel {
     }
     var activeTurn: Turn? { currentTurns.last { $0.sessionID == selectedSessionID && ["running", "cancel_pending", "unknown"].contains($0.state) } }
     var canSend: Bool {
-        pictureBlock == nil && connection == .connected && selectedSession?.state == "idle" && !busy && !isReadOnly && activeTurn == nil
+        pictureBlock == nil && connection == .connected && selectedSession?.state == "idle" && !busy && !isReadOnly
+            && !selectedSupervisorIsArchived && activeTurn == nil
             && selectedSessionID.flatMap({ pendingSends[$0] }) == nil
     }
     /// Echoes of the selected conversation that its history does not carry yet.
@@ -987,7 +991,7 @@ final class ConversationModel {
     }
     /// The box takes text once a conversation is open and the input is not held elsewhere; sending waits
     /// for canSend. With no conversation there is nothing to keep the text, and starting one would leave it behind.
-    var canType: Bool { selectedBot != nil && selectedSession != nil && !isReadOnly }
+    var canType: Bool { selectedBot != nil && selectedSession != nil && !isReadOnly && !selectedSupervisorIsArchived }
     private var answering: Bool { activeTurn != nil || selectedSession?.state == "busy" }
     /// Shown in the empty input box.
     var inputPlaceholder: String? {
@@ -1014,8 +1018,10 @@ final class ConversationModel {
     }
     init(client: APIClient, proof: any HumanProofProviding, now: @escaping () -> Date = Date.init,
          pause: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
-         slotDelay: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
+         slotDelay: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+         archivedSupervisors: ArchivedSupervisorsStore = ArchivedSupervisorsStore(defaults: nil)) {
         self.client = client; self.proof = proof; self.now = now; self.pause = pause; self.slotDelay = slotDelay
+        self.archivedSupervisors = archivedSupervisors
         self.work = WorkModel(client: client, proof: proof)
         self.events = EventModel(client: client)
     }
@@ -1086,7 +1092,11 @@ final class ConversationModel {
         let configuration = LocalServiceConfiguration(resources: Bundle.main.resourceURL ?? Bundle.main.bundleURL)
         let runtime = env["ANPAI_RUNTIME_DIR"] ?? configuration.dataDirectory.appendingPathComponent("run").path
         let client = try! APIClient(baseURL: configuration.endpoint, tokenFile: configuration.tokenFile)
-        return ConversationModel(client: client, proof: HumanProofBridge(socketPath: runtime + "/human-proof.sock"))
+        let model = ConversationModel(client: client,
+                                      proof: HumanProofBridge(socketPath: runtime + "/human-proof.sock"),
+                                      archivedSupervisors: ArchivedSupervisorsStore(defaults: .standard))
+        activeLocal = model
+        return model
     }
     func run() async {
         let client = client, mailbox = StreamMailbox()
@@ -1204,7 +1214,9 @@ final class ConversationModel {
             }
             if streamNotice?.category == .stream { streamNotice = nil }
             if !bots.contains(where: { $0.id == selectedBotID }) {
-                selectBot(bots.first { BotAvatarStyle.supervisorTypes.contains($0.type) }?.id ?? bots.first?.id)
+                selectBot(activeSupervisors.first?.id
+                          ?? bots.first { BotAvatarStyle.supervisorTypes.contains($0.type) }?.id
+                          ?? bots.first?.id)
             } else if !sessions.contains(where: { $0.id == selectedSessionID && $0.bot_id == selectedBotID }) {
                 selectBot(selectedBotID)
             } else if let id = selectedSessionID {
@@ -1503,6 +1515,37 @@ final class ConversationModel {
         } else { bots.append(bot) }
         work.bots = bots
     }
+    var activeSupervisors: [AnpaiAPI.Bot] {
+        bots.filter { BotAvatarStyle.supervisorTypes.contains($0.type) && !archivedSupervisors.isArchived($0.id) }
+    }
+
+    var archivedSupervisorBots: [AnpaiAPI.Bot] {
+        bots.filter { BotAvatarStyle.supervisorTypes.contains($0.type) && archivedSupervisors.isArchived($0.id) }
+    }
+
+    func isSupervisorArchived(_ botID: String) -> Bool {
+        archivedSupervisors.isArchived(botID)
+    }
+
+    /// Archives a supervisor locally without deleting any server ledger records.
+    /// If the archived supervisor is currently selected and another unarchived supervisor exists,
+    /// selection moves automatically to the first unarchived supervisor.
+    func archiveSupervisor(_ botID: String) {
+        let trimmed = botID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        archivedSupervisors.archive(trimmed)
+        if selectedBotID == trimmed,
+           let next = activeSupervisors.first(where: { $0.id != trimmed }) {
+            selectBot(next.id)
+        }
+    }
+
+    /// Restores an archived supervisor back into the active sidebar list.
+    func unarchiveSupervisor(_ botID: String) {
+        guard !botID.isEmpty else { return }
+        archivedSupervisors.unarchive(botID)
+    }
+
     func selectBot(_ id: String?) {
         if selectedBotID != id {
             inboxGeneration += 1; inboxRecovery = nil; setInboxFeedback(nil)
@@ -2687,7 +2730,7 @@ final class ConversationModel {
            let lead = bots.first(where: { $0.id == ownerID && BotAvatarStyle.supervisorTypes.contains($0.type) }) {
             return lead
         }
-        return bots.first(where: { BotAvatarStyle.supervisorTypes.contains($0.type) })
+        return activeSupervisors.first ?? bots.first(where: { BotAvatarStyle.supervisorTypes.contains($0.type) })
     }
 
     func returnToSupervisor() {

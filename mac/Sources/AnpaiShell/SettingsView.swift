@@ -1,14 +1,17 @@
 import AppKit
+import LiangUI
 import SwiftUI
 
 public enum SettingsSection: String, Sendable, Equatable, Hashable {
     case appearance
+    case quotaRings
     case plugins
     case workspace
 
     var title: String {
         switch self {
         case .appearance: "外观"
+        case .quotaRings: "额度圆环"
         case .plugins: "插件与定时"
         case .workspace: "工作空间"
         }
@@ -64,6 +67,7 @@ public struct SettingsView: View {
     var pluginSettings: PluginSettingsModel?
     let initialSection: SettingsSection?
     var onRequestClose: (() -> Void)?
+    var quota: (any QuotaDataSource)?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
     @State private var section = SettingsSection.appearance
@@ -72,6 +76,7 @@ public struct SettingsView: View {
     @State private var copiedPath: UUID?
     @State private var workspaceSettings: WorkspaceSettingsModel?
     @State private var workspaceWizard: WorkspaceWizardModel?
+    @State private var ringPreferences: QuotaRingPreferences
 
     public init(preferences: ShellPreferences, initialSection: SettingsSection? = nil,
                 chooseFile: @escaping () -> URL? = { SettingsView.chooseWithPanel() }) {
@@ -79,7 +84,9 @@ public struct SettingsView: View {
         self.chooseFile = chooseFile
         self.pluginSettings = nil
         self.initialSection = initialSection
+        self.quota = nil
         _section = State(initialValue: initialSection ?? .appearance)
+        _ringPreferences = State(initialValue: QuotaRingPreferences(preferences: preferences, hiddenSourcesURL: nil))
         onRequestClose = nil
     }
 
@@ -88,15 +95,20 @@ public struct SettingsView: View {
          onRequestClose: (() -> Void)? = nil,
          workspaceSettings: WorkspaceSettingsModel? = nil,
          workspaceWizard: WorkspaceWizardModel? = nil,
+         ringPreferences: QuotaRingPreferences? = nil,
+         quota: (any QuotaDataSource)? = nil,
          chooseFile: @escaping () -> URL? = { SettingsView.chooseWithPanel() }) {
         self.preferences = preferences
         self.chooseFile = chooseFile
         self.pluginSettings = pluginSettings
         self.initialSection = initialSection
+        self.quota = quota
         _section = State(initialValue: initialSection ?? .appearance)
         self.onRequestClose = onRequestClose
         _workspaceSettings = State(initialValue: workspaceSettings ?? WorkspaceSettingsModel.local())
         _workspaceWizard = State(initialValue: workspaceWizard ?? WorkspaceWizardModel.local())
+        _ringPreferences = State(initialValue: ringPreferences
+            ?? QuotaRingPreferences(preferences: preferences, hiddenSourcesURL: nil))
     }
 
     public var body: some View {
@@ -149,6 +161,12 @@ public struct SettingsView: View {
                     case .appearance:
                         VStack(alignment: .leading, spacing: Space.l) { appearanceSections(dark: dark) }
                             .id(SettingsSection.appearance)
+                    case .quotaRings:
+                        QuotaRingSettingsView(preferences: preferences, ringConfig: ringPreferences,
+                                              presentPersonalRows: quota?.shownPersonal ?? [])
+                            .accessibilityElement(children: .contain)
+                            .accessibilityIdentifier("settings-section-quotaRings")
+                            .id(SettingsSection.quotaRings)
                     case .plugins:
                         PluginSettingsView(model: plugins) {
                             withAnimation(Motion.scroll) {
@@ -176,7 +194,7 @@ public struct SettingsView: View {
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: Space.xxs) {
-            ForEach([SettingsSection.appearance, .plugins, .workspace], id: \.self) { target in
+            ForEach([SettingsSection.appearance, .quotaRings, .plugins, .workspace], id: \.self) { target in
                 Button {
                     section = target
                 } label: {

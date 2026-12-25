@@ -57,6 +57,7 @@ struct RailRings: View {
     let model: any QuotaDataSource
     let state: any QuotaRingState
     let actions: any QuotaRingActions
+    var ringConfig: QuotaRingPreferences? = nil
 
     static let visibleLimit = 5
     static let rowHeight = Metrics.ring + 20
@@ -67,9 +68,37 @@ struct RailRings: View {
         CGFloat(rows) * rowHeight + CGFloat(max(0, rows - 1)) * spacing
     }
 
+    static func logoID(for sourceID: String) -> String {
+        switch sourceID {
+        case "minimax-code": "minimax"
+        default: sourceID
+        }
+    }
+
+    static func logoSize(for sourceID: String) -> CGFloat {
+        let resolved = logoID(for: sourceID)
+        if resolved == "company" || resolved == "jwipc" {
+            return Metrics.ring * 0.36
+        }
+        return Metrics.ring * 0.52
+    }
+
+    private var visiblePersonal: [QuotaRow] {
+        guard let ringConfig else { return model.shownPersonal }
+        return ringConfig.orderedPersonal(model.shownPersonal)
+    }
+
+    private var showsCompany: Bool {
+        guard model.showsCompany else { return false }
+        guard let ringConfig else { return true }
+        return !ringConfig.isHidden(QuotaRingPreferences.companyID)
+    }
+
     var body: some View {
-        let personal = model.shownPersonal
-        let visiblePersonal = Self.visibleLimit - (model.showsCompany ? 1 : 0)
+        let personal = visiblePersonal
+        let showsCompany = showsCompany
+        let visiblePersonal = Self.visibleLimit - (showsCompany ? 1 : 0)
+        let visibleIDs = personal.map(\.id) + (showsCompany ? [QuotaRingPreferences.companyID] : [])
         VStack(spacing: Self.spacing) {
             if personal.count > visiblePersonal {
                 ScrollViewReader { proxy in
@@ -93,12 +122,17 @@ struct RailRings: View {
                 rows(personal)
             }
 
-            if model.showsCompany {
+            if showsCompany {
                 let quota = RailQuota(id: "company", number: personal.count + 1,
                                       left: model.companyTightest?.percentRemaining, available: true,
                                       stale: model.companyIsStale)
                 RailRingButton(quota: quota, tooltip: QuotaText.companyHoverText(model),
                                state: state, actions: actions)
+            }
+        }
+        .onChange(of: visibleIDs) { _, ids in
+            if let open = state.open, !ids.contains(open) {
+                actions.close()
             }
         }
     }
@@ -143,8 +177,8 @@ private struct RailRingButton: View {
                 .padding(Metrics.ringStroke / 2)
                 .animation(Motion.animation(.standard), value: quota.progress)
                 .opacity(quota.stale ? 0 : 1)
-            Text(String(quota.number)).font(.system(size: 11, weight: .semibold)).monospacedDigit()
-                .foregroundStyle(valueColor)
+            SourceLogo(id: RailRings.logoID(for: quota.id), size: RailRings.logoSize(for: quota.id))
+                .opacity(quota.stale ? 0.5 : 1)
         }
         .frame(width: Metrics.ring, height: Metrics.ring)
         .animation(Motion.animation(.micro), value: quota.stale)

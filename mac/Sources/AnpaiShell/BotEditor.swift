@@ -210,6 +210,7 @@ struct EffortSupport: Equatable {
 final class BotEditorModel {
     enum Field: Hashable { case name, studio, brief, executors, cli(UUID), model(UUID), effort(UUID) }
     enum CloseDisposition { case dismiss, confirmDiscard, blocked }
+    enum ArchiveDisposition: Equatable { case perform, confirmDiscard, blocked }
 
     struct ExecutorRow: Identifiable {
         var id = UUID()
@@ -573,6 +574,17 @@ final class BotEditorModel {
     var closeDisposition: CloseDisposition {
         if busy || retryAvailable { return .blocked }
         return isDirty ? .confirmDiscard : .dismiss
+    }
+
+    var canOfferSupervisorArchive: Bool {
+        guard let original else { return false }
+        return BotAvatarStyle.supervisorTypes.contains(original.type)
+            && BotAvatarStyle.supervisorTypes.contains(role)
+    }
+
+    var archiveDisposition: ArchiveDisposition {
+        if busy || retryAvailable { return .blocked }
+        return isDirty ? .confirmDiscard : .perform
     }
 
     func moveExecutor(_ id: UUID, by offset: Int) {
@@ -1055,16 +1067,24 @@ struct BotSaveFace: View {
 }
 
 struct BotEditor: View {
+    private struct ArchiveSupport {
+        let isArchived: Bool
+        let toggle: () -> Void
+    }
+
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var scheme
     @State private var ownedEditor: BotEditorModel?
     private let externalEditor: BotEditorModel?
     @State private var confirmsDiscard = false
+    @State private var confirmsArchiveDiscard = false
     /// Which floating layer is open, so two never show at once.
     @State private var openPicker: String?
     @FocusState private var focus: BotEditorModel.Field?
     let embedded: Bool
     let blockedNotice: String?
+    private let explicitIsArchived: Bool?
+    private let onToggleArchive: (() -> Void)?
     let onCancel: (() -> Void)?
     let onSave: (AnpaiAPI.Bot) -> Void
 
@@ -1072,24 +1092,51 @@ struct BotEditor: View {
 
     init(client: APIClient, bot: AnpaiAPI.Bot?, defaultRole: String = "supervisor",
          embedded: Bool = false, blockedNotice: String? = nil,
+         isArchived: Bool? = nil,
+         onToggleArchive: (() -> Void)? = nil,
          onCancel: (() -> Void)? = nil,
          onSave: @escaping (AnpaiAPI.Bot) -> Void) {
         _ownedEditor = State(initialValue: BotEditorModel(client: client, bot: bot, defaultRole: defaultRole))
         self.externalEditor = nil
         self.embedded = embedded
         self.blockedNotice = blockedNotice
+        self.explicitIsArchived = isArchived
+        self.onToggleArchive = onToggleArchive
         self.onCancel = onCancel
         self.onSave = onSave
     }
 
     init(editor: BotEditorModel, embedded: Bool = true, blockedNotice: String? = nil,
+         isArchived: Bool? = nil,
+         onToggleArchive: (() -> Void)? = nil,
          onCancel: (() -> Void)? = nil, onSave: @escaping (AnpaiAPI.Bot) -> Void) {
         _ownedEditor = State(initialValue: nil)
         self.externalEditor = editor
         self.embedded = embedded
         self.blockedNotice = blockedNotice
+        self.explicitIsArchived = isArchived
+        self.onToggleArchive = onToggleArchive
         self.onCancel = onCancel
         self.onSave = onSave
+    }
+
+    private var resolvedArchiveSupport: ArchiveSupport? {
+        guard !embedded, editor.canOfferSupervisorArchive, let original = editor.original else { return nil }
+        if let onToggleArchive {
+            return ArchiveSupport(isArchived: explicitIsArchived ?? false, toggle: onToggleArchive)
+        }
+        if let localModel = ConversationModel.activeLocal,
+           localModel.bots.contains(where: { $0.id == original.id }) {
+            let archived = localModel.isSupervisorArchived(original.id)
+            return ArchiveSupport(isArchived: archived) {
+                if archived {
+                    localModel.unarchiveSupervisor(original.id)
+                } else {
+                    localModel.archiveSupervisor(original.id)
+                }
+            }
+        }
+        return nil
     }
 
     private var dark: Bool { scheme == .dark }
@@ -1146,6 +1193,19 @@ struct BotEditor: View {
                 .accessibilityIdentifier("bot-discard")
             Button("留在这里", role: .cancel) {}
                 .accessibilityIdentifier("bot-keep-editing")
+        }
+        .alert("改动还没保存", isPresented: $confirmsArchiveDiscard) {
+            let archived = resolvedArchiveSupport?.isArchived == true
+            Button(archived ? "放弃改动并取消归档" : "放弃改动并归档", role: .destructive) {
+                resolvedArchiveSupport?.toggle()
+                dismiss()
+            }
+            .accessibilityIdentifier("bot-archive-discard")
+            Button("留在这里", role: .cancel) {}
+                .accessibilityIdentifier("bot-archive-keep-editing")
+        } message: {
+            let archived = resolvedArchiveSupport?.isArchived == true
+            Text(archived ? "取消归档并关闭后，表单里未保存的改动会丢掉。" : "归档并关闭后，表单里未保存的改动会丢掉。")
         }
     }
 
@@ -1489,7 +1549,19 @@ struct BotEditor: View {
 
     private var footer: some View {
         let saveTitle = editor.retryAvailable ? BotSaveFace.retry : BotSaveFace.save
+        let archive = resolvedArchiveSupport
         return HStack(spacing: Space.xs) {
+            if let archive {
+                Button {
+                    requestArchiveToggle(archive)
+                } label: {
+                    Label(archive.isArchived ? "取消归档" : "归档主管",
+                          systemImage: archive.isArchived ? "arrow.uturn.backward" : "archivebox")
+                }
+                .buttonStyle(ChatSecondaryButtonStyle())
+                .disabled(editor.archiveDisposition == .blocked)
+                .accessibilityIdentifier("bot-archive-toggle")
+            }
             Spacer()
             Button("取消", action: requestClose)
                 .buttonStyle(ChatSecondaryButtonStyle())
@@ -1667,6 +1739,18 @@ struct BotEditor: View {
         case .dismiss: dismiss()
         case .confirmDiscard: confirmsDiscard = true
         case .blocked: break
+        }
+    }
+
+    private func requestArchiveToggle(_ archive: ArchiveSupport) {
+        switch editor.archiveDisposition {
+        case .perform:
+            archive.toggle()
+            dismiss()
+        case .confirmDiscard:
+            confirmsArchiveDiscard = true
+        case .blocked:
+            break
         }
     }
 }
