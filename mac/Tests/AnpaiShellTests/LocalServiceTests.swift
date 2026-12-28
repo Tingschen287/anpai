@@ -14,6 +14,23 @@ private struct ReadinessTransport: APITransport {
     func socket(for request: URLRequest) async throws -> any APIEventSocket { throw APIClientError.invalidRequest }
 }
 
+private final class ProbePortRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [Int] = []
+
+    func record(_ port: Int) {
+        lock.lock()
+        recorded.append(port)
+        lock.unlock()
+    }
+
+    func ports() -> [Int] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recorded
+    }
+}
+
 struct LocalServiceTests {
     @Test func configurationUsesTheSameDataDirectoryAndPort() {
         let home = URL(fileURLWithPath: "/tmp/anpai-test-home", isDirectory: true)
@@ -181,14 +198,10 @@ struct LocalServiceTests {
         let data = root.appendingPathComponent("data")
         let run = data.appendingPathComponent("run")
         try FileManager.default.createDirectory(at: run, withIntermediateDirectories: true)
-        let portFile = run.appendingPathComponent("port")
-        try Data("18799\n".utf8).write(to: portFile)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: portFile.path)
         let environment = ["ANPAI_DATA_DIR": data.path]
         let config = LocalServiceConfiguration(environment: environment, home: root, resources: root)
         LocalServiceConfiguration.clearVerifiedPort(for: config.dataDirectory)
         defer { LocalServiceConfiguration.clearVerifiedPort(for: config.dataDirectory) }
-        #expect(config.endpoint.port == 18799)
 
         let launcher = LocalServiceLauncher(
             configuration: config,
@@ -197,6 +210,9 @@ struct LocalServiceTests {
         await launcher.start()
         #expect(launcher.state == .ready)
         #expect(launcher.activePort == 18761)
+        let portFile = run.appendingPathComponent("port")
+        try Data("18799\n".utf8).write(to: portFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: portFile.path)
         let reread = LocalServiceConfiguration(environment: environment, home: root, resources: root)
         #expect(reread.endpoint.port == 18761)
 
@@ -255,6 +271,99 @@ struct LocalServiceTests {
         #expect(launcher.activePort == winnerPort)
         #expect(LocalServiceConfiguration(environment: ["ANPAI_DATA_DIR": data.path],
                                           home: root, resources: resources).endpoint.port == winnerPort)
+        launcher.stop()
+    }
+
+    @Test @MainActor func lockLossPollingNeverProbesDefaultPortWhenPublishedPortExists() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let resources = root.appendingPathComponent("resources")
+        let python = root.appendingPathComponent("python3.12")
+        let data = root.appendingPathComponent("data")
+        try FileManager.default.createDirectory(at: data.appendingPathComponent("run"),
+                                                withIntermediateDirectories: true)
+        for relative in ["service-launch.py", "core/api/__main__.py", "contracts/store.sql"] {
+            let url = resources.appendingPathComponent(relative)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try Data("fixture".utf8).write(to: url)
+        }
+        try Data("#!/bin/sh\n".utf8).write(to: python)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: python.path)
+
+        let config = LocalServiceConfiguration(
+            environment: ["ANPAI_DATA_DIR": data.path],
+            home: root, resources: resources, pythonPath: python.path)
+        defer { LocalServiceConfiguration.clearVerifiedPort(for: config.dataDirectory) }
+        let publishedPort = 18762
+        try Data("\(publishedPort)\n".utf8).write(to: config.portFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                              ofItemAtPath: config.portFile.path)
+        let readyAt = Date().addingTimeInterval(0.25)
+        let recorder = ProbePortRecorder()
+        let launcher = LocalServiceLauncher(
+            configuration: config,
+            readyOverride: { port in
+                recorder.record(port)
+                return port == publishedPort && Date() >= readyAt
+            },
+            runOverride: { _ in },
+            startupTimeout: 3,
+            pollInterval: 0.05)
+        await launcher.start()
+        let probed = recorder.ports()
+        #expect(launcher.state == .ready)
+        #expect(launcher.activePort == publishedPort)
+        #expect(!probed.isEmpty)
+        #expect(probed.allSatisfy { $0 == publishedPort })
+        #expect(!probed.contains(18761))
+        launcher.stop()
+    }
+
+    @Test @MainActor func explicitPortPollingIgnoresPublishedPortFile() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let resources = root.appendingPathComponent("resources")
+        let python = root.appendingPathComponent("python3.12")
+        let data = root.appendingPathComponent("data")
+        try FileManager.default.createDirectory(at: data.appendingPathComponent("run"),
+                                                withIntermediateDirectories: true)
+        for relative in ["service-launch.py", "core/api/__main__.py", "contracts/store.sql"] {
+            let url = resources.appendingPathComponent(relative)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try Data("fixture".utf8).write(to: url)
+        }
+        try Data("#!/bin/sh\n".utf8).write(to: python)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: python.path)
+
+        let explicitPort = 21555
+        let config = LocalServiceConfiguration(
+            environment: ["ANPAI_DATA_DIR": data.path, "ANPAI_API_PORT": String(explicitPort)],
+            home: root, resources: resources, pythonPath: python.path)
+        defer { LocalServiceConfiguration.clearVerifiedPort(for: config.dataDirectory) }
+        let publishedPort = 18762
+        try Data("\(publishedPort)\n".utf8).write(to: config.portFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                              ofItemAtPath: config.portFile.path)
+        let readyAt = Date().addingTimeInterval(0.25)
+        let recorder = ProbePortRecorder()
+        let launcher = LocalServiceLauncher(
+            configuration: config,
+            readyOverride: { port in
+                recorder.record(port)
+                return port == explicitPort && Date() >= readyAt
+            },
+            runOverride: { _ in },
+            startupTimeout: 3,
+            pollInterval: 0.05)
+        await launcher.start()
+        let probed = recorder.ports()
+        #expect(launcher.state == .ready)
+        #expect(launcher.activePort == explicitPort)
+        #expect(!probed.isEmpty)
+        #expect(probed.allSatisfy { $0 == explicitPort })
+        #expect(!probed.contains(publishedPort))
         launcher.stop()
     }
 

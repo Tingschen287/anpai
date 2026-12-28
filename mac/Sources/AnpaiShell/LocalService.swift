@@ -196,6 +196,19 @@ public final class LocalServiceLauncher {
         self.pollInterval = pollInterval > 0 ? pollInterval : 0.15
     }
 
+    /// Ports the launcher may probe with the current credentials.
+    /// An explicit port is authoritative. Otherwise a valid published `run/port`
+    /// is authoritative on its own; the default port is only probed when no
+    /// valid port file exists.
+    private func probePorts() -> [Int] {
+        if configuration.portExplicit { return [configuration.port] }
+        if let published = LocalServiceConfiguration.readPortFile(configuration.portFile) {
+            return [published]
+        }
+        let verified = configuration.activePort
+        return verified == configuration.port ? [configuration.port] : [verified, configuration.port]
+    }
+
     private func ready(port: Int) async -> Bool {
         if let readyOverride { return await readyOverride(port) }
         var parts = URLComponents()
@@ -271,14 +284,11 @@ public final class LocalServiceLauncher {
         started = true
         startAttempts += 1
         let fm = FileManager.default
-        let candidatePort = configuration.activePort
-        if await ready(port: candidatePort) {
-            markReady(port: candidatePort, ownership: "existing")
-            return
-        }
-        if candidatePort != configuration.port, await ready(port: configuration.port) {
-            markReady(port: configuration.port, ownership: "existing")
-            return
+        for candidatePort in probePorts() {
+            if await ready(port: candidatePort) {
+                markReady(port: candidatePort, ownership: "existing")
+                return
+            }
         }
         guard fm.isExecutableFile(atPath: configuration.python.path) else {
             reportFailure("找不到 Python 3.12：\(configuration.python.path)")
@@ -353,10 +363,10 @@ public final class LocalServiceLauncher {
                 return
             }
             // A child that lost service.lock can exit long before the winner's backend is ready.
+            // Never fall back to the default port while a published run/port exists:
+            // probing it would send the current Bearer token to whatever is listening there.
             if !process.isRunning {
-                var candidates = [configuration.readCurrentPort()]
-                if !candidates.contains(configuration.port) { candidates.append(configuration.port) }
-                for candidate in candidates {
+                for candidate in probePorts() {
                     if await ready(port: candidate) {
                         child = nil
                         markReady(port: candidate, ownership: "existing")
