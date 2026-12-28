@@ -220,12 +220,14 @@ class LocalService:
             self._thread.start()
             return self
         except BaseException:
-            self._remove_port_file(run)
-            if self._server is not None:
-                self._server.server_close()
-                self._server = None
-            os.close(fd)
-            self._lock_fd = None
+            try:
+                self._remove_port_file(run)
+            finally:
+                if self._server is not None:
+                    self._server.server_close()
+                    self._server = None
+                os.close(fd)
+                self._lock_fd = None
             raise
 
     def close(self):
@@ -242,9 +244,12 @@ class LocalService:
         self._server.server_close()
         self._thread.join()
         self._server = None
-        self._remove_port_file(self.data_dir / 'run')
-        os.close(self._lock_fd)
-        self._lock_fd = None
+        try:
+            self._remove_port_file(self.data_dir / 'run')
+        finally:
+            if self._lock_fd is not None:
+                os.close(self._lock_fd)
+                self._lock_fd = None
 
     def _remove_port_file(self, run):
         identity = self._port_identity

@@ -2,6 +2,30 @@ import Darwin
 import Foundation
 import Observation
 
+private final class VerifiedPortCache: @unchecked Sendable {
+    static let shared = VerifiedPortCache()
+    private let lock = NSLock()
+    private var ports: [String: Int] = [:]
+
+    func get(_ key: String) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        return ports[key]
+    }
+
+    func set(_ port: Int, for key: String) {
+        lock.lock()
+        ports[key] = port
+        lock.unlock()
+    }
+
+    func clear(_ key: String) {
+        lock.lock()
+        ports.removeValue(forKey: key)
+        lock.unlock()
+    }
+}
+
 /// The window and its service must use the same data directory and port.
 public struct LocalServiceConfiguration {
     public let dataDirectory: URL
@@ -28,8 +52,29 @@ public struct LocalServiceConfiguration {
     }
 
     public var activePort: Int {
-        if !portExplicit, let stored = Self.readPortFile(portFile) { return stored }
-        return port
+        if portExplicit { return port }
+        return Self.verifiedPort(for: dataDirectory) ?? readCurrentPort()
+    }
+
+    public func readCurrentPort() -> Int {
+        Self.readPortFile(portFile) ?? port
+    }
+
+    public static func recordVerifiedPort(_ port: Int, for dataDirectory: URL) {
+        guard (1...65535).contains(port) else { return }
+        VerifiedPortCache.shared.set(port, for: cacheKey(dataDirectory))
+    }
+
+    public static func clearVerifiedPort(for dataDirectory: URL) {
+        VerifiedPortCache.shared.clear(cacheKey(dataDirectory))
+    }
+
+    private static func verifiedPort(for dataDirectory: URL) -> Int? {
+        VerifiedPortCache.shared.get(cacheKey(dataDirectory))
+    }
+
+    private static func cacheKey(_ dataDirectory: URL) -> String {
+        dataDirectory.standardizedFileURL.resolvingSymlinksInPath().path
     }
 
     public var endpoint: URL {
@@ -71,7 +116,16 @@ public struct LocalServiceConfiguration {
 
     public func serviceArguments(launcher: URL, fileManager: FileManager = .default) -> [String] {
         var arguments = [launcher.path, "--data-dir", dataDirectory.path, "--port", String(port)]
-        if !portExplicit { arguments.append("--fallback-port") }
+        if fileManager.fileExists(atPath: m3Configuration.path) {
+            arguments += ["--m3-config", m3Configuration.path]
+        }
+        return arguments
+    }
+
+    public func serviceArguments(launcher: URL, fileManager: FileManager = .default,
+                                 allowPortFallback: Bool) -> [String] {
+        var arguments = [launcher.path, "--data-dir", dataDirectory.path, "--port", String(port)]
+        if allowPortFallback && !portExplicit { arguments.append("--fallback-port") }
         if fileManager.fileExists(atPath: m3Configuration.path) {
             arguments += ["--m3-config", m3Configuration.path]
         }
@@ -112,24 +166,34 @@ public final class LocalServiceLauncher {
     private let configuration: LocalServiceConfiguration
     private let readyOverride: ((Int) async -> Bool)?
     private let runOverride: ((Process) throws -> Void)?
+    private let startupTimeout: TimeInterval
+    private let pollInterval: TimeInterval
     private var child: Process?
     private var started = false
     private var stopping = false
 
-    public init(configuration: LocalServiceConfiguration) {
+    public init(configuration: LocalServiceConfiguration,
+                startupTimeout: TimeInterval = 20,
+                pollInterval: TimeInterval = 0.15) {
         self.configuration = configuration
         self.activePort = configuration.port
         self.readyOverride = nil
         self.runOverride = nil
+        self.startupTimeout = startupTimeout > 0 ? startupTimeout : 20
+        self.pollInterval = pollInterval > 0 ? pollInterval : 0.15
     }
 
     init(configuration: LocalServiceConfiguration,
          readyOverride: @escaping (Int) async -> Bool,
-         runOverride: @escaping (Process) throws -> Void) {
+         runOverride: @escaping (Process) throws -> Void,
+         startupTimeout: TimeInterval = 20,
+         pollInterval: TimeInterval = 0.15) {
         self.configuration = configuration
         self.activePort = configuration.port
         self.readyOverride = readyOverride
         self.runOverride = runOverride
+        self.startupTimeout = startupTimeout > 0 ? startupTimeout : 20
+        self.pollInterval = pollInterval > 0 ? pollInterval : 0.15
     }
 
     private func ready(port: Int) async -> Bool {
@@ -153,6 +217,12 @@ public final class LocalServiceLauncher {
     private func reportReady(_ ownership: String) {
         state = .ready
         FileHandle.standardError.write(Data("Anpai service ready: \(ownership)\n".utf8))
+    }
+
+    private func markReady(port: Int, ownership: String) {
+        activePort = port
+        LocalServiceConfiguration.recordVerifiedPort(port, for: configuration.dataDirectory)
+        reportReady(ownership)
     }
 
     private func reportFailure(_ message: String, detail: String? = nil) {
@@ -203,13 +273,11 @@ public final class LocalServiceLauncher {
         let fm = FileManager.default
         let candidatePort = configuration.activePort
         if await ready(port: candidatePort) {
-            activePort = candidatePort
-            reportReady("existing")
+            markReady(port: candidatePort, ownership: "existing")
             return
         }
         if candidatePort != configuration.port, await ready(port: configuration.port) {
-            activePort = configuration.port
-            reportReady("existing")
+            markReady(port: configuration.port, ownership: "existing")
             return
         }
         guard fm.isExecutableFile(atPath: configuration.python.path) else {
@@ -227,7 +295,7 @@ public final class LocalServiceLauncher {
         let process = Process()
         let output = Pipe()
         process.executableURL = configuration.python
-        process.arguments = configuration.serviceArguments(launcher: serviceLauncher)
+        process.arguments = configuration.serviceArguments(launcher: serviceLauncher, allowPortFallback: true)
         process.currentDirectoryURL = configuration.resources
         var environment = ProcessInfo.processInfo.environment
         for key in ["PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__", "ANPAI_SESSION", "ANPAI_TOKEN_FILE"] {
@@ -261,8 +329,8 @@ public final class LocalServiceLauncher {
         // The service prints its address only after backend startup and recovery finish.
         var received = Data()
         var announcedPort: Int?
-        let deadline = Date().addingTimeInterval(20)
-        var stoppedAt: Date?
+        let deadline = Date().addingTimeInterval(startupTimeout)
+        let sleepMilliseconds = max(1, Int(pollInterval * 1000))
         while Date() < deadline && !Task.isCancelled && !stopping {
             var bytes = [UInt8](repeating: 0, count: 4096)
             let count = Darwin.read(fd, &bytes, bytes.count)
@@ -279,25 +347,24 @@ public final class LocalServiceLauncher {
                 }
                 if received.count > 65536 { received.removeAll() }
             }
-            if !process.isRunning && stoppedAt == nil { stoppedAt = Date() }
             if let announcedPort, await ready(port: announcedPort) {
-                activePort = announcedPort
                 if !process.isRunning { child = nil }
-                reportReady(process.isRunning ? "started" : "existing")
+                markReady(port: announcedPort, ownership: process.isRunning ? "started" : "existing")
                 return
             }
-            // If our child lost the lock, use only a service authenticated by this directory's token.
+            // A child that lost service.lock can exit long before the winner's backend is ready.
             if !process.isRunning {
-                let storedPort = configuration.activePort
-                if await ready(port: storedPort) {
-                    activePort = storedPort
-                    child = nil
-                    reportReady("existing")
-                    return
+                var candidates = [configuration.readCurrentPort()]
+                if !candidates.contains(configuration.port) { candidates.append(configuration.port) }
+                for candidate in candidates {
+                    if await ready(port: candidate) {
+                        child = nil
+                        markReady(port: candidate, ownership: "existing")
+                        return
+                    }
                 }
             }
-            if let stoppedAt, Date().timeIntervalSince(stoppedAt) > 3 { break }
-            try? await Task.sleep(for: .milliseconds(150))
+            try? await Task.sleep(for: .milliseconds(sleepMilliseconds))
         }
         if !stopping {
             stop()
@@ -310,6 +377,7 @@ public final class LocalServiceLauncher {
 
     public func stop() {
         stopping = true
+        LocalServiceConfiguration.clearVerifiedPort(for: configuration.dataDirectory)
         guard let process = child else { return }
         if process.isRunning {
             process.terminate()

@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from core.cli.command import base_endpoint
+from core.cli.command import base_endpoint, load_token, token_path
 
 
 class BaseEndpointTests(unittest.TestCase):
@@ -55,21 +55,49 @@ class BaseEndpointTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {'ANPAI_BASE_URL': 'http://127.0.0.1:23128'}):
             self.assertEqual(base_endpoint(None), ('127.0.0.1', 23128))
 
-    def test_default_data_directories_are_checked_without_explicit_data_dir(self):
-        with mock.patch.dict(os.environ, {}, clear=True):
-            mac_run = self.home / 'Library' / 'Application Support' / 'Anpai' / 'run'
-            mac_run.mkdir(parents=True)
-            port_file = mac_run / 'port'
-            port_file.write_text('23129\n')
-            port_file.chmod(0o600)
+    def populate_run(self, run_dir, port, token):
+        run_dir.mkdir(parents=True, exist_ok=True)
+        port_file = run_dir / 'port'
+        port_file.write_text(f'{port}\n')
+        port_file.chmod(0o600)
+        token_file = run_dir / 'token'
+        token_file.write_text(token + '\n')
+        token_file.chmod(0o600)
+
+    def test_coexisting_default_directories_never_mix_port_and_token(self):
+        mac_run = self.home / 'Library' / 'Application Support' / 'Anpai' / 'run'
+        dot_run = self.home / '.anpai' / 'run'
+        self.populate_run(mac_run, 23129, 'mac-fixture-token')
+        self.populate_run(dot_run, 23130, 'dot-fixture-token')
+
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch('core.cli.command.sys.platform', 'darwin'):
             self.assertEqual(base_endpoint(None), ('127.0.0.1', 23129))
-            port_file.unlink()
-            dot_run = self.home / '.anpai' / 'run'
-            dot_run.mkdir(parents=True)
-            port_file = dot_run / 'port'
-            port_file.write_text('23130\n')
-            port_file.chmod(0o600)
+            self.assertEqual(token_path(None), mac_run / 'token')
+            self.assertEqual(load_token(token_path(None)), 'mac-fixture-token')
+
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch('core.cli.command.sys.platform', 'linux'):
             self.assertEqual(base_endpoint(None), ('127.0.0.1', 23130))
+            self.assertEqual(token_path(None), dot_run / 'token')
+            self.assertEqual(load_token(token_path(None)), 'dot-fixture-token')
+
+    def test_runtime_dir_and_explicit_overrides_keep_priority(self):
+        custom_run = self.home / 'custom-run'
+        self.populate_run(custom_run, 23131, 'custom-runtime-token')
+        explicit_token = self.home / 'explicit-token'
+        explicit_token.write_text('explicit-token\n')
+        explicit_token.chmod(0o600)
+        env = {'ANPAI_RUNTIME_DIR': str(custom_run)}
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(base_endpoint(None), ('127.0.0.1', 23131))
+            self.assertEqual(token_path(None), custom_run / 'token')
+            self.assertEqual(load_token(token_path(None)), 'custom-runtime-token')
+        env.update({'ANPAI_DATA_DIR': str(self.data), 'ANPAI_TOKEN_FILE': str(explicit_token)})
+        self.write_port('23132\n')
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(token_path(None), explicit_token)
+            self.assertEqual(base_endpoint(None), ('127.0.0.1', 23132))
 
 
 if __name__ == '__main__':

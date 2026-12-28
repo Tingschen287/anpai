@@ -39,17 +39,35 @@ struct LocalServiceTests {
         let config = LocalServiceConfiguration(environment: ["ANPAI_DATA_DIR": data.path],
                                                home: root, resources: root)
         let launcher = root.appendingPathComponent("service-launch.py")
-        let base = [launcher.path, "--data-dir", data.path, "--port", "18761", "--fallback-port"]
-        #expect(!config.portExplicit)
+        let base = [launcher.path, "--data-dir", data.path, "--port", "18761"]
         #expect(config.serviceArguments(launcher: launcher) == base)
         let m3 = plugin.appendingPathComponent("m3.json")
         try Data(#"{"plugin_sources":{"dingtalk":["dingtalk"]},"secrets":["synthetic-secret"]}"#.utf8).write(to: m3)
         #expect(config.serviceArguments(launcher: launcher) == base + ["--m3-config", m3.path])
+    }
+
+    @Test func serviceArgumentsSupportPortFallbackWhenNotExplicit() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let data = root.appendingPathComponent("data")
+        let plugin = data.appendingPathComponent("plugins/dingtalk")
+        try FileManager.default.createDirectory(at: plugin, withIntermediateDirectories: true)
+        let config = LocalServiceConfiguration(environment: ["ANPAI_DATA_DIR": data.path],
+                                               home: root, resources: root)
+        let launcher = root.appendingPathComponent("service-launch.py")
+        let base = [launcher.path, "--data-dir", data.path, "--port", "18761"]
+        #expect(config.serviceArguments(launcher: launcher, allowPortFallback: true) ==
+                base + ["--fallback-port"])
+        let m3 = plugin.appendingPathComponent("m3.json")
+        try Data(#"{"plugin_sources":{"dingtalk":["dingtalk"]},"secrets":["synthetic-secret"]}"#.utf8).write(to: m3)
+        #expect(config.serviceArguments(launcher: launcher, allowPortFallback: true) ==
+                base + ["--fallback-port", "--m3-config", m3.path])
+        #expect(config.serviceArguments(launcher: launcher, allowPortFallback: false) ==
+                base + ["--m3-config", m3.path])
         let explicit = LocalServiceConfiguration(
             environment: ["ANPAI_DATA_DIR": data.path, "ANPAI_API_PORT": "21555"],
             home: root, resources: root)
-        #expect(explicit.portExplicit)
-        #expect(explicit.serviceArguments(launcher: launcher) ==
+        #expect(explicit.serviceArguments(launcher: launcher, allowPortFallback: true) ==
                 [launcher.path, "--data-dir", data.path, "--port", "21555", "--m3-config", m3.path])
     }
 
@@ -135,12 +153,14 @@ struct LocalServiceTests {
         let config = LocalServiceConfiguration(
             environment: ["ANPAI_DATA_DIR": root.appendingPathComponent("data").path],
             home: root, resources: resources, pythonPath: python.path)
+        defer { LocalServiceConfiguration.clearVerifiedPort(for: config.dataDirectory) }
         let fallbackPort = 18762
         let launcher = LocalServiceLauncher(
             configuration: config,
             readyOverride: { port in port == fallbackPort },
             runOverride: { process in
-                guard let pipe = process.standardOutput as? Pipe else {
+                guard let pipe = process.standardOutput as? Pipe,
+                      process.arguments?.contains("--fallback-port") == true else {
                     throw NSError(domain: "LocalServiceTests", code: 1)
                 }
                 let line = try JSONSerialization.data(withJSONObject: ["host": "127.0.0.1", "port": fallbackPort])
@@ -152,6 +172,89 @@ struct LocalServiceTests {
         #expect(launcher.state == .ready)
         #expect(launcher.activePort == fallbackPort)
         #expect(launcher.failure == nil)
+        launcher.stop()
+    }
+
+    @Test @MainActor func verifiedPortOverridesStalePortFileUntilCleared() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let data = root.appendingPathComponent("data")
+        let run = data.appendingPathComponent("run")
+        try FileManager.default.createDirectory(at: run, withIntermediateDirectories: true)
+        let portFile = run.appendingPathComponent("port")
+        try Data("18799\n".utf8).write(to: portFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: portFile.path)
+        let environment = ["ANPAI_DATA_DIR": data.path]
+        let config = LocalServiceConfiguration(environment: environment, home: root, resources: root)
+        LocalServiceConfiguration.clearVerifiedPort(for: config.dataDirectory)
+        defer { LocalServiceConfiguration.clearVerifiedPort(for: config.dataDirectory) }
+        #expect(config.endpoint.port == 18799)
+
+        let launcher = LocalServiceLauncher(
+            configuration: config,
+            readyOverride: { port in port == 18761 },
+            runOverride: { _ in throw NSError(domain: "LocalServiceTests", code: 2) })
+        await launcher.start()
+        #expect(launcher.state == .ready)
+        #expect(launcher.activePort == 18761)
+        let reread = LocalServiceConfiguration(environment: environment, home: root, resources: root)
+        #expect(reread.endpoint.port == 18761)
+
+        let otherData = root.appendingPathComponent("other-data")
+        let otherRun = otherData.appendingPathComponent("run")
+        try FileManager.default.createDirectory(at: otherRun, withIntermediateDirectories: true)
+        let otherPortFile = otherRun.appendingPathComponent("port")
+        try Data("18763\n".utf8).write(to: otherPortFile)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: otherPortFile.path)
+        let other = LocalServiceConfiguration(
+            environment: ["ANPAI_DATA_DIR": otherData.path], home: root, resources: root)
+        #expect(other.endpoint.port == 18763)
+
+        launcher.stop()
+        #expect(reread.endpoint.port == 18799)
+    }
+
+    @Test @MainActor func lockLossPollingContinuesPastThreeSecondsUntilWinnerReady() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let resources = root.appendingPathComponent("resources")
+        let python = root.appendingPathComponent("python3.12")
+        let data = root.appendingPathComponent("data")
+        try FileManager.default.createDirectory(at: data.appendingPathComponent("run"),
+                                                withIntermediateDirectories: true)
+        for relative in ["service-launch.py", "core/api/__main__.py", "contracts/store.sql"] {
+            let url = resources.appendingPathComponent(relative)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try Data("fixture".utf8).write(to: url)
+        }
+        try Data("#!/bin/sh\n".utf8).write(to: python)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: python.path)
+
+        let config = LocalServiceConfiguration(
+            environment: ["ANPAI_DATA_DIR": data.path],
+            home: root, resources: resources, pythonPath: python.path)
+        defer { LocalServiceConfiguration.clearVerifiedPort(for: config.dataDirectory) }
+        let winnerPort = 18762
+        let readyAt = Date().addingTimeInterval(3.2)
+        let launcher = LocalServiceLauncher(
+            configuration: config,
+            readyOverride: { port in port == winnerPort && Date() >= readyAt },
+            runOverride: { _ in
+                try Data("\(winnerPort)\n".utf8).write(to: config.portFile)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600],
+                                                      ofItemAtPath: config.portFile.path)
+            },
+            startupTimeout: 6,
+            pollInterval: 0.05)
+        let startedAt = Date()
+        await launcher.start()
+        let elapsed = Date().timeIntervalSince(startedAt)
+        #expect(elapsed >= 3.1)
+        #expect(launcher.state == .ready)
+        #expect(launcher.activePort == winnerPort)
+        #expect(LocalServiceConfiguration(environment: ["ANPAI_DATA_DIR": data.path],
+                                          home: root, resources: resources).endpoint.port == winnerPort)
         launcher.stop()
     }
 

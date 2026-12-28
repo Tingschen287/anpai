@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -196,6 +197,25 @@ class ServiceCase(unittest.TestCase):
                     service.close()
                 self.assertFalse(port_file.exists())
                 self.assertIsNone(service._lock_fd)
+
+    def test_port_unlink_failure_still_releases_service_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = LocalService(directory).start()
+            port_file = service.data_dir / 'run' / 'port'
+            real_unlink = os.unlink
+
+            def deny_port_unlink(path, *args, **kwargs):
+                if Path(path) == port_file:
+                    raise PermissionError('injected port unlink failure')
+                return real_unlink(path, *args, **kwargs)
+
+            with mock.patch('core.api.service.os.unlink', side_effect=deny_port_unlink):
+                with self.assertRaises(PermissionError):
+                    service.close()
+            self.assertIsNone(service._lock_fd)
+            self.assertTrue(port_file.exists())
+            replacement = LocalService(directory).start()
+            replacement.close()
 
     def test_lock_held_until_inflight_http_handler_finishes(self):
         entered, release, closed = threading.Event(), threading.Event(), threading.Event()
