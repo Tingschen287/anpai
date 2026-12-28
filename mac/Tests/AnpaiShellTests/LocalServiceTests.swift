@@ -367,6 +367,69 @@ struct LocalServiceTests {
         launcher.stop()
     }
 
+    @Test @MainActor func verifiedPortProbesOnlyThatSinglePortWithoutPortFile() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let resources = root.appendingPathComponent("resources")
+        let python = root.appendingPathComponent("python3.12")
+        let data = root.appendingPathComponent("data")
+        try FileManager.default.createDirectory(at: data.appendingPathComponent("run"),
+                                                withIntermediateDirectories: true)
+        for relative in ["service-launch.py", "core/api/__main__.py", "contracts/store.sql"] {
+            let url = resources.appendingPathComponent(relative)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try Data("fixture".utf8).write(to: url)
+        }
+        try Data("#!/bin/sh\n".utf8).write(to: python)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: python.path)
+
+        let config = LocalServiceConfiguration(
+            environment: ["ANPAI_DATA_DIR": data.path],
+            home: root, resources: resources, pythonPath: python.path)
+        defer { LocalServiceConfiguration.clearVerifiedPort(for: config.dataDirectory) }
+        let verifiedPort = 18762
+        LocalServiceConfiguration.recordVerifiedPort(verifiedPort, for: config.dataDirectory)
+        #expect(!FileManager.default.fileExists(atPath: config.portFile.path))
+        #expect(LocalServiceConfiguration.verifiedPort(for: config.dataDirectory) == verifiedPort)
+
+        let readyAt = Date().addingTimeInterval(0.25)
+        let recorder = ProbePortRecorder()
+        let cachedLauncher = LocalServiceLauncher(
+            configuration: config,
+            readyOverride: { port in
+                recorder.record(port)
+                return port == verifiedPort && Date() >= readyAt
+            },
+            runOverride: { _ in },
+            startupTimeout: 3,
+            pollInterval: 0.05)
+        await cachedLauncher.start()
+        let cachedProbed = recorder.ports()
+        #expect(cachedLauncher.state == .ready)
+        #expect(cachedLauncher.activePort == verifiedPort)
+        #expect(!cachedProbed.isEmpty)
+        #expect(cachedProbed.allSatisfy { $0 == verifiedPort })
+        #expect(!cachedProbed.contains(18761))
+        cachedLauncher.stop()
+        #expect(LocalServiceConfiguration.verifiedPort(for: config.dataDirectory) == nil)
+
+        let plainRecorder = ProbePortRecorder()
+        let plainLauncher = LocalServiceLauncher(
+            configuration: config,
+            readyOverride: { port in
+                plainRecorder.record(port)
+                return port == config.port
+            },
+            runOverride: { _ in },
+            startupTimeout: 3,
+            pollInterval: 0.05)
+        await plainLauncher.start()
+        #expect(plainLauncher.state == .ready)
+        #expect(plainRecorder.ports() == [config.port])
+        plainLauncher.stop()
+    }
+
     @Test @MainActor func readinessChecksBackendEnvelopeDespiteBrokenBot() async throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try Data("fixture-only".utf8).write(to: file)

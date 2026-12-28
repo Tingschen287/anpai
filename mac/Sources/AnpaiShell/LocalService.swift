@@ -69,7 +69,7 @@ public struct LocalServiceConfiguration {
         VerifiedPortCache.shared.clear(cacheKey(dataDirectory))
     }
 
-    private static func verifiedPort(for dataDirectory: URL) -> Int? {
+    static func verifiedPort(for dataDirectory: URL) -> Int? {
         VerifiedPortCache.shared.get(cacheKey(dataDirectory))
     }
 
@@ -196,17 +196,19 @@ public final class LocalServiceLauncher {
         self.pollInterval = pollInterval > 0 ? pollInterval : 0.15
     }
 
-    /// Ports the launcher may probe with the current credentials.
-    /// An explicit port is authoritative. Otherwise a valid published `run/port`
-    /// is authoritative on its own; the default port is only probed when no
-    /// valid port file exists.
+    /// The single authoritative port the launcher may probe with the current
+    /// credentials. An explicit port is authoritative. Otherwise a valid
+    /// published `run/port` wins, then a verified cached port, and only then
+    /// the default port. `run/port` is read at most once.
     private func probePorts() -> [Int] {
         if configuration.portExplicit { return [configuration.port] }
         if let published = LocalServiceConfiguration.readPortFile(configuration.portFile) {
             return [published]
         }
-        let verified = configuration.activePort
-        return verified == configuration.port ? [configuration.port] : [verified, configuration.port]
+        if let verified = LocalServiceConfiguration.verifiedPort(for: configuration.dataDirectory) {
+            return [verified]
+        }
+        return [configuration.port]
     }
 
     private func ready(port: Int) async -> Bool {
