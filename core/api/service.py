@@ -1,4 +1,5 @@
 """Loopback service. Business authorization and transactions belong to the backend."""
+import errno
 import fcntl
 import hmac
 import json
@@ -116,11 +117,12 @@ class LocalService:
     """
 
     def __init__(self, data_dir, backend=None, events=None, port=0,
-                 allowed_origins=None, cookie_ttl=300, spec_path=SPEC):
+                 allowed_origins=None, cookie_ttl=300, spec_path=SPEC, fallback_port=False):
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.backend = backend
         self.events = events if events is not None else MemoryEvents()
         self.port = port
+        self.fallback_port = fallback_port
         self._default_origins = allowed_origins is None
         self.allowed_origins = None if allowed_origins is None else set(allowed_origins)
         if not 0 < cookie_ttl <= 300:
@@ -138,6 +140,7 @@ class LocalService:
         # More specific static paths must win over /{id} paths.
         self._routes.sort(key=lambda route: len(route[1]))
         self._lock_fd = None
+        self._port_identity = None
         self._server = None
         self._thread = None
         self._stop = threading.Event()
@@ -166,8 +169,19 @@ class LocalService:
             os.close(fd)
             raise RuntimeError('data directory already has a service') from exc
         self._lock_fd = fd
+        self._port_identity = None
         try:
-            server = ThreadingHTTPServer(('127.0.0.1', self.port), Handler)
+            candidates = [self.port]
+            if self.fallback_port and self.port > 0:
+                candidates += list(range(self.port + 1, min(self.port + 20, 65535) + 1)) + [0]
+            server = None
+            for index, candidate in enumerate(candidates):
+                try:
+                    server = ThreadingHTTPServer(('127.0.0.1', candidate), Handler)
+                    break
+                except OSError as exc:
+                    if exc.errno != errno.EADDRINUSE or index == len(candidates) - 1:
+                        raise
             server.daemon_threads = False
             server.service = self
             self._server = server
@@ -190,10 +204,23 @@ class LocalService:
                 os.write(token_fd, (self.token + '\n').encode('ascii'))
             finally:
                 os.close(token_fd)
+            port_fd = private_file(run / 'port')
+            try:
+                info = os.fstat(port_fd)
+                self._port_identity = (info.st_dev, info.st_ino)
+                os.ftruncate(port_fd, 0)
+                data = ('%d\n' % self.address[1]).encode('ascii')
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(port_fd, view):]
+                os.fsync(port_fd)
+            finally:
+                os.close(port_fd)
             self._thread = threading.Thread(target=server.serve_forever, daemon=True)
             self._thread.start()
             return self
         except BaseException:
+            self._remove_port_file(run)
             if self._server is not None:
                 self._server.server_close()
                 self._server = None
@@ -215,8 +242,24 @@ class LocalService:
         self._server.server_close()
         self._thread.join()
         self._server = None
+        self._remove_port_file(self.data_dir / 'run')
         os.close(self._lock_fd)
         self._lock_fd = None
+
+    def _remove_port_file(self, run):
+        identity = self._port_identity
+        self._port_identity = None
+        if identity is None:
+            return
+        try:
+            info = os.lstat(run / 'port')
+        except FileNotFoundError:
+            return
+        if stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino) == identity:
+            try:
+                os.unlink(run / 'port')
+            except FileNotFoundError:
+                pass
 
     def route(self, method, path):
         for pattern, fields, methods in self._routes:

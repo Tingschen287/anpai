@@ -165,6 +165,38 @@ class ServiceCase(unittest.TestCase):
         self.assertEqual(sentinel.read_text(), 'unchanged')
 
 
+    def test_occupied_port_without_fallback_fails_and_releases_lock(self):
+        with socket.socket() as occupied:
+            occupied.bind(('127.0.0.1', 0))
+            occupied.listen()
+            port = occupied.getsockname()[1]
+            with tempfile.TemporaryDirectory() as directory:
+                with self.assertRaises(OSError):
+                    LocalService(directory, port=port).start()
+                self.assertFalse(Path(directory, 'run', 'port').exists())
+                replacement = LocalService(directory).start()
+                replacement.close()
+
+    def test_fallback_port_writes_and_removes_private_port_file(self):
+        with socket.socket() as occupied:
+            occupied.bind(('127.0.0.1', 0))
+            occupied.listen()
+            preferred = occupied.getsockname()[1]
+            with tempfile.TemporaryDirectory() as directory:
+                service = LocalService(directory, port=preferred, fallback_port=True).start()
+                port_file = Path(directory, 'run', 'port')
+                try:
+                    actual = service.address[1]
+                    self.assertNotEqual(actual, preferred)
+                    self.assertTrue(1 <= actual <= 65535)
+                    self.assertEqual(port_file.read_bytes(), ('%d\n' % actual).encode('ascii'))
+                    self.assertEqual(port_file.stat().st_mode & 0o777, 0o600)
+                    self.assertEqual(request(service)[0], 200)
+                finally:
+                    service.close()
+                self.assertFalse(port_file.exists())
+                self.assertIsNone(service._lock_fd)
+
     def test_lock_held_until_inflight_http_handler_finishes(self):
         entered, release, closed = threading.Event(), threading.Event(), threading.Event()
         class Backend:

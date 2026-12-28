@@ -66,6 +66,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--data-dir', required=True)
     parser.add_argument('--port', required=True)
+    parser.add_argument('--fallback-port', action='store_true')
     parser.add_argument('--m3-config', type=Path)
     args = parser.parse_args()
     resources = Path(__file__).resolve().parent
@@ -82,8 +83,9 @@ def main():
     for key in ('ANPAI_SIGNER_BUNDLE_ID', 'ANPAI_SIGNER_TEAM_ID', 'ANPAI_SIGNER_TEST_ANCHOR'):
         os.environ.pop(key, None)
     os.chdir(resources)
+    fallback = ['--fallback-port'] if args.fallback_port else []
     os.execv(sys.executable, [sys.executable, '-m', 'core.api', '--data-dir', args.data_dir,
-                              '--port', args.port, *m3, *signing])
+                              '--port', args.port, *fallback, *m3, *signing])
 
 
 if __name__ == '__main__':

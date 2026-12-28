@@ -6,6 +6,7 @@ import Observation
 public struct LocalServiceConfiguration {
     public let dataDirectory: URL
     public let port: Int
+    public let portExplicit: Bool
     public let python: URL
     public let resources: URL
 
@@ -15,23 +16,62 @@ public struct LocalServiceConfiguration {
         let data = environment["ANPAI_DATA_DIR"].flatMap { $0.isEmpty ? nil : $0 }
         dataDirectory = data.map { URL(fileURLWithPath: $0, isDirectory: true) }
             ?? home.appendingPathComponent("Library/Application Support/Anpai", isDirectory: true)
-        let candidate = Int(environment["ANPAI_API_PORT"] ?? "18761") ?? 18761
-        port = (1...65535).contains(candidate) ? candidate : 18761
+        let rawPort = environment["ANPAI_API_PORT"].flatMap { $0.isEmpty ? nil : $0 }
+        let validPort = rawPort.flatMap { Int($0) }.flatMap {
+            (1...65535).contains($0) ? $0 : nil
+        }
+        port = validPort ?? 18761
+        portExplicit = validPort != nil
         let path = pythonPath.hasPrefix("~/") ? home.appendingPathComponent(String(pythonPath.dropFirst(2))).path : pythonPath
         python = URL(fileURLWithPath: path)
         self.resources = resources
     }
 
+    public var activePort: Int {
+        if !portExplicit, let stored = Self.readPortFile(portFile) { return stored }
+        return port
+    }
+
     public var endpoint: URL {
         var parts = URLComponents()
-        parts.scheme = "http"; parts.host = "127.0.0.1"; parts.port = port
+        parts.scheme = "http"; parts.host = "127.0.0.1"; parts.port = activePort
         return parts.url!
     }
+    public var portFile: URL { dataDirectory.appendingPathComponent("run/port") }
     public var tokenFile: URL { dataDirectory.appendingPathComponent("run/token") }
     public var m3Configuration: URL { dataDirectory.appendingPathComponent("plugins/dingtalk/m3.json") }
 
+    public static func readPortFile(_ url: URL) -> Int? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == geteuid(),
+              (info.st_mode & 0o7777) == 0o600,
+              info.st_size >= 1, info.st_size <= 16 else { return nil }
+        var bytes = [UInt8](repeating: 0, count: Int(info.st_size))
+        var offset = 0
+        while offset < bytes.count {
+            let count = bytes.withUnsafeMutableBytes { buffer in
+                Darwin.read(fd, buffer.baseAddress!.advanced(by: offset), buffer.count - offset)
+            }
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else { return nil }
+            offset += count
+        }
+        var text = String(decoding: bytes, as: UTF8.self)
+        guard String(bytes: bytes, encoding: .utf8) != nil else { return nil }
+        if text.hasSuffix("\n") { text.removeLast() }
+        guard !text.isEmpty, text.utf8.allSatisfy({ (48...57).contains($0) }),
+              let port = Int(text), (1...65535).contains(port) else { return nil }
+        return port
+    }
+
     public func serviceArguments(launcher: URL, fileManager: FileManager = .default) -> [String] {
         var arguments = [launcher.path, "--data-dir", dataDirectory.path, "--port", String(port)]
+        if !portExplicit { arguments.append("--fallback-port") }
         if fileManager.fileExists(atPath: m3Configuration.path) {
             arguments += ["--m3-config", m3Configuration.path]
         }
@@ -64,19 +104,40 @@ public struct LocalServiceFailure: Equatable {
 public final class LocalServiceLauncher {
     public enum State: Equatable { case starting, ready, failed(String) }
     public private(set) var state: State = .starting
+    public private(set) var activePort: Int
     /// The window's wording for a failed start, with the raw error kept for「详细」.
     public private(set) var failure: LocalServiceFailure?
     /// How many times a start was attempted; a retry is one more attempt.
     public private(set) var startAttempts = 0
     private let configuration: LocalServiceConfiguration
+    private let readyOverride: ((Int) async -> Bool)?
+    private let runOverride: ((Process) throws -> Void)?
     private var child: Process?
     private var started = false
     private var stopping = false
 
-    public init(configuration: LocalServiceConfiguration) { self.configuration = configuration }
+    public init(configuration: LocalServiceConfiguration) {
+        self.configuration = configuration
+        self.activePort = configuration.port
+        self.readyOverride = nil
+        self.runOverride = nil
+    }
 
-    private func ready() async -> Bool {
-        guard let client = try? APIClient(baseURL: configuration.endpoint, tokenFile: configuration.tokenFile) else { return false }
+    init(configuration: LocalServiceConfiguration,
+         readyOverride: @escaping (Int) async -> Bool,
+         runOverride: @escaping (Process) throws -> Void) {
+        self.configuration = configuration
+        self.activePort = configuration.port
+        self.readyOverride = readyOverride
+        self.runOverride = runOverride
+    }
+
+    private func ready(port: Int) async -> Bool {
+        if let readyOverride { return await readyOverride(port) }
+        var parts = URLComponents()
+        parts.scheme = "http"; parts.host = "127.0.0.1"; parts.port = port
+        guard let url = parts.url,
+              let client = try? APIClient(baseURL: url, tokenFile: configuration.tokenFile) else { return false }
         return await Self.backendReady(client)
     }
 
@@ -95,7 +156,7 @@ public final class LocalServiceLauncher {
     }
 
     private func reportFailure(_ message: String, detail: String? = nil) {
-        let busy = detail == nil && Self.portIsInUse(configuration.port)
+        let busy = detail == nil && configuration.portExplicit && Self.portIsInUse(configuration.port)
         failure = LocalServiceFailure(
             reason: busy ? "端口 \(configuration.port) 被占用。" : "本机服务没起来。",
             detail: detail ?? message,
@@ -140,7 +201,17 @@ public final class LocalServiceLauncher {
         started = true
         startAttempts += 1
         let fm = FileManager.default
-        if await ready() { reportReady("existing"); return }
+        let candidatePort = configuration.activePort
+        if await ready(port: candidatePort) {
+            activePort = candidatePort
+            reportReady("existing")
+            return
+        }
+        if candidatePort != configuration.port, await ready(port: configuration.port) {
+            activePort = configuration.port
+            reportReady("existing")
+            return
+        }
         guard fm.isExecutableFile(atPath: configuration.python.path) else {
             reportFailure("找不到 Python 3.12：\(configuration.python.path)")
             return
@@ -177,7 +248,11 @@ public final class LocalServiceLauncher {
         let fd = output.fileHandleForReading.fileDescriptor
         _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
         do {
-            try process.run()
+            if let runOverride {
+                try runOverride(process)
+            } else {
+                try process.run()
+            }
             child = process
         } catch {
             reportFailure("无法启动本机服务：\(error.localizedDescription)")
@@ -185,7 +260,7 @@ public final class LocalServiceLauncher {
         }
         // The service prints its address only after backend startup and recovery finish.
         var received = Data()
-        var announced = false
+        var announcedPort: Int?
         let deadline = Date().addingTimeInterval(20)
         var stoppedAt: Date?
         while Date() < deadline && !Task.isCancelled && !stopping {
@@ -196,25 +271,40 @@ public final class LocalServiceLauncher {
                 while let newline = received.firstIndex(of: 10) {
                     let line = Data(received[..<newline]); received.removeSubrange(...newline)
                     if let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
-                       object["host"] as? String == "127.0.0.1", object["port"] as? Int == configuration.port {
-                        announced = true
+                       object["host"] as? String == "127.0.0.1",
+                       let port = object["port"] as? Int, (1...65535).contains(port),
+                       !configuration.portExplicit || port == configuration.port {
+                        announcedPort = port
                     }
                 }
                 if received.count > 65536 { received.removeAll() }
             }
             if !process.isRunning && stoppedAt == nil { stoppedAt = Date() }
-            // If our child lost the lock, use only a service authenticated by this directory's token.
-            if (announced || stoppedAt != nil), await ready() {
+            if let announcedPort, await ready(port: announcedPort) {
+                activePort = announcedPort
                 if !process.isRunning { child = nil }
                 reportReady(process.isRunning ? "started" : "existing")
                 return
+            }
+            // If our child lost the lock, use only a service authenticated by this directory's token.
+            if !process.isRunning {
+                let storedPort = configuration.activePort
+                if await ready(port: storedPort) {
+                    activePort = storedPort
+                    child = nil
+                    reportReady("existing")
+                    return
+                }
             }
             if let stoppedAt, Date().timeIntervalSince(stoppedAt) > 3 { break }
             try? await Task.sleep(for: .milliseconds(150))
         }
         if !stopping {
             stop()
-            reportFailure("本机服务启动失败。请检查端口 \(configuration.port) 和数据目录权限。")
+            let message = configuration.portExplicit
+                ? "本机服务启动失败。请检查端口 \(configuration.port) 和数据目录权限。"
+                : "本机服务启动失败。请检查数据目录权限和本机端口资源。"
+            reportFailure(message)
         }
     }
 
