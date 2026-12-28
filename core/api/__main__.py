@@ -56,6 +56,7 @@ def valid_dispatch_policy(policy):
 parser = argparse.ArgumentParser()
 parser.add_argument('--data-dir', type=Path, help='default ~/.anpai')
 parser.add_argument('--port', type=int, default=18761)
+parser.add_argument('--fallback-port', action='store_true')
 parser.add_argument('--runtime-dir', type=Path, default=os.environ.get('ANPAI_RUNTIME_DIR'),
                     help='human-proof bridge; default <data-dir>/run, or the Mac App default without --data-dir')
 parser.add_argument('--workspace', type=Path, default=os.environ.get('ANPAI_WORKSPACE', Path.home()),
@@ -140,7 +141,8 @@ def verifier():
 signal.signal(signal.SIGINT, signal.default_int_handler)
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 # The data-directory lock is taken first, so a second instance never touches the ledger.
-service = LocalService(args.data_dir or Path.home() / '.anpai', port=args.port).start()
+service = LocalService(args.data_dir or Path.home() / '.anpai', port=args.port,
+                       fallback_port=args.fallback_port).start()
 store = backend = bridge = None
 try:
     store = ledger(service.data_dir, stream_max_events=args.stream_max_events)

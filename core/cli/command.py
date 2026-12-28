@@ -17,10 +17,10 @@ ENV_HELP = """
   ANPAI_SESSION          服务注入的会话值。ask、wait 和写命令必须有。
                          命令把它放进请求头 X-Anpai-Session。
   ANPAI_SESSION_AUTH     服务给允许回调的会话设为 1，使用会话值认证。
-  ANPAI_BASE_URL         本机服务，默认 http://127.0.0.1:18761。
+  ANPAI_BASE_URL         本机服务，默认读数据目录 run/port，缺失时 http://127.0.0.1:18761。
                          只接受 http://127.0.0.1 或 http://localhost，主机必须等于服务监听地址。
-  ANPAI_TOKEN_FILE       令牌文件路径。未设置时依次用 ANPAI_DATA_DIR/run/token、
-                         ANPAI_RUNTIME_DIR/token、~/.anpai/run/token。
+  ANPAI_TOKEN_FILE       令牌文件路径。未设置时用 ANPAI_DATA_DIR/run/token、
+                         ANPAI_RUNTIME_DIR/token 或默认数据目录的 run/token。
                          必须是当前用户的普通文件，权限正好 0600，不能是符号链接。
   ANPAI_DATA_DIR         数据目录。令牌在其中的 run/token。
   ANPAI_RUNTIME_DIR      运行目录。令牌在其中的 token。
@@ -192,17 +192,29 @@ def decision_from_args(args):
     return validate_decision(body)
 
 
-def token_path(explicit):
+def default_data_dir(explicit=None):
+    chosen = explicit or os.environ.get('ANPAI_DATA_DIR')
+    if chosen:
+        return Path(chosen)
+    if sys.platform == 'darwin':
+        return Path.home() / 'Library' / 'Application Support' / 'Anpai'
+    return Path.home() / '.anpai'
+
+
+def runtime_dir(explicit_data_dir=None):
+    if explicit_data_dir or os.environ.get('ANPAI_DATA_DIR'):
+        return default_data_dir(explicit_data_dir) / 'run'
+    runtime = os.environ.get('ANPAI_RUNTIME_DIR')
+    if runtime:
+        return Path(runtime)
+    return default_data_dir() / 'run'
+
+
+def token_path(explicit, data_dir=None):
     chosen = explicit or os.environ.get('ANPAI_TOKEN_FILE')
     if chosen:
         return Path(chosen)
-    data_dir = os.environ.get('ANPAI_DATA_DIR')
-    if data_dir:
-        return Path(data_dir) / 'run' / 'token'
-    runtime = os.environ.get('ANPAI_RUNTIME_DIR')
-    if runtime:
-        return Path(runtime) / 'token'
-    return Path.home() / '.anpai' / 'run' / 'token'
+    return runtime_dir(data_dir) / 'token'
 
 
 def load_token(path):
@@ -235,8 +247,41 @@ def load_token(path):
     return text
 
 
+def runtime_port(data_dir=None):
+    path = runtime_dir(data_dir) / 'port'
+    flags = (os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+             | getattr(os, 'O_NONBLOCK', 0))
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or not 1 <= info.st_size <= 16):
+            return None
+        data = os.read(fd, 17)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    try:
+        text = data.decode('ascii')
+    except UnicodeError:
+        return None
+    if text.endswith('\n'):
+        text = text[:-1]
+    if text.isascii() and text.isdigit() and len(text) <= 5:
+        port = int(text)
+        if 1 <= port <= 65535:
+            return port
+    return None
+
+
 def base_endpoint(explicit):
-    value = explicit or os.environ.get('ANPAI_BASE_URL') or 'http://127.0.0.1:18761'
+    value = explicit or os.environ.get('ANPAI_BASE_URL')
+    if not value:
+        return '127.0.0.1', runtime_port() or 18761
     parts = urlsplit(value)
     try:
         port = parts.port

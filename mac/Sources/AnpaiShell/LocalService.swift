@@ -2,10 +2,35 @@ import Darwin
 import Foundation
 import Observation
 
+private final class VerifiedPortCache: @unchecked Sendable {
+    static let shared = VerifiedPortCache()
+    private let lock = NSLock()
+    private var ports: [String: Int] = [:]
+
+    func get(_ key: String) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        return ports[key]
+    }
+
+    func set(_ port: Int, for key: String) {
+        lock.lock()
+        ports[key] = port
+        lock.unlock()
+    }
+
+    func clear(_ key: String) {
+        lock.lock()
+        ports.removeValue(forKey: key)
+        lock.unlock()
+    }
+}
+
 /// The window and its service must use the same data directory and port.
 public struct LocalServiceConfiguration {
     public let dataDirectory: URL
     public let port: Int
+    public let portExplicit: Bool
     public let python: URL
     public let resources: URL
 
@@ -15,23 +40,92 @@ public struct LocalServiceConfiguration {
         let data = environment["ANPAI_DATA_DIR"].flatMap { $0.isEmpty ? nil : $0 }
         dataDirectory = data.map { URL(fileURLWithPath: $0, isDirectory: true) }
             ?? home.appendingPathComponent("Library/Application Support/Anpai", isDirectory: true)
-        let candidate = Int(environment["ANPAI_API_PORT"] ?? "18761") ?? 18761
-        port = (1...65535).contains(candidate) ? candidate : 18761
+        let rawPort = environment["ANPAI_API_PORT"].flatMap { $0.isEmpty ? nil : $0 }
+        let validPort = rawPort.flatMap { Int($0) }.flatMap {
+            (1...65535).contains($0) ? $0 : nil
+        }
+        port = validPort ?? 18761
+        portExplicit = validPort != nil
         let path = pythonPath.hasPrefix("~/") ? home.appendingPathComponent(String(pythonPath.dropFirst(2))).path : pythonPath
         python = URL(fileURLWithPath: path)
         self.resources = resources
     }
 
+    public var activePort: Int {
+        if portExplicit { return port }
+        return Self.verifiedPort(for: dataDirectory) ?? readCurrentPort()
+    }
+
+    public func readCurrentPort() -> Int {
+        Self.readPortFile(portFile) ?? port
+    }
+
+    public static func recordVerifiedPort(_ port: Int, for dataDirectory: URL) {
+        guard (1...65535).contains(port) else { return }
+        VerifiedPortCache.shared.set(port, for: cacheKey(dataDirectory))
+    }
+
+    public static func clearVerifiedPort(for dataDirectory: URL) {
+        VerifiedPortCache.shared.clear(cacheKey(dataDirectory))
+    }
+
+    static func verifiedPort(for dataDirectory: URL) -> Int? {
+        VerifiedPortCache.shared.get(cacheKey(dataDirectory))
+    }
+
+    private static func cacheKey(_ dataDirectory: URL) -> String {
+        dataDirectory.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
     public var endpoint: URL {
         var parts = URLComponents()
-        parts.scheme = "http"; parts.host = "127.0.0.1"; parts.port = port
+        parts.scheme = "http"; parts.host = "127.0.0.1"; parts.port = activePort
         return parts.url!
     }
+    public var portFile: URL { dataDirectory.appendingPathComponent("run/port") }
     public var tokenFile: URL { dataDirectory.appendingPathComponent("run/token") }
     public var m3Configuration: URL { dataDirectory.appendingPathComponent("plugins/dingtalk/m3.json") }
 
+    public static func readPortFile(_ url: URL) -> Int? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == geteuid(),
+              (info.st_mode & 0o7777) == 0o600,
+              info.st_size >= 1, info.st_size <= 16 else { return nil }
+        var bytes = [UInt8](repeating: 0, count: Int(info.st_size))
+        var offset = 0
+        while offset < bytes.count {
+            let count = bytes.withUnsafeMutableBytes { buffer in
+                Darwin.read(fd, buffer.baseAddress!.advanced(by: offset), buffer.count - offset)
+            }
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else { return nil }
+            offset += count
+        }
+        var text = String(decoding: bytes, as: UTF8.self)
+        guard String(bytes: bytes, encoding: .utf8) != nil else { return nil }
+        if text.hasSuffix("\n") { text.removeLast() }
+        guard !text.isEmpty, text.utf8.allSatisfy({ (48...57).contains($0) }),
+              let port = Int(text), (1...65535).contains(port) else { return nil }
+        return port
+    }
+
     public func serviceArguments(launcher: URL, fileManager: FileManager = .default) -> [String] {
         var arguments = [launcher.path, "--data-dir", dataDirectory.path, "--port", String(port)]
+        if fileManager.fileExists(atPath: m3Configuration.path) {
+            arguments += ["--m3-config", m3Configuration.path]
+        }
+        return arguments
+    }
+
+    public func serviceArguments(launcher: URL, fileManager: FileManager = .default,
+                                 allowPortFallback: Bool) -> [String] {
+        var arguments = [launcher.path, "--data-dir", dataDirectory.path, "--port", String(port)]
+        if allowPortFallback && !portExplicit { arguments.append("--fallback-port") }
         if fileManager.fileExists(atPath: m3Configuration.path) {
             arguments += ["--m3-config", m3Configuration.path]
         }
@@ -64,19 +158,65 @@ public struct LocalServiceFailure: Equatable {
 public final class LocalServiceLauncher {
     public enum State: Equatable { case starting, ready, failed(String) }
     public private(set) var state: State = .starting
+    public private(set) var activePort: Int
     /// The window's wording for a failed start, with the raw error kept for「详细」.
     public private(set) var failure: LocalServiceFailure?
     /// How many times a start was attempted; a retry is one more attempt.
     public private(set) var startAttempts = 0
     private let configuration: LocalServiceConfiguration
+    private let readyOverride: ((Int) async -> Bool)?
+    private let runOverride: ((Process) throws -> Void)?
+    private let startupTimeout: TimeInterval
+    private let pollInterval: TimeInterval
     private var child: Process?
     private var started = false
     private var stopping = false
 
-    public init(configuration: LocalServiceConfiguration) { self.configuration = configuration }
+    public init(configuration: LocalServiceConfiguration,
+                startupTimeout: TimeInterval = 20,
+                pollInterval: TimeInterval = 0.15) {
+        self.configuration = configuration
+        self.activePort = configuration.port
+        self.readyOverride = nil
+        self.runOverride = nil
+        self.startupTimeout = startupTimeout > 0 ? startupTimeout : 20
+        self.pollInterval = pollInterval > 0 ? pollInterval : 0.15
+    }
 
-    private func ready() async -> Bool {
-        guard let client = try? APIClient(baseURL: configuration.endpoint, tokenFile: configuration.tokenFile) else { return false }
+    init(configuration: LocalServiceConfiguration,
+         readyOverride: @escaping (Int) async -> Bool,
+         runOverride: @escaping (Process) throws -> Void,
+         startupTimeout: TimeInterval = 20,
+         pollInterval: TimeInterval = 0.15) {
+        self.configuration = configuration
+        self.activePort = configuration.port
+        self.readyOverride = readyOverride
+        self.runOverride = runOverride
+        self.startupTimeout = startupTimeout > 0 ? startupTimeout : 20
+        self.pollInterval = pollInterval > 0 ? pollInterval : 0.15
+    }
+
+    /// The single authoritative port the launcher may probe with the current
+    /// credentials. An explicit port is authoritative. Otherwise a valid
+    /// published `run/port` wins, then a verified cached port, and only then
+    /// the default port. `run/port` is read at most once.
+    private func probePorts() -> [Int] {
+        if configuration.portExplicit { return [configuration.port] }
+        if let published = LocalServiceConfiguration.readPortFile(configuration.portFile) {
+            return [published]
+        }
+        if let verified = LocalServiceConfiguration.verifiedPort(for: configuration.dataDirectory) {
+            return [verified]
+        }
+        return [configuration.port]
+    }
+
+    private func ready(port: Int) async -> Bool {
+        if let readyOverride { return await readyOverride(port) }
+        var parts = URLComponents()
+        parts.scheme = "http"; parts.host = "127.0.0.1"; parts.port = port
+        guard let url = parts.url,
+              let client = try? APIClient(baseURL: url, tokenFile: configuration.tokenFile) else { return false }
         return await Self.backendReady(client)
     }
 
@@ -94,8 +234,14 @@ public final class LocalServiceLauncher {
         FileHandle.standardError.write(Data("Anpai service ready: \(ownership)\n".utf8))
     }
 
+    private func markReady(port: Int, ownership: String) {
+        activePort = port
+        LocalServiceConfiguration.recordVerifiedPort(port, for: configuration.dataDirectory)
+        reportReady(ownership)
+    }
+
     private func reportFailure(_ message: String, detail: String? = nil) {
-        let busy = detail == nil && Self.portIsInUse(configuration.port)
+        let busy = detail == nil && configuration.portExplicit && Self.portIsInUse(configuration.port)
         failure = LocalServiceFailure(
             reason: busy ? "端口 \(configuration.port) 被占用。" : "本机服务没起来。",
             detail: detail ?? message,
@@ -140,7 +286,12 @@ public final class LocalServiceLauncher {
         started = true
         startAttempts += 1
         let fm = FileManager.default
-        if await ready() { reportReady("existing"); return }
+        for candidatePort in probePorts() {
+            if await ready(port: candidatePort) {
+                markReady(port: candidatePort, ownership: "existing")
+                return
+            }
+        }
         guard fm.isExecutableFile(atPath: configuration.python.path) else {
             reportFailure("找不到 Python 3.12：\(configuration.python.path)")
             return
@@ -156,7 +307,7 @@ public final class LocalServiceLauncher {
         let process = Process()
         let output = Pipe()
         process.executableURL = configuration.python
-        process.arguments = configuration.serviceArguments(launcher: serviceLauncher)
+        process.arguments = configuration.serviceArguments(launcher: serviceLauncher, allowPortFallback: true)
         process.currentDirectoryURL = configuration.resources
         var environment = ProcessInfo.processInfo.environment
         for key in ["PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__", "ANPAI_SESSION", "ANPAI_TOKEN_FILE"] {
@@ -177,7 +328,11 @@ public final class LocalServiceLauncher {
         let fd = output.fileHandleForReading.fileDescriptor
         _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
         do {
-            try process.run()
+            if let runOverride {
+                try runOverride(process)
+            } else {
+                try process.run()
+            }
             child = process
         } catch {
             reportFailure("无法启动本机服务：\(error.localizedDescription)")
@@ -185,9 +340,9 @@ public final class LocalServiceLauncher {
         }
         // The service prints its address only after backend startup and recovery finish.
         var received = Data()
-        var announced = false
-        let deadline = Date().addingTimeInterval(20)
-        var stoppedAt: Date?
+        var announcedPort: Int?
+        let deadline = Date().addingTimeInterval(startupTimeout)
+        let sleepMilliseconds = max(1, Int(pollInterval * 1000))
         while Date() < deadline && !Task.isCancelled && !stopping {
             var bytes = [UInt8](repeating: 0, count: 4096)
             let count = Darwin.read(fd, &bytes, bytes.count)
@@ -196,30 +351,45 @@ public final class LocalServiceLauncher {
                 while let newline = received.firstIndex(of: 10) {
                     let line = Data(received[..<newline]); received.removeSubrange(...newline)
                     if let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
-                       object["host"] as? String == "127.0.0.1", object["port"] as? Int == configuration.port {
-                        announced = true
+                       object["host"] as? String == "127.0.0.1",
+                       let port = object["port"] as? Int, (1...65535).contains(port),
+                       !configuration.portExplicit || port == configuration.port {
+                        announcedPort = port
                     }
                 }
                 if received.count > 65536 { received.removeAll() }
             }
-            if !process.isRunning && stoppedAt == nil { stoppedAt = Date() }
-            // If our child lost the lock, use only a service authenticated by this directory's token.
-            if (announced || stoppedAt != nil), await ready() {
+            if let announcedPort, await ready(port: announcedPort) {
                 if !process.isRunning { child = nil }
-                reportReady(process.isRunning ? "started" : "existing")
+                markReady(port: announcedPort, ownership: process.isRunning ? "started" : "existing")
                 return
             }
-            if let stoppedAt, Date().timeIntervalSince(stoppedAt) > 3 { break }
-            try? await Task.sleep(for: .milliseconds(150))
+            // A child that lost service.lock can exit long before the winner's backend is ready.
+            // Never fall back to the default port while a published run/port exists:
+            // probing it would send the current Bearer token to whatever is listening there.
+            if !process.isRunning {
+                for candidate in probePorts() {
+                    if await ready(port: candidate) {
+                        child = nil
+                        markReady(port: candidate, ownership: "existing")
+                        return
+                    }
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(sleepMilliseconds))
         }
         if !stopping {
             stop()
-            reportFailure("本机服务启动失败。请检查端口 \(configuration.port) 和数据目录权限。")
+            let message = configuration.portExplicit
+                ? "本机服务启动失败。请检查端口 \(configuration.port) 和数据目录权限。"
+                : "本机服务启动失败。请检查数据目录权限和本机端口资源。"
+            reportFailure(message)
         }
     }
 
     public func stop() {
         stopping = true
+        LocalServiceConfiguration.clearVerifiedPort(for: configuration.dataDirectory)
         guard let process = child else { return }
         if process.isRunning {
             process.terminate()
