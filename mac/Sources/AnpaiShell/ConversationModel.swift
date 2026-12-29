@@ -1133,6 +1133,8 @@ final class ConversationModel {
     var activeTurn: Turn? { currentTurns.last { $0.sessionID == selectedSessionID && ["running", "cancel_pending", "unknown"].contains($0.state) } }
     private var isEmptyHumanSession: Bool {
         guard let session = selectedSession, session.bot_id == selectedBotID, session.origin == "human",
+              historyRead == .ready, currentStreamGaps.isEmpty,
+              calibrationPending[session.id] == nil, calibrationPending[nil] == nil,
               session.cli_session_id?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true,
               session.interrupted_turn == nil, currentTurns.isEmpty, history.isEmpty, unreadableMessages == 0,
               pendingSends[session.id] == nil, journal[session.id] == nil else { return false }
@@ -1159,8 +1161,10 @@ final class ConversationModel {
         return nil
     }
     var canSend: Bool {
-        pictureBlock == nil && connection == .connected && !busy && !isReadOnly
-            && !selectedSupervisorIsArchived && activeTurn == nil
+        pictureBlock == nil && canRetryEcho
+    }
+    var canRetryEcho: Bool {
+        connection == .connected && !busy && canType && activeTurn == nil
             && selectedSessionID.flatMap({ pendingSends[$0] }) == nil
             && (selectedSession?.state == "idle" || isUnresumableEmptyInterruptedSession)
     }
@@ -1807,17 +1811,12 @@ final class ConversationModel {
             ? (!selectedSupervisorIsArchived && !isReadOnly && activeTurn == nil
                && !retryResumeAvailable && !retrySendAvailable && !retryInterruptAvailable && !retryInboxResumeAvailable)
             : (startTitle != nil)
+        let replacesEmptySession = existing?.replacesEmptySession ?? shouldReplaceEmptySession
+        guard !replacesEmptySession || (shouldReplaceEmptySession && !isReadOnly && !selectedSupervisorIsArchived && currentImports == 0)
+        else { return nil }
         guard existing != nil || allowed, beginBusy(key) else { return nil }
         defer { endBusy(key) }
 
-        let replacesEmptySession = shouldReplaceEmptySession
-        guard !replacesEmptySession || currentImports == 0 else { return nil }
-        if existing == nil, replacesEmptySession, historyRead != .ready, let id = key.sessionID {
-            // An empty timeline may still be loading. Check the ledger before replacing it.
-            guard await loadHistory(id), selectedDraftKey == key, connection == .connected,
-                  !isReadOnly, !selectedSupervisorIsArchived, currentImports == 0,
-                  shouldReplaceEmptySession else { return nil }
-        }
         let pending: PendingStart
         if let existing {
             pending = existing
@@ -1851,6 +1850,9 @@ final class ConversationModel {
                 moveEmptySessionInput(from: pending.conversationKey, to: session.id)
             }
             selectSession(session.id)
+        } else if pending.replacesEmptySession, selectedBotID != session.bot_id,
+                  rememberedSessions[session.bot_id] == nil || rememberedSessions[session.bot_id] == pending.originSessionID {
+            rememberSession(session.id, for: session.bot_id)
         }
     }
     private func moveEmptySessionInput(from oldKey: DraftKey, to sessionID: String) {
@@ -2227,12 +2229,12 @@ final class ConversationModel {
     }
     /// Sends a message that was not delivered again, as a new request with a new identity.
     func retryEcho(_ mid: String) async {
-        guard currentEchoes.contains(where: { $0.id == mid && $0.phase == .failed }), canSend,
+        guard currentEchoes.contains(where: { $0.id == mid && $0.phase == .failed }), canRetryEcho,
               await prepareSessionForSend(), let session = selectedSession,
               let echo = currentEchoes.first(where: { $0.id == mid && $0.phase == .failed }) else { return }
         let pictures = originals[mid] ?? []
         if !pictures.isEmpty {
-            guard await canRetryPictures(pictures, session: session.id), canSend,
+            guard await canRetryPictures(pictures, session: session.id), canRetryEcho,
                   currentEchoes.contains(where: { $0.id == mid && $0.phase == .failed }) else { return }
         }
         echoes.removeAll { $0.id == mid }

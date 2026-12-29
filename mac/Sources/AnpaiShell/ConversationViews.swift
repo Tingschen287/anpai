@@ -1747,7 +1747,7 @@ struct ConversationView: View {
                             VStack(alignment: .trailing, spacing: 3) {
                                 HStack(spacing: Space.xs) {
                                     StatusLabel(ChatStatus(.failure, line))
-                                    Button("再试一次") { Task { await model.retrySend(echo.id) } }.disabled(!model.canSend)
+                                    Button("再试一次") { Task { await model.retrySend(echo.id) } }.disabled(!model.canRetryEcho)
                                 }
                                 if let reason = echo.failureDetail, !reason.isEmpty {
                                     Text(verbatim: reason)
@@ -2104,7 +2104,7 @@ struct ConversationView: View {
             }
         }
         .disabled(model.busy || model.connection != .connected)
-        .accessibilityIdentifier("conversation-start")
+        .accessibilityIdentifier(forceNew ? "conversation-start-empty-recovery" : "conversation-start")
     }
 
     private func timelineRows(readingWidth: CGFloat, height: CGFloat, presentation: ChatSessionPresentation) -> some View {
@@ -2159,7 +2159,7 @@ struct ConversationView: View {
                 })
                 .animation(Motion.animation(.standard), value: model.timeline.map(\.viewID))
                 .id(ConversationMotion.Block.of(sessionID: model.selectedSessionID, reading: model.timelineReading))
-                if model.isUnresumableEmptyInterruptedSession,
+                if page != .waiting, page != .failed, model.isUnresumableEmptyInterruptedSession,
                    model.startTitle != nil || (model.busy && model.retryStartAvailable) {
                     startButton("开始新对话", forceNew: true)
                         .buttonStyle(ChatSecondaryButtonStyle())
