@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import subprocess
 import sys
@@ -26,7 +27,22 @@ from core.backend.redact import redact
 from core.dispatch import evaluate_hard_bans
 from core.plugin_host.schema import RPC, valid
 from core.store import metrics_ro
-from plugins.dispatch.plugin import valid_advise_params
+
+PLUGIN = ROOT / "plugins/dispatch/plugin.py"
+
+
+def _load_validator():
+    # Discovery can already have imported tests/plugins as "plugins".
+    # The stdio entry point changes both settings for its own process.
+    path, no_bytecode = sys.path[:], sys.dont_write_bytecode
+    try:
+        return runpy.run_path(str(PLUGIN))["valid_advise_params"]
+    finally:
+        sys.path[:] = path
+        sys.dont_write_bytecode = no_bytecode
+
+
+valid_advise_params = _load_validator()
 
 RESULT = RPC["$defs"]["DispatchAdviseResult"]
 IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+@-]{0,127}")
@@ -158,7 +174,7 @@ def plugin_results(policy_dir, inputs):
     requests.extend(packet(i, "dispatch.advise", params) for i, params in enumerate(inputs, 2))
     requests.append(packet(len(requests) + 1, "shutdown", {}))
     result = subprocess.run(
-        ["python3", "-B", "-S", str(ROOT / "plugins/dispatch/plugin.py")],
+        ["python3", "-B", "-S", str(PLUGIN)],
         env={"PATH": os.defpath, "ANPAI_DISPATCH_POLICY_DIR": str(policy_dir)},
         input="".join(requests), encoding="utf-8", stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, timeout=120, check=True,

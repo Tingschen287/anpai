@@ -9,12 +9,24 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/checks/dispatch_shadow_replay.py"
 SPEC = importlib.util.spec_from_file_location("dispatch_shadow_replay", SCRIPT)
 replay = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(replay)
+
+
+class ReplayImportTests(unittest.TestCase):
+    def test_import_with_shadowed_plugins_package(self):
+        module = importlib.util.module_from_spec(SPEC)
+        path, no_bytecode = sys.path[:], sys.dont_write_bytecode
+        with patch.dict(sys.modules, {"plugins": None}):
+            SPEC.loader.exec_module(module)
+        self.assertFalse(module.valid_advise_params({}))
+        self.assertEqual(sys.path, path)
+        self.assertEqual(sys.dont_write_bytecode, no_bytecode)
 
 
 class DispatchShadowReplayTests(unittest.TestCase):
