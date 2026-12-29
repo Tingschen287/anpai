@@ -34,6 +34,7 @@ ISOLATION_ENV = MappingProxyType({
 _CALLBACK = ('ANPAI_BASE_URL', 'ANPAI_SESSION', 'ANPAI_SESSION_AUTH')
 _ACTIONS = tuple('anpai_' + name for name in COMMANDS)
 _WORKSPACE_ACTIONS = frozenset('anpai_' + name for name in WORKSPACE_READ_TOOLS)
+DANGEROUS_MCP_DENY_ACTIONS = ('*_browser_run_code_unsafe',)
 _DENY = dict(action='*', resource='*', effect='deny')
 
 
@@ -205,6 +206,8 @@ def _config(names, allowed_mcps=(), *, workspace_read=False):
         _DENY,
         *(dict(action=name, resource='*', effect='allow') for name in _actions(workspace_read)),
         *(dict(action=f'{name}_*', resource='*', effect='allow') for name in granted),
+        *(dict(action=action, resource='*', effect='deny')
+          for action in DANGEROUS_MCP_DENY_ACTIONS),
     ]
     servers = {name: dict(type='local', command=['false'], disabled=True) for name in disabled}
     return dict(permissions=permissions, mcp=dict(servers=servers))
@@ -248,6 +251,7 @@ def _verify_build(agents, allowed_mcps=(), *, workspace_read=False):
     if last < 0:
         raise _Refused('OpenCode build 缺少 deny * 规则。')
     allowed = set()
+    denials = set()
     for rule in rules[last + 1:]:
         if (rule.get('effect') == 'deny' and isinstance(rule.get('action'), str)
                 and isinstance(rule.get('resource'), str)):
@@ -255,6 +259,8 @@ def _verify_build(agents, allowed_mcps=(), *, workspace_read=False):
             allowed.difference_update(name for name in actions if fnmatchcase(name, rule['action']))
             allowed.difference_update(name for name in permitted_mcps
                                       if name == rule['action'] or fnmatchcase(name, rule['action']))
+            if rule['resource'] == '*':
+                denials.add(rule['action'])
             continue
         action = rule.get('action')
         if action not in permitted or rule != dict(action=action, resource='*', effect='allow'):
@@ -262,6 +268,9 @@ def _verify_build(agents, allowed_mcps=(), *, workspace_read=False):
         allowed.add(action)
     if not actions <= allowed:
         raise _Refused('OpenCode build 的 deny * 后缺少有效的主管工具授权。')
+    missing_denials = set(DANGEROUS_MCP_DENY_ACTIONS) - denials
+    if missing_denials:
+        raise _Refused('OpenCode build 缺少危险 MCP 操作的拒绝规则。')
 
 
 class OpenCodeSupervisorProbe:

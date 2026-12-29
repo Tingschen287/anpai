@@ -25,9 +25,10 @@ from core.store import StoreError
 
 EXECUTOR = dict(cli='opencode', model='test-model', effort='low')
 DENY = dict(action='*', resource='*', effect='deny')
+DENY_UNSAFE = dict(action='*_browser_run_code_unsafe', resource='*', effect='deny')
 ALLOW = [dict(action='anpai_' + name, resource='*', effect='allow')
          for name in ('status', 'ask', 'task', 'task_close', 'dispatch', 'run')]
-BUILD = dict(id='build', permissions=[DENY, *ALLOW])
+BUILD = dict(id='build', permissions=[DENY, *ALLOW, DENY_UNSAFE])
 SOURCES = [{'info': {'mcp': {'servers': {'one': {}, 'two': {}}}}},
            {'info': {'mcp': {'servers': {'two': {}, 'three': {}}}, 'instructions': []}}]
 ISOLATION = dict.fromkeys((
@@ -97,7 +98,7 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(argv[-1], 'agents')
             self.content = env['OPENCODE_CONFIG_CONTENT']
             return response([dict(id='plan'), dict(id='build', permissions=[
-                before, DENY, before, DENY, *ALLOW, dict(before, effect='deny')])])
+                before, DENY, before, DENY, *ALLOW, DENY_UNSAFE, dict(before, effect='deny')])])
 
         with patch('subprocess.run', side_effect=run):
             plan, reason = OpenCodeSupervisorProbe().check(self.command)
@@ -111,7 +112,7 @@ class ProbeTests(unittest.TestCase):
                                     'XDG_CONFIG_HOME': str(roots[0]), 'OPENCODE_CONFIG': str(config)})
         with self.assertRaises(TypeError):
             plan.env['OPENCODE_CONFIG_CONTENT'] = ''
-        self.assertEqual(json.loads(self.content), dict(permissions=[DENY, *ALLOW], mcp=dict(
+        self.assertEqual(json.loads(self.content), dict(permissions=[DENY, *ALLOW, DENY_UNSAFE], mcp=dict(
             servers={k: dict(type='local', command=['false'], disabled=True) for k in ('one', 'two', 'three')})))
 
     def test_missing_executable_or_extra_arguments(self):
@@ -188,12 +189,14 @@ class ProbeTests(unittest.TestCase):
 
     def test_invalid_build_or_unsafe_suffix(self):
         invalid = [[], [dict(id='plan')], [BUILD, BUILD], [None], [dict(id='build')]]
-        for rules in (ALLOW, [DENY, *ALLOW, DENY], [DENY, *ALLOW, None],
-                      [DENY, *ALLOW, dict(ALLOW[0], action='anpai_*')],
-                      [DENY, *ALLOW, dict(ALLOW[0], action='bash')],
-                      [DENY, *ALLOW, dict(ALLOW[0], effect='ask')],
-                      [DENY, *ALLOW, dict(ALLOW[0], resource='other')],
-                      *([DENY, *ALLOW[:i], *ALLOW[i+1:]] for i in range(len(ALLOW)))):
+        for rules in (ALLOW, [DENY, *ALLOW], [DENY, *ALLOW, DENY], [DENY, *ALLOW, None],
+                      [DENY, *ALLOW, dict(DENY_UNSAFE, resource='other')],
+                      [DENY, *ALLOW, dict(DENY_UNSAFE, effect='allow')],
+                      [DENY, *ALLOW, dict(ALLOW[0], action='anpai_*'), DENY_UNSAFE],
+                      [DENY, *ALLOW, dict(ALLOW[0], action='bash'), DENY_UNSAFE],
+                      [DENY, *ALLOW, dict(ALLOW[0], effect='ask'), DENY_UNSAFE],
+                      [DENY, *ALLOW, dict(ALLOW[0], resource='other'), DENY_UNSAFE],
+                      *([DENY, *ALLOW[:i], *ALLOW[i+1:], DENY_UNSAFE] for i in range(len(ALLOW)))):
             invalid.append([dict(id='build', permissions=rules)])
         for agents in invalid:
             with self.subTest(agents=agents):
@@ -201,14 +204,28 @@ class ProbeTests(unittest.TestCase):
                 self.assertIsNone(plan)
                 self.assertTrue(reason)
 
+    def test_dangerous_mcp_actions_must_be_denied_after_deny_all(self):
+        for rules in ([DENY, *ALLOW],
+                      [DENY, *ALLOW, dict(DENY_UNSAFE, action='missing_*')],
+                      [DENY, *ALLOW, dict(DENY_UNSAFE, resource='other')],
+                      [DENY, *ALLOW, dict(DENY_UNSAFE, effect='allow')],
+                      [DENY_UNSAFE, *ALLOW, DENY]):
+            with self.subTest(rules=rules):
+                plan, reason = self.check(response(SOURCES), response([dict(id='build', permissions=rules)]))
+                self.assertIsNone(plan)
+                self.assertTrue(reason)
+        plan, reason = self.check(response(SOURCES), response([BUILD]))
+        self.assertIsNone(reason)
+        self.assertIsNotNone(plan)
+
     def test_last_matching_rule_must_allow_every_tool(self):
         for action in [*(rule['action'] for rule in ALLOW), 'anpai_*', 'anpai_as?']:
             with self.subTest(action=action):
-                denied = [DENY, *ALLOW, dict(DENY, action=action)]
+                denied = [DENY, *ALLOW, DENY_UNSAFE, dict(DENY, action=action)]
                 plan, reason = self.check(response(SOURCES), response([dict(BUILD, permissions=denied)]))
                 self.assertIsNone(plan)
                 self.assertTrue(reason)
-                restored = dict(BUILD, permissions=[*denied, *ALLOW])
+                restored = dict(BUILD, permissions=[*denied, *ALLOW, DENY_UNSAFE])
                 self.assertIsNotNone(self.check(response(SOURCES), response([restored]))[0])
 
     def test_external_directory_and_contaminated_root_are_refused_and_removed(self):
@@ -688,14 +705,14 @@ class OwnerPolicyProbeTests(unittest.TestCase):
         fake_home(self)
         read_rules = [dict(action=name, resource='*', effect='allow')
                       for name in ('anpai_read_file', 'anpai_list_dir')]
-        owner_build = dict(id='build', permissions=[DENY, *ALLOW, *read_rules])
+        owner_build = dict(id='build', permissions=[DENY, *ALLOW, *read_rules, DENY_UNSAFE])
         probe = OpenCodeSupervisorProbe()
         with patch('subprocess.run', side_effect=[response(SOURCES), response([owner_build])]):
             plan, reason = probe.check(self.command, fresh=True, workspace_read=True)
         self.assertIsNone(reason)
         self.addCleanup(plan.env.cleanup)
         self.assertEqual(json.loads(plan.env['OPENCODE_CONFIG_CONTENT'])['permissions'],
-                         [DENY, *ALLOW, *read_rules])
+                         [DENY, *ALLOW, *read_rules, DENY_UNSAFE])
         servers = supervisor_mcp_servers(callback(), workspace_read=True)
         self.assertEqual(servers[0]['args'][-1], '--workspace-read')
         self.assertEqual(restricted_launch(plan.env, servers, plan.command, child_environment('opencode'))[1],
@@ -707,10 +724,38 @@ class OwnerPolicyProbeTests(unittest.TestCase):
             denied, _ = probe.check(self.command)
         self.assertIsNone(denied)
 
+    def test_workspace_and_allowed_mcps_keep_dangerous_mcp_action_denied(self):
+        fake_home(self)
+        read_rules = [dict(action=name, resource='*', effect='allow')
+                      for name in ('anpai_read_file', 'anpai_list_dir')]
+        allow_two = dict(action='two_*', resource='*', effect='allow')
+        owner_build = dict(id='build', permissions=[
+            DENY, *ALLOW, *read_rules, allow_two, DENY_UNSAFE])
+        seen_content = []
+
+        def run(argv, **kwargs):
+            if argv[-1] == 'config':
+                return response(SOURCES)
+            seen_content.append(json.loads(kwargs['env']['OPENCODE_CONFIG_CONTENT']))
+            return response([owner_build])
+
+        with patch('subprocess.run', side_effect=run):
+            plan, reason = OpenCodeSupervisorProbe().check(
+                self.command, allowed_mcps=('two', 'missing'), workspace_read=True)
+        self.assertIsNone(reason)
+        self.assertIsNotNone(plan)
+        self.assertEqual(seen_content[0], dict(
+            permissions=[DENY, *ALLOW, *read_rules, allow_two, DENY_UNSAFE],
+            mcp=dict(servers={
+                'one': dict(type='local', command=['false'], disabled=True),
+                'three': dict(type='local', command=['false'], disabled=True),
+            }),
+        ))
+
     def test_allowed_mcps_enables_only_whitelisted_servers_and_disables_others(self):
         fake_home(self)
         allow_two = dict(action='two_*', resource='*', effect='allow')
-        build_with_two = dict(id='build', permissions=[DENY, *ALLOW, allow_two])
+        build_with_two = dict(id='build', permissions=[DENY, *ALLOW, allow_two, DENY_UNSAFE])
         seen_content = []
 
         def run(argv, **kwargs):
@@ -726,7 +771,7 @@ class OwnerPolicyProbeTests(unittest.TestCase):
         self.assertIsNone(reason)
         self.assertIsNotNone(plan)
         self.assertEqual(seen_content[0], dict(
-            permissions=[DENY, *ALLOW, allow_two],
+            permissions=[DENY, *ALLOW, allow_two, DENY_UNSAFE],
             mcp=dict(servers={
                 'one': dict(type='local', command=['false'], disabled=True),
                 'three': dict(type='local', command=['false'], disabled=True),
@@ -740,11 +785,21 @@ class OwnerPolicyProbeTests(unittest.TestCase):
             dict(action='anpai_*', resource='*', effect='allow'),
         ):
             with self.subTest(bad_rule=bad_rule):
-                bad_build = dict(id='build', permissions=[DENY, *ALLOW, allow_two, bad_rule])
+                bad_build = dict(id='build', permissions=[DENY, *ALLOW, allow_two, bad_rule, DENY_UNSAFE])
                 with patch('subprocess.run', side_effect=[response(SOURCES), response([bad_build])]):
                     plan, reason = OpenCodeSupervisorProbe().check(self.command, allowed_mcps=('two', 'missing'))
                 self.assertIsNone(plan)
                 self.assertIn('白名单以外', reason)
+
+        # Even an allowed MCP wildcard keeps the dangerous action explicitly denied.
+        for rules in ([DENY, *ALLOW, allow_two],
+                      [DENY, *ALLOW, allow_two, dict(DENY_UNSAFE, resource='other')]):
+            with self.subTest(missing_denial=rules):
+                missing = dict(id='build', permissions=rules)
+                with patch('subprocess.run', side_effect=[response(SOURCES), response([missing])]):
+                    plan, reason = OpenCodeSupervisorProbe().check(self.command, allowed_mcps=('two',))
+                self.assertIsNone(plan)
+                self.assertIn('危险 MCP', reason)
 
     def test_reserved_or_invalid_allowed_mcps_refused_without_spawning(self):
         fake_home(self)
@@ -793,7 +848,7 @@ class OwnerPolicyProbeTests(unittest.TestCase):
     def test_cache_key_separates_mcp_and_slash_policies(self):
         fake_home(self)
         allow_two = dict(action='two_*', resource='*', effect='allow')
-        build_two = dict(id='build', permissions=[DENY, *ALLOW, allow_two])
+        build_two = dict(id='build', permissions=[DENY, *ALLOW, allow_two, DENY_UNSAFE])
         probe = OpenCodeSupervisorProbe()
         with patch('subprocess.run', side_effect=[
             response(SOURCES), response([BUILD]),

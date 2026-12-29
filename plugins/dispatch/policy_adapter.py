@@ -132,6 +132,20 @@ CAPABILITY_TIERS = {
     "jwipc/k3.1-pro": "balanced",
     "gemini-4-hydrogen-high": "balanced",
     "jwipc/glm-5.4": "balanced",
+    "gemini-4-neon-high": "frontier",
+    "gemini-4-hydrogen-xhigh": "frontier",
+    "gemini-helium-high": "balanced",
+    "gemini-3.8-flash": "economy",
+    "MiniMax-M4": "balanced",
+    "jwipc/k3.2-flash": "balanced",
+    "jwipc/deepseek-v4.1-flash": "balanced",
+    "jwipc/deepseek-v4.1-flash-1214": "balanced",
+    "jwipc/DeepSeek-Flash": "balanced",
+    "jwipc/glm-5.3": "balanced",
+    "jwipc/muse-ember-1.1": "balanced",
+    "opencode-go/deepseek-v4.1-flash": "balanced",
+    "opencode/deepseek-v4.1-flash-free": "economy",
+    "opencode/muse-ember-1.1-free": "economy",
 }
 ROLE_ALIASES = {"reviewer": "review", "coder": "code"}
 

@@ -110,6 +110,55 @@ import Testing
         #expect(ConversationMotion.streamedReply(of: live, inHistory: true).isEmpty)
     }
 
+    @Test(arguments: ["failed", "interrupted"])
+    func terminalOwnerRepliesRenderMarkdown(state: String) throws {
+        let question = record(reply: false), reply = record(reply: true)
+        var terminalReceipt = receipt
+        terminalReceipt.state = state
+        var terminalTurn = turn
+        terminalTurn.state = state
+
+        let verified = confirmed([question, reply], turns: [terminalTurn], statuses: [terminalReceipt])
+        #expect(verified == [reply.message.mid])
+        var row = ConversationModel.History(id: reply.message.mid, text: "## 汇总\n**结果**：`Markdown`",
+                                            outgoing: false, turnID: terminalTurn.id, source: reply)
+        row.applyReceipt(verified)
+        #expect(row.confirmedReply)
+        let rich = try #require(row.richText)
+        #expect(rich.blocks == [
+            .heading(2, [.text("汇总")]),
+            .paragraph([.bold("结果"), .text("："), .code("Markdown")]),
+        ])
+        #expect(rich.lastPreviewLine == "结果：Markdown")
+    }
+
+    @Test func nonterminalExternalAndMismatchedRepliesStayPlain() {
+        let question = record(reply: false), reply = record(reply: true)
+        var status = receipt
+        var matchingTurn = turn
+        for state in ["running", "cancel_pending", "unknown"] {
+            status.state = state
+            matchingTurn.state = state
+            #expect(confirmed([question, reply], turns: [matchingTurn], statuses: [status]).isEmpty)
+        }
+
+        status.state = "failed"
+        var runningTurn = turn
+        runningTurn.state = "running"
+        #expect(confirmed([question, reply], turns: [runningTurn], statuses: [status]).isEmpty)
+
+        matchingTurn.state = "failed"
+        var externalSession = session
+        externalSession.origin = "event"
+        #expect(confirmed([question, reply], in: [externalSession],
+                          turns: [matchingTurn], statuses: [status]).isEmpty)
+        for trust in ["external", "colleague"] {
+            var untrustedReply = reply
+            untrustedReply.message.trust = trust
+            #expect(confirmed([question, untrustedReply], turns: [matchingTurn], statuses: [status]).isEmpty)
+        }
+    }
+
     @Test func blocksAndLiteralUnsupportedSyntax() throws {
         let source = "## 标题\n**结论**：对照\n- 空格\n2. 备注 `remarks`\n> 原话\n~~原样~~\n\n保留"
         let parsed = try #require(Rich.parse(source))

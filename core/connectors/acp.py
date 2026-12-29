@@ -50,6 +50,7 @@ class _Turn(Turn):
     receipt_payload: dict = field(default_factory=dict)
     permission_denials: list = field(default_factory=list)
     failed_tools: list = field(default_factory=list)
+    late_failed_tools: list = field(default_factory=list)
 
 
 class ACPConnector(ClaudeConnector):
@@ -339,6 +340,8 @@ class ACPConnector(ClaudeConnector):
                 if update.get("status") in ("completed", "failed", "cancelled"):
                     if update["status"] != "completed":
                         turn.failed_tools.append(update.get("toolCallId"))
+                        if turn.result_seen:
+                            turn.late_failed_tools.append(update.get("toolCallId"))
                     self._emit(turn, "tool_result", update)
             elif kind == "usage_update":
                 turn.context = (self._number(update.get("used")), self._number(update.get("size")))
@@ -680,7 +683,7 @@ class ACPConnector(ClaudeConnector):
                     else:
                         if turn.state == "interrupted":
                             turn.stop_kind = "cancel_receipt"
-                        if turn.state == "succeeded" and (turn.permission_denials or turn.failed_tools):
+                        if turn.state == "succeeded" and (turn.permission_denials or turn.late_failed_tools):
                             turn.state = "failed"
                             turn.receipt_payload.update(state="failed", code="tool_execution_failed")
                         turn.session.state = "unknown" if turn.state == "unknown" else "idle"

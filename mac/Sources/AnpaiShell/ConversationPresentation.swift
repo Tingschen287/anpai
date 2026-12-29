@@ -938,7 +938,7 @@ extension ConversationModel {
         let validThreads = Set(sessions.map(\.id))
         var result = Set<String>()
         for status in statuses {
-            guard !status.id.isEmpty, status.state == "succeeded",
+            guard !status.id.isEmpty, ["succeeded", "failed", "interrupted"].contains(status.state),
                   let matches = bySession[status.session_id], matches.count == 1,
                   let session = matches.first, !session.bot_id.isEmpty,
                   let owners = byTurn[status.id], owners.count == 1, let turn = owners.first,

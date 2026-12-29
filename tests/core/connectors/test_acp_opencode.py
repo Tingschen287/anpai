@@ -128,8 +128,13 @@ for line in sys.stdin:
                     dict(kind="allow_once", optionId="allow"), dict(kind="reject_once", optionId="reject")]))
         elif behavior in ("fs/read_text_file", "terminal/create"):
             emit(id="client", method=behavior, params={})
+        elif behavior == "late-tool-failure":
+            reply(prompt, stopReason="end_turn")
+            update("tool_call_update", toolCallId="tool", status="failed")
         else:
             update("tool_call_update", toolCallId="tool", status="failed" if behavior == "tool-failure" else "completed")
+            if behavior == "tool-failure":
+                update("agent_message_chunk", content=dict(type="text", text="Recovered answer"))
             reply(prompt, stopReason="end_turn", **({"usage": {"inputTokens": 9, "outputTokens": 2}}
                                                    if behavior == "tokens" else {}))
             update("usage_update", used=161, size=1048576)
@@ -371,17 +376,33 @@ class OpenCodeACPTests(unittest.TestCase):
                 self.assertEqual(list(turn.read(timeout=1))[-1]["data"]["payload"]["code"], code)
                 self.assertEqual(turn.stopped, bool(behavior))
 
-    def test_permissions_and_tool_failures_settle_failed(self):
-        for behavior in ("permission", "fs/read_text_file", "terminal/create", "tool-failure"):
+    def test_permission_denials_settle_failed(self):
+        for behavior in ("permission", "fs/read_text_file", "terminal/create"):
             with self.subTest(behavior=behavior):
                 turn = self.send(behavior)
                 self.assertEqual(turn.wait(5), "failed")
                 self.assertEqual(turn.receipt_payload["code"], "tool_execution_failed")
-                if behavior == "tool-failure":
-                    self.assertEqual(turn.receipt_payload["failed_tool_calls"], ["tool"])
-                else:
-                    expected = {"toolCallId": "tool"} if behavior == "permission" else {"method": behavior}
-                    self.assertEqual(turn.receipt_payload["permission_denials"], [expected])
+                expected = {"toolCallId": "tool"} if behavior == "permission" else {"method": behavior}
+                self.assertEqual(turn.receipt_payload["permission_denials"], [expected])
+
+    def test_recovered_tool_failure_settles_succeeded(self):
+        turn = self.send("tool-failure")
+        self.assertEqual(turn.wait(5), "succeeded")
+        events = [e["data"] for e in turn.read(timeout=1)]
+        self.assertEqual(events[-1]["kind"], "done")
+        self.assertEqual(turn.receipt_payload["failed_tool_calls"], ["tool"])
+        self.assertEqual(turn.receipt_payload["permission_denials"], [])
+        self.assertTrue(any(e.get("kind") == "tool_result" and e["payload"]["status"] == "failed"
+                            for e in events))
+
+    def test_late_tool_failure_settles_failed(self):
+        turn = self.send("late-tool-failure")
+        self.assertEqual(turn.wait(5), "failed")
+        terminal = list(turn.read(timeout=1))[-1]["data"]
+        self.assertEqual(terminal["kind"], "error")
+        self.assertEqual(terminal["payload"]["code"], "tool_execution_failed")
+        self.assertEqual(terminal["payload"]["failed_tool_calls"], ["tool"])
+        self.assertEqual(terminal["payload"]["permission_denials"], [])
 
     def test_usage_separates_receipt_tokens_from_late_context(self):
         for behavior, tokens in (("", (None, None)), ("tokens", (9, 2))):

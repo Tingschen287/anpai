@@ -258,7 +258,8 @@ final class ConversationModel {
     /// read carries the same mid. The phase is the single record of where that message is.
     struct Echo: Identifiable, Equatable {
         enum Phase: Hashable { case sending, sent, failed, sendUnconfirmed }
-        let id: String, botID: String, sessionID: String
+        let id: String, botID: String
+        var sessionID: String
         let text: String
         var phase: Phase
         var failure: String? = nil
@@ -313,6 +314,7 @@ final class ConversationModel {
     private struct PendingStart {
         let body: AnpaiAPI.SessionInput, key: String
         let conversationKey: DraftKey, originSessionID: String?
+        let replacesEmptySession: Bool
     }
     struct TurnKey: Hashable {
         let sessionID: String, turnID: String
@@ -358,8 +360,11 @@ final class ConversationModel {
     }
     private func conversationSessions(_ id: String) -> [AnpaiAPI.Session] {
         guard let selected = sessions.first(where: { $0.id == id }) else { return [] }
+        guard let nativeID = selected.cli_session_id, !nativeID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return [selected]
+        }
         return sessions.filter {
-            $0.id == id || (selected.cli_session_id != nil && $0.cli_session_id == selected.cli_session_id
+            $0.id == id || ($0.cli_session_id == nativeID
                            && $0.cli == selected.cli && $0.bot_id == selected.bot_id)
         }
     }
@@ -407,7 +412,7 @@ final class ConversationModel {
             if notice.category == .send && currentEchoes.contains(where: { $0.phase == .failed || $0.phase == .sendUnconfirmed }) {
                 return stream
             }
-            if notice.category == .resume && chatBanner != .interrupted { return nil }
+            if notice.category == .resume && visibleChatBanner != .interrupted { return nil }
             return notice.text
         }
         return stream
@@ -1109,6 +1114,7 @@ final class ConversationModel {
     var startTitle: String? {
         guard canStartNewSession, !retryStartAvailable, !retryResumeAvailable, !retrySendAvailable,
               !retryInterruptAvailable, !retryInboxResumeAvailable else { return nil }
+        if isUnresumableEmptyInterruptedSession { return isReadOnly ? nil : "开始新对话" }
         return selectedSession == nil ? "开始对话" : "新开对话"
     }
     var canStartNewSession: Bool {
@@ -1125,10 +1131,42 @@ final class ConversationModel {
         return streamGaps.filter { ids.contains($0.sessionID) }
     }
     var activeTurn: Turn? { currentTurns.last { $0.sessionID == selectedSessionID && ["running", "cancel_pending", "unknown"].contains($0.state) } }
+    private var isEmptyHumanSession: Bool {
+        guard let session = selectedSession, session.bot_id == selectedBotID, session.origin == "human",
+              historyRead == .ready, currentStreamGaps.isEmpty,
+              calibrationPending[session.id] == nil, calibrationPending[nil] == nil,
+              session.cli_session_id?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true,
+              session.interrupted_turn == nil, currentTurns.isEmpty, history.isEmpty, unreadableMessages == 0,
+              pendingSends[session.id] == nil, journal[session.id] == nil else { return false }
+        // Rejected sends are local echoes. A sent or unconfirmed echo still belongs to this session.
+        return currentEchoes.allSatisfy { $0.phase == .failed }
+    }
+    var isUnresumableEmptyInterruptedSession: Bool {
+        selectedSession?.state == "unknown" && isEmptyHumanSession
+    }
+    var isOutdatedEmptySession: Bool {
+        guard let session = selectedSession, let bot = selectedBot, session.bot_id == bot.id,
+              session.bot_version < bot.version, ["idle", "unknown", "ended"].contains(session.state),
+              !selectedSupervisorIsArchived, !isReadOnly else { return false }
+        return isEmptyHumanSession
+    }
+    private var shouldReplaceEmptySession: Bool {
+        isUnresumableEmptyInterruptedSession || isOutdatedEmptySession
+    }
+    var visibleChatBanner: ChatBanner? {
+        let banner = chatBanner
+        guard banner == .interrupted, isUnresumableEmptyInterruptedSession else { return banner }
+        if leaseStatus != nil { return .lease }
+        if canResumeInbox || inboxChecking || (inboxFeedback != nil && inboxRecoveryConfirmation == nil) { return .inbox }
+        return nil
+    }
     var canSend: Bool {
-        pictureBlock == nil && connection == .connected && selectedSession?.state == "idle" && !busy && !isReadOnly
-            && !selectedSupervisorIsArchived && activeTurn == nil
+        pictureBlock == nil && canRetryEcho
+    }
+    var canRetryEcho: Bool {
+        connection == .connected && !busy && canType && activeTurn == nil
             && selectedSessionID.flatMap({ pendingSends[$0] }) == nil
+            && (selectedSession?.state == "idle" || isUnresumableEmptyInterruptedSession)
     }
     /// Echoes of the selected conversation that its history does not carry yet.
     var currentEchoes: [Echo] {
@@ -1660,6 +1698,14 @@ final class ConversationModel {
             bots[index] = bot
         } else { bots.append(bot) }
         work.bots = bots
+        guard selectedBotID == bot.id, canUpgradeEmptySession, let sessionID = selectedSessionID else { return }
+        Task { [weak self] in
+            guard let self, self.selectedSessionID == sessionID, self.canUpgradeEmptySession else { return }
+            await self.startSession(forceNew: true)
+        }
+    }
+    private var canUpgradeEmptySession: Bool {
+        connection == .connected && !busy && !retryStartAvailable && currentImports == 0 && isOutdatedEmptySession
     }
     var activeSupervisors: [AnpaiAPI.Bot] {
         bots.filter { BotAvatarStyle.supervisorTypes.contains($0.type) && !archivedSupervisors.isArchived($0.id) }
@@ -1757,40 +1803,66 @@ final class ConversationModel {
         let replies = history.dropFirst(start + 1).prefix { $0.isReply }.map(\.text).joined()
         return replies == turn.text
     }
-    func startSession(forceNew: Bool = false) async {
-        guard !busy, connection == .connected else { return }
+    @discardableResult
+    func startSession(forceNew: Bool = false) async -> AnpaiAPI.Session? {
+        guard !busy, connection == .connected, let key = selectedDraftKey else { return nil }
+        let existing = pendingStarts[key]
+        let allowed = forceNew
+            ? (!selectedSupervisorIsArchived && !isReadOnly && activeTurn == nil
+               && !retryResumeAvailable && !retrySendAvailable && !retryInterruptAvailable && !retryInboxResumeAvailable)
+            : (startTitle != nil)
+        let replacesEmptySession = existing?.replacesEmptySession ?? shouldReplaceEmptySession
+        guard !replacesEmptySession || (shouldReplaceEmptySession && !isReadOnly && !selectedSupervisorIsArchived && currentImports == 0)
+        else { return nil }
+        guard existing != nil || allowed, beginBusy(key) else { return nil }
+        defer { endBusy(key) }
+
         let pending: PendingStart
-        if let key = selectedDraftKey, let existing = pendingStarts[key] {
+        if let existing {
             pending = existing
         } else {
-            let allowed = forceNew
-                ? (selectedBot != nil && !selectedSupervisorIsArchived && !isReadOnly && activeTurn == nil
-                   && !retryStartAvailable && !retryResumeAvailable && !retrySendAvailable
-                   && !retryInterruptAvailable && !retryInboxResumeAvailable)
-                : (startTitle != nil)
-            guard allowed, let bot = selectedBot, let key = selectedDraftKey else { return }
+            guard let bot = selectedBot else { return nil }
             pending = PendingStart(body: .init(bot_id: bot.id, workdir: bot.studio), key: UUID().uuidString,
-                                   conversationKey: key, originSessionID: selectedSessionID)
-            pendingStarts[key] = pending
+                                   conversationKey: key, originSessionID: key.sessionID,
+                                   replacesEmptySession: replacesEmptySession)
         }
-        guard beginBusy(pending.conversationKey) else { return }
-        defer { endBusy(pending.conversationKey) }
+        pendingStarts[key] = pending
         do {
             let session = try await client.write(["v1", "sessions"], body: pending.body, key: pending.key, as: AnpaiAPI.Session.self)
             completeStart(pending, session: session)
+            return session
         } catch let error as APIClientError {
             if rejected(error) {
                 pendingStarts.removeValue(forKey: pending.conversationKey)
                 setNotice("开不了新对话：服务拒绝了这次请求", category: .start, for: pending.conversationKey)
             } else { await reconcileUnknownStart(pending) }
         } catch { await reconcileUnknownStart(pending) }
+        return nil
     }
     private func completeStart(_ pending: PendingStart, session: AnpaiAPI.Session) {
         guard pendingStarts[pending.conversationKey]?.key == pending.key, session.bot_id == pending.body.bot_id,
               session.workdir == pending.body.workdir else { return }
         pendingStarts.removeValue(forKey: pending.conversationKey); upsert(session)
-        if selectedBotID == session.bot_id && selectedSessionID == pending.originSessionID { selectSession(session.id) }
         setNotice(nil, category: .start, for: pending.conversationKey)
+        if selectedBotID == session.bot_id && selectedSessionID == pending.originSessionID {
+            if pending.replacesEmptySession {
+                guard shouldReplaceEmptySession, !isReadOnly, !selectedSupervisorIsArchived, currentImports == 0 else { return }
+                moveEmptySessionInput(from: pending.conversationKey, to: session.id)
+            }
+            selectSession(session.id)
+        } else if pending.replacesEmptySession, selectedBotID != session.bot_id,
+                  rememberedSessions[session.bot_id] == nil || rememberedSessions[session.bot_id] == pending.originSessionID {
+            rememberSession(session.id, for: session.bot_id)
+        }
+    }
+    private func moveEmptySessionInput(from oldKey: DraftKey, to sessionID: String) {
+        if let draft = drafts.removeValue(forKey: oldKey) {
+            drafts[DraftKey(botID: oldKey.botID, sessionID: sessionID)] = draft
+        }
+        for index in echoes.indices where echoes[index].sessionID == oldKey.sessionID && echoes[index].phase == .failed {
+            echoes[index].sessionID = sessionID
+        }
+        setNotice(nil, category: .send, for: oldKey)
     }
     private func reconcileUnknownStart(_ pending: PendingStart) async {
         _ = try? await readAllPages(["v1", "sessions"], as: AnpaiAPI.Session.self)
@@ -2039,7 +2111,7 @@ final class ConversationModel {
     }
     func savedBot(_ bot: AnpaiAPI.Bot) {
         botChanged(bot)
-        selectBot(bot.id)
+        if selectedBotID != bot.id { selectBot(bot.id) }
     }
     private func expiry(_ view: AnpaiAPI.LeaseView) -> Date {
         guard let value = view.expires_at else { return .distantPast }
@@ -2131,9 +2203,11 @@ final class ConversationModel {
             _ = await executeBuiltinSlashCommand(builtin)
             return
         }
-        guard canSend, let session = selectedSession, let key = selectedDraftKey else { return }
+        guard canSend, let key = selectedDraftKey else { return }
         let captured = drafts[key] ?? DraftState()
         guard !captured.pictures.isEmpty || !captured.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard await prepareSessionForSend(), let session = selectedSession, let key = selectedDraftKey,
+              captured.version == draftVersion else { return }
         if !captured.pictures.isEmpty {
             // A completed turn may have changed the connector's launch mode since the paste.
             let editor = editorID
@@ -2147,13 +2221,20 @@ final class ConversationModel {
         slashSelectedIndex = 0
         await submitNew(outgoingText, to: session, pictures: captured.pictures, clearedVersion: captured.version + 1)
     }
+    private func prepareSessionForSend() async -> Bool {
+        guard shouldReplaceEmptySession else { return true }
+        guard let session = await startSession(forceNew: true) else { return false }
+        return selectedSessionID == session.id && selectedSession?.state == "idle" && !shouldReplaceEmptySession
+            && connection == .connected && !busy && canType && activeTurn == nil && !retrySendAvailable
+    }
     /// Sends a message that was not delivered again, as a new request with a new identity.
     func retryEcho(_ mid: String) async {
-        guard let echo = currentEchoes.first(where: { $0.id == mid }), echo.phase == .failed,
-              canSend, let session = selectedSession else { return }
+        guard currentEchoes.contains(where: { $0.id == mid && $0.phase == .failed }), canRetryEcho,
+              await prepareSessionForSend(), let session = selectedSession,
+              let echo = currentEchoes.first(where: { $0.id == mid && $0.phase == .failed }) else { return }
         let pictures = originals[mid] ?? []
         if !pictures.isEmpty {
-            guard await canRetryPictures(pictures, session: session.id), canSend,
+            guard await canRetryPictures(pictures, session: session.id), canRetryEcho,
                   currentEchoes.contains(where: { $0.id == mid && $0.phase == .failed }) else { return }
         }
         echoes.removeAll { $0.id == mid }
@@ -2248,6 +2329,11 @@ final class ConversationModel {
     }
 
     func retrySend(_ mid: String? = nil) async {
+        let retryLatestFailedEcho = mid == nil && shouldReplaceEmptySession
+        if let failed = currentEchoes.last(where: { $0.phase == .failed && (mid == $0.id || retryLatestFailedEcho) }) {
+            await retryEcho(failed.id)
+            return
+        }
         guard !busy, let id = selectedSessionID, let pending = pendingSends[id],
               mid == nil || pending.input.mid == mid, beginBusy(pending.draftKey) else { return }
         if pending.input.images != nil {
@@ -2911,6 +2997,10 @@ final class ConversationModel {
     }
     func waitForWorkerRuns() async { await workerRunReads.wait() }
     func resume() async {
+        if isUnresumableEmptyInterruptedSession {
+            await startSession(forceNew: true)
+            return
+        }
         guard let session = selectedSession, let conversationKey = selectedDraftKey,
               session.state == "unknown", !busy, pendingResumes[session.id] == nil, beginBusy(conversationKey) else { return }
         defer { endBusy(conversationKey) }

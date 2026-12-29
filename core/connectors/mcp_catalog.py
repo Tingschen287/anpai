@@ -320,26 +320,30 @@ def _scan_claude(home: Path) -> dict[str, str]:
 
 
 def _scan_antigravity(home: Path) -> dict[str, str]:
-    mcp_dir = home / '.gemini' / 'antigravity-cli' / 'mcp'
-    try:
-        info = mcp_dir.lstat()
-    except OSError:
-        return {}
-    if not stat.S_ISDIR(info.st_mode):
-        return {}
+    gemini = home / '.gemini'
+    mcp_dir = gemini / 'antigravity-cli' / 'mcp'
     found: dict[str, str] = {}
     try:
-        with os.scandir(mcp_dir) as entries:
-            for entry in entries:
-                try:
-                    if not entry.is_dir(follow_symlinks=False):
+        if stat.S_ISDIR(mcp_dir.lstat().st_mode):
+            with os.scandir(mcp_dir) as entries:
+                for entry in entries:
+                    try:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
                         continue
-                except OSError:
-                    continue
-                if is_valid_mcp_name(entry.name):
-                    found[entry.name] = 'unknown'
+                    if is_valid_mcp_name(entry.name):
+                        found[entry.name] = 'unknown'
     except OSError:
-        return {}
+        found.clear()
+
+    data = _read_safe_file(gemini / 'config' / 'mcp_config.json')
+    if data is not None:
+        try:
+            # Directory entries only carry 'unknown', so JSON can upgrade them.
+            found.update(_parse_jsonc_root(data, section_key='mcpServers', mode='claude'))
+        except (ValueError, IndexError, RecursionError):
+            pass
     return found
 
 

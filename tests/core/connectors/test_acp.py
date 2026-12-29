@@ -141,6 +141,11 @@ for line in sys.stdin:
             finish()
             update("tool_call_update", toolCallId="tool-1", status="failed", rawOutput="denied")
             continue
+        if mode == "recovered_tool_failure":
+            update("tool_call_update", toolCallId="tool-1", status="failed")
+            text("Recovered answer")
+            finish()
+            continue
         update("tool_call_update", toolCallId="tool-1", status="completed", rawOutput="ok")
         update("usage_update", used=161, size=1048576)
         finish(current.get("stop", "end_turn"))
@@ -463,6 +468,18 @@ class ACPTests(unittest.TestCase):
         events, _ = self.output(turn)
         self.assertEqual(turn.state, "failed")
         self.assertEqual(events[-1]["data"]["payload"]["failed_tool_calls"], ["tool-1"])
+
+    def test_end_turn_after_recovered_tool_failure_succeeds(self):
+        turn = self.send(mode="recovered_tool_failure")
+        events, _ = self.output(turn)
+        terminal = events[-1]["data"]
+        self.assertEqual(turn.state, "succeeded")
+        self.assertEqual(terminal["kind"], "done")
+        self.assertNotIn("code", terminal["payload"])
+        self.assertEqual(terminal["payload"]["permission_denials"], [])
+        self.assertEqual(terminal["payload"]["failed_tool_calls"], ["tool-1"])
+        self.assertTrue(any(e["data"].get("kind") == "tool_result" and
+                            e["data"]["payload"]["status"] == "failed" for e in events))
 
     def test_a21_cancel_receipt_has_stop_evidence_after_draining(self):
         turn = self.send(mode="cancel")
