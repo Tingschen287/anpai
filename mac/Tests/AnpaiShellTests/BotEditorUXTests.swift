@@ -33,7 +33,7 @@ private func uxModel(_ id: String, source: String = "configured", efforts: [Stri
 
 private func uxBot(cli: String, model: String, effort: String, type: String = "supervisor",
                    trust: String = "owner", allowedMCPs: [String]? = nil,
-                   allowSlashCommands: Bool? = nil) throws -> AnpaiAPI.Bot {
+                   allowSlashCommands: Bool? = nil, workspace: String? = nil) throws -> AnpaiAPI.Bot {
     var raw: [String: Any] = [
         "id": "bot-ux-1",
         "name": "研发主管",
@@ -49,6 +49,7 @@ private func uxBot(cli: String, model: String, effort: String, type: String = "s
     ]
     if let allowedMCPs { raw["allowed_mcps"] = allowedMCPs }
     if let allowSlashCommands { raw["allow_slash_commands"] = allowSlashCommands }
+    if let workspace { raw["workspace"] = workspace }
     return try JSONDecoder().decode(AnpaiAPI.Bot.self, from: JSONSerialization.data(withJSONObject: raw))
 }
 
@@ -452,6 +453,32 @@ struct BotEditorUXTests {
             AnpaiAPI.LocalMCPItem(name: "onepage", sources: ["opencode"], transport: "http"),
         ])
         #expect(await transport.requestedPaths.contains("/v1/mcps"))
+    }
+
+    @Test func savingAnEditedBotPreservesItsRegisteredWorkspace() async throws {
+        let transport = BotEditorUXTransport()
+        let (client, token) = try makeUXClient(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+
+        for workspace in [Optional("ai/项目 目录"), nil] {
+            let bot = try uxBot(cli: "claude-code", model: "sonnet", effort: "high", workspace: workspace)
+            #expect(bot.workspace == workspace)
+            let editor = BotEditorModel(client: client, bot: bot)
+            editor.name = "新岗位名"
+            editor.toggleAllowedMCP("mail")
+
+            let saved = try #require(await editor.save())
+            #expect(saved.workspace == workspace)
+            let body = try #require(await transport.lastWriteData)
+            let json = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            #expect(json["name"] as? String == "新岗位名")
+            #expect(json["allowed_mcps"] as? [String] == ["mail"])
+            if let workspace {
+                #expect(json["workspace"] as? String == workspace)
+            } else {
+                #expect(json["workspace"] == nil)
+            }
+        }
     }
 
     // 7. 权限与工具区仅对 owner 主管可见、支持脏检查/历史未检出项/保存排序去重/切员工隐藏且不发白名单

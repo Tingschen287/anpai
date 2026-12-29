@@ -948,7 +948,8 @@ final class BotEditorModel {
                                          mode: original?.mode ?? (role == "supervisor" ? "resident" : "oneshot"), executors: values,
                                          studio: directory, brief: Self.trimmed(brief),
                                          listen: original?.listen ?? .init(version: 1, rules: []), trust: trust,
-                                         allowed_mcps: policyMCPs, allow_slash_commands: policySlash)
+                                         allowed_mcps: policyMCPs, allow_slash_commands: policySlash,
+                                         workspace: original?.workspace)
             pending = Pending(input: input, key: UUID().uuidString, botID: original?.id, version: original?.version)
         }
         guard let request = pending else { return nil }

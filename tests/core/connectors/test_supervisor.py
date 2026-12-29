@@ -16,6 +16,10 @@ class ConnectorSupervisorTests(unittest.TestCase):
         self.assertEqual(configured['capabilities'].keys(), MAX_OPERATIONS.keys())
         self.assertEqual(configured['tools']['status'], 'get_status')
         self.assertEqual(configured['tools']['task_close'], 'patch_tasks_id')
+        self.assertEqual(configured['tools']['read_file'], 'workspace_read_file')
+        self.assertEqual(configured['tools']['list_dir'], 'workspace_list_dir')
+        self.assertEqual(configured['capabilities']['workspace_read'],
+                         {'workspace_read_file', 'workspace_list_dir'})
 
     def test_configuration_cannot_enable_an_execution_operation(self):
         config = ('{"version":1,"capabilities":{"task":["post_v1_content"]},'

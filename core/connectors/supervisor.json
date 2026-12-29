@@ -5,6 +5,7 @@
     "decision": ["post_decisions"],
     "task": ["post_tasks", "patch_tasks_id"],
     "dispatch": ["post_task_dispatch", "post_runs"],
+    "workspace_read": ["workspace_read_file", "workspace_list_dir"],
     "ledger_read_once": [
       "get_status", "get_decisions", "get_tasks", "get_tasks_id", "get_runs_id",
       "get_v1_tasks_id_runs", "get_task_projection", "get_task_dispatch_blocks", "get_inbox_items"
@@ -15,7 +16,9 @@
     "ask": "post_decisions",
     "task": "post_tasks",
     "task_close": "patch_tasks_id",
-    "dispatch": "post_task_dispatch"
+    "dispatch": "post_task_dispatch",
+    "read_file": "workspace_read_file",
+    "list_dir": "workspace_list_dir"
   },
   "connectors": {
     "claude-code": {
@@ -39,7 +42,7 @@
       "mapping": {
         "current": "build 模式默认拒绝全部工具，仅挂载本地 anpai MCP",
         "required": ["ISOLATION_ENV", "OPENCODE_CONFIG_CONTENT", "session/new mcpServers", "session/load mcpServers"],
-        "proof": "debug config 排除插件、附加指令和同名 MCP，覆盖禁用全部用户 MCP。debug agents 核验 build 最后一条 deny * 后只放行五个指定的 anpai 工具。",
+        "proof": "debug config 排除插件、附加指令和同名 MCP。debug agents 核验 build 最后一条 deny * 后的主管工具白名单，工作区只读工具仅在符合条件的 owner 人工主管会话开放。",
         "session_adapter": "acp.py"
       }
     },

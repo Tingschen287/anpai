@@ -3,6 +3,9 @@ import json
 from functools import lru_cache
 from pathlib import Path
 
+WORKSPACE_READ_TOOLS = {'read_file': 'workspace_read_file', 'list_dir': 'workspace_list_dir'}
+WORKSPACE_READ_OPERATIONS = frozenset(WORKSPACE_READ_TOOLS.values())
+WORKSPACE_READ_ENV = 'ANPAI_SUPERVISOR_WORKSPACE_READ'
 
 # Config can narrow these service capabilities, including through an adapter's
 # proven subset. It cannot register a new operation or certify a native adapter.
@@ -11,12 +14,14 @@ MAX_OPERATIONS = {
     'decision': frozenset({'post_decisions'}),
     'task': frozenset({'post_tasks', 'patch_tasks_id'}),
     'dispatch': frozenset({'post_task_dispatch', 'post_runs'}),
+    'workspace_read': WORKSPACE_READ_OPERATIONS,
     'ledger_read_once': frozenset({
         'get_status', 'get_decisions', 'get_tasks', 'get_tasks_id', 'get_runs_id',
         'get_v1_tasks_id_runs', 'get_task_projection', 'get_task_dispatch_blocks', 'get_inbox_items',
     }),
 }
-TOOL_OPERATIONS = frozenset({'get_status', 'post_decisions', 'post_tasks', 'patch_tasks_id', 'post_task_dispatch'})
+TOOL_OPERATIONS = (frozenset({'get_status', 'post_decisions', 'post_tasks', 'patch_tasks_id', 'post_task_dispatch'})
+                   | WORKSPACE_READ_OPERATIONS)
 
 
 @lru_cache(maxsize=1)

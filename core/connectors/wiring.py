@@ -19,6 +19,7 @@ from .grok import GrokConnector, GrokLeaseGate
 from .image_input import ImageInput, recover_copies
 from .policy import account_home
 from .service import CLIProbe, ClaudeCode, start_pump, workspace_directory
+from .supervisor import WORKSPACE_READ_ENV
 
 
 OPENCODE_EFFORTS = frozenset({'low', 'medium', 'high', 'default'})
@@ -59,15 +60,16 @@ class NativeCLI(Connector):
     def unavailable_reason(self):
         return self.probe.check()[1]
 
-    def _supervisor_launch(self, *, fresh=False, allowed_mcps=(), allow_slash_commands=False):
+    def _supervisor_launch(self, *, fresh=False, allowed_mcps=(), allow_slash_commands=False, workspace_read=False):
         command, reason, _ = self.probe.launch_info()
         if reason:
             return None, reason
-        if allowed_mcps or allow_slash_commands:
+        if allowed_mcps or allow_slash_commands or workspace_read:
             return self.supervisor_probe.check(
                 command, fresh=fresh,
                 allowed_mcps=allowed_mcps,
                 allow_slash_commands=allow_slash_commands,
+                workspace_read=workspace_read,
             )
         return self.supervisor_probe.check(command, fresh=fresh)
 
@@ -179,10 +181,13 @@ class NativeCLI(Connector):
         with gate.lock, ExitStack() as pending:
             options = {}
             if session.restricted:
+                callback = turn.environment()
+                workspace_read = callback.get(WORKSPACE_READ_ENV) == '1'
                 plan, reason = self._supervisor_launch(
                     fresh=True,
                     allowed_mcps=session.allowed_mcps,
                     allow_slash_commands=session.allow_slash_commands,
+                    workspace_read=workspace_read,
                 )
                 if plan is None or reason:
                     return turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED',
@@ -190,7 +195,7 @@ class NativeCLI(Connector):
                 pending.callback(plan.env.cleanup)
                 # Keep the callback off the long-lived Session and the outer process.
                 try:
-                    options['mcp_servers'] = supervisor_mcp_servers(turn.environment())
+                    options['mcp_servers'] = supervisor_mcp_servers(callback, workspace_read=workspace_read)
                 except ValueError:
                     return turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED', 'cli': self.cli,
                                                   'reason': 'OpenCode 主管回调凭据不完整。'})

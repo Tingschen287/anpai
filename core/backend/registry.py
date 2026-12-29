@@ -11,6 +11,7 @@ from unicodedata import category
 
 from core.api.events import APIError
 from core.api.service import SPEC, operation_paths
+from core.connectors.supervisor import WORKSPACE_READ_ENV, WORKSPACE_READ_TOOLS
 from core.identity import ProofError, SessionIdentities
 from core.gate.supervisor import SupervisorGate, SupervisorRoleChanged
 from core.store import StoreError
@@ -239,13 +240,19 @@ class Backend:
 
     def environment(self, session_id):
         """Variables for a CLI child to authenticate as its own session."""
-        if self.store.get_session(session_id)['origin'] == 'event':
+        from . import workspace_read
+
+        session = self.store.get_session(session_id)
+        if session['origin'] == 'event':
             return {}
         token = self.identities.token(session_id)
         if not token:
             return {}
         callback = dict(self.callback, ANPAI_SESSION=token, ANPAI_SESSION_AUTH='1')
         callback.pop('ANPAI_TOKEN_FILE', None)
+        callback.pop(WORKSPACE_READ_ENV, None)
+        if workspace_read.available(self, session):
+            callback[WORKSPACE_READ_ENV] = '1'
         return callback
 
     def handle(self, operation_id, params, query, body, headers, *, session_callback=False):
@@ -262,6 +269,17 @@ class Backend:
                 raise APIError(400, 'INVALID_REQUEST')
             typed_status = False
             if operation_id == 'post_supervisor_tool':
+                from . import workspace_read
+
+                name = body.get('tool') if isinstance(body, dict) else None
+                if isinstance(name, str) and name in WORKSPACE_READ_TOOLS:
+                    with workspace_read.authorized_root(self, session) as jail:
+                        operation, _, tool_input, _ = self._supervisor_tool(body, headers)
+                        if operation != WORKSPACE_READ_TOOLS[name]:
+                            raise APIError(403, 'FORBIDDEN')
+                        self.supervisor_gate.authorize_request(session, operation, headers,
+                                                               session_callback=session_callback)
+                        return workspace_read.invoke(self, session, operation, tool_input, jail)
                 if session is None or not self.supervisor_gate.applies(session, require_matching_role=True):
                     raise APIError(403, 'FORBIDDEN')
                 operation_id, params, body, headers = self._supervisor_tool(body, headers)

@@ -17,12 +17,14 @@ import threading
 import time
 
 from ._environment import child_environment
-from ._supervisor_tools import COMMANDS
+from ._supervisor_tools import COMMANDS, WORKSPACE_READ_ARG
 from .mcp_catalog import MAX_FILE_BYTES, _read_safe_file, is_valid_mcp_name
 from .policy import check_managed_settings, managed_settings_locations, read_managed_files
+from .supervisor import WORKSPACE_READ_TOOLS
 
 SUPERVISOR_TOOLS = ()
-SUPERVISOR_ALLOWED = tuple(f'mcp__anpai__{name}' for name in COMMANDS)
+SUPERVISOR_ALLOWED = tuple(f'mcp__anpai__{name}' for name in COMMANDS if name not in WORKSPACE_READ_TOOLS)
+WORKSPACE_ALLOWED = tuple(f'mcp__anpai__{name}' for name in WORKSPACE_READ_TOOLS)
 TOOL_SERVER = Path(__file__).with_name('_supervisor_tools.py').resolve()
 _ANPAI_MCP_SERVER = {
     'type': 'stdio', 'command': sys.executable, 'args': ['-I', '-B', str(TOOL_SERVER)], 'alwaysLoad': True,
@@ -50,14 +52,29 @@ SUPERVISOR_SWITCHES = (
 )
 REQUIRED_SWITCHES = frozenset(switch for switch, _, _ in SUPERVISOR_SWITCHES)
 # What a proven launch gives the service gate to narrow per request.
-SUPERVISOR_CAPABILITIES = frozenset({'conversation', 'decision', 'task', 'dispatch', 'ledger_read_once'})
+SUPERVISOR_CAPABILITIES = frozenset({'conversation', 'decision', 'task', 'dispatch', 'ledger_read_once',
+                                     'workspace_read'})
 _OPTION = re.compile(r'^  (?! )')
 
 
-def supervisor_arguments():
+def supervisor_allowed(workspace_read=False):
+    return (*SUPERVISOR_ALLOWED, *WORKSPACE_ALLOWED) if workspace_read else SUPERVISOR_ALLOWED
+
+
+def _anpai_mcp_server(workspace_read):
+    if workspace_read:
+        return {**_ANPAI_MCP_SERVER, 'args': [*_ANPAI_MCP_SERVER['args'], WORKSPACE_READ_ARG]}
+    return _ANPAI_MCP_SERVER
+
+
+def supervisor_arguments(*, workspace_read=False):
     """The launch arguments in order; a variadic switch is always followed by another switch."""
     argv = []
     for switch, value, _ in SUPERVISOR_SWITCHES:
+        if switch == '--allowedTools':
+            value = ','.join(supervisor_allowed(workspace_read))
+        elif switch == '--mcp-config' and workspace_read:
+            value = json.dumps({'mcpServers': {'anpai': _anpai_mcp_server(True)}}, separators=(',', ':'))
         argv.append(switch)
         if value is not None:
             argv.append(value)
@@ -106,7 +123,8 @@ def _load_claude_allowed_servers(claude_config_path, allowed_names):
     return matched
 
 
-def owner_supervisor_launch_args(allowed_mcps=(), allow_slash_commands=False, claude_config_path=None):
+def owner_supervisor_launch_args(allowed_mcps=(), allow_slash_commands=False, claude_config_path=None,
+                                 *, workspace_read=False):
     """Build restricted launch args for an owner human supervisor with optional MCP whitelist / slash commands.
 
     Returns `(argv_list, cleanup_callable)`. Never mutates `~/.claude.json`; when whitelisted MCP
@@ -117,13 +135,13 @@ def owner_supervisor_launch_args(allowed_mcps=(), allow_slash_commands=False, cl
         raise ValueError('allow_slash_commands must be a boolean')
     normalized = _normalize_allowed_mcps(allowed_mcps)
     if not normalized and not allow_slash_commands:
-        return supervisor_arguments(), _noop_cleanup
+        return supervisor_arguments(workspace_read=workspace_read), _noop_cleanup
 
     matched = _load_claude_allowed_servers(claude_config_path, normalized) if normalized else {}
     temp_path = None
     cleanup = _noop_cleanup
     if matched:
-        merged = {'mcpServers': {'anpai': dict(_ANPAI_MCP_SERVER), **matched}}
+        merged = {'mcpServers': {'anpai': _anpai_mcp_server(workspace_read), **matched}}
         payload = json.dumps(merged, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
         fd, raw_path = tempfile.mkstemp(prefix='anpai-mcp-', suffix='.json')
         temp_path = Path(raw_path)
@@ -155,19 +173,14 @@ def owner_supervisor_launch_args(allowed_mcps=(), allow_slash_commands=False, cl
         cleanup = _cleanup
 
     matched_names = tuple(sorted(matched))
-    allowed_tools = (*SUPERVISOR_ALLOWED, *(f'mcp__{name}__*' for name in matched_names))
-    argv = []
-    for switch, value, _ in SUPERVISOR_SWITCHES:
-        if switch == '--disable-slash-commands' and allow_slash_commands:
-            continue
-        if switch == '--allowedTools':
-            argv.extend((switch, ','.join(allowed_tools)))
-        elif switch == '--mcp-config' and temp_path is not None:
-            argv.extend((switch, str(temp_path)))
-        else:
-            argv.append(switch)
-            if value is not None:
-                argv.append(value)
+    argv = supervisor_arguments(workspace_read=workspace_read)
+    if matched_names:
+        allowed_tools = (*supervisor_allowed(workspace_read), *(f'mcp__{name}__*' for name in matched_names))
+        argv[argv.index('--allowedTools') + 1] = ','.join(allowed_tools)
+    if temp_path is not None:
+        argv[argv.index('--mcp-config') + 1] = str(temp_path)
+    if allow_slash_commands:
+        argv.remove('--disable-slash-commands')
     return argv, cleanup
 
 

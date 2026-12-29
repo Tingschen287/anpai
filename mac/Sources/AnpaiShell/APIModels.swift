@@ -52,10 +52,12 @@ public enum AnpaiAPI {
         public var trust: String
         public var allowed_mcps: [String]?
         public var allow_slash_commands: Bool?
+        public var workspace: String? = nil
 
         public init(name: String, avatar: String, type: String, mode: String, executors: [Executor],
                     studio: String, brief: String, listen: ListenRules, trust: String,
-                    allowed_mcps: [String]? = nil, allow_slash_commands: Bool? = nil) {
+                    allowed_mcps: [String]? = nil, allow_slash_commands: Bool? = nil,
+                    workspace: String? = nil) {
             self.name = name
             self.avatar = avatar
             self.type = type
@@ -67,11 +69,12 @@ public enum AnpaiAPI {
             self.trust = trust
             self.allowed_mcps = allowed_mcps
             self.allow_slash_commands = allow_slash_commands
+            self.workspace = workspace
         }
 
         private enum CodingKeys: String, CodingKey {
             case name, avatar, type, mode, executors, studio, brief, listen, trust
-            case allowed_mcps, allow_slash_commands
+            case allowed_mcps, allow_slash_commands, workspace
         }
 
         public func encode(to encoder: any Encoder) throws {
@@ -85,6 +88,7 @@ public enum AnpaiAPI {
             try c.encode(brief, forKey: .brief)
             try c.encode(listen, forKey: .listen)
             try c.encode(trust, forKey: .trust)
+            try c.encodeIfPresent(workspace, forKey: .workspace)
             // Non-owner roles must never send non-empty allowed_mcps or allow_slash_commands: true.
             if trust == "owner" {
                 if let mcps = allowed_mcps, !mcps.isEmpty {
@@ -110,6 +114,7 @@ public enum AnpaiAPI {
         public var allow_slash_commands: Bool?
         public var id: String
         public var version: Int
+        public var workspace: String? = nil
     }
     public struct LocalMCPItem: Codable, Sendable, Equatable, Identifiable {
         public var name: String

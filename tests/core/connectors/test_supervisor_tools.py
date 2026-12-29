@@ -15,9 +15,12 @@ TASK = {'title': '补全主管工具 schema', 'owner_bot': BOT, 'change': True}
 
 
 class SupervisorToolSchemaTests(unittest.TestCase):
-    def test_list_offers_exactly_the_six_whitelisted_tools(self):
-        listed = tools.reply({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'})
+    def test_list_offers_exactly_eight_tools_for_a_workspace_enabled_launch(self):
+        request = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'}
+        listed = tools.reply(request, workspace_read=True)
         self.assertEqual([tool['name'] for tool in listed['result']['tools']],
+                         ['status', 'ask', 'task', 'task_close', 'dispatch', 'run', 'read_file', 'list_dir'])
+        self.assertEqual([tool['name'] for tool in tools.reply(request)['result']['tools']],
                          ['status', 'ask', 'task', 'task_close', 'dispatch', 'run'])
         for tool in listed['result']['tools']:
             schema = tool['inputSchema']
@@ -201,10 +204,22 @@ class SupervisorToolCallTests(unittest.TestCase):
     def test_no_request_leaves_the_adapter_for_a_refused_call(self):
         with patch.object(tools, 'exchange') as exchange:
             for name, arguments in (('task', {'input': {**TASK, 'change': '合并'}}), ('status', {'input': {}}),
-                                    ('wait', {})):
+                                    ('wait', {}), ('read_file', {'input': {'path': 'notes.md'}}),
+                                    ('list_dir', {'input': {}})):
                 with self.subTest(name=name), self.assertRaises(CliError):
                     tools.call_tool(name, arguments)
             exchange.assert_not_called()
+
+    def test_workspace_calls_use_the_typed_route(self):
+        with patch.object(tools, 'base_endpoint', return_value=('127.0.0.1', 18761)), \
+                patch.object(tools, 'session_value', return_value='session-value'), \
+                patch.object(tools, 'exchange', return_value=(200, {})) as exchange:
+            for name, body in (('read_file', {'path': 'notes.md'}), ('list_dir', {})):
+                with self.subTest(name=name):
+                    self.assertEqual(tools.call_tool(name, {'input': body}, workspace_read=True), (200, {}))
+                    self.assertEqual(exchange.call_args.args[2:6],
+                                     ('POST', '/v1/supervisor/tools', 'session-value', 'session-value'))
+                    self.assertEqual(exchange.call_args.args[7], {'tool': name, 'input': body})
 
     def test_valid_calls_carry_the_typed_body_to_the_existing_routes(self):
         cases = [
@@ -260,7 +275,8 @@ class SupervisorToolCallTests(unittest.TestCase):
                              capture_output=True, text=True, timeout=20, check=True)
         replies = [json.loads(line) for line in run.stdout.splitlines()]
         self.assertEqual([reply['id'] for reply in replies], [0, 1, 2, 3, 4])
-        self.assertEqual([tool['name'] for tool in replies[1]['result']['tools']], list(tools.COMMANDS))
+        self.assertEqual([tool['name'] for tool in replies[1]['result']['tools']],
+                         ['status', 'ask', 'task', 'task_close', 'dispatch', 'run'])
         refused = json.loads(replies[2]['result']['content'][0]['text'])['error']
         self.assertEqual((replies[2]['result']['isError'], refused['code']), (True, 'INVALID_REQUEST'))
         self.assertIn('anpai_task.input.change', refused['message'])

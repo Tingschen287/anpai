@@ -8,6 +8,7 @@ if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from core.cli.command import CliError, base_endpoint, exchange, http_timeout, idempotency_key, session_value
+from core.connectors.supervisor import WORKSPACE_READ_TOOLS
 
 COMMANDS = {
     'status': ('调 anpai_status 查看服务健康、自身 supervisor_bot_id（建任务时填入 owner_bot 的 32 位 bot_id）、'
@@ -22,7 +23,12 @@ COMMANDS = {
                  'role（anpai_status 返回的 dispatch_roles 之一）。'),
     'run': ('anpai run. 旧式派工，直接指定执行者。input 填 task_id、executor、model、effort、session_id、'
             'bot_version、task_revision。'),
+    'read_file': ('仅供 owner 人工主管读取已登记工作区内的 UTF-8 文本。input 填相对 path，可指定起止行。'
+                  '每次最多 400 行、64 KiB。只读，无写入或 Shell 权限。'),
+    'list_dir': ('仅供 owner 人工主管列出已登记工作区内的单层目录。input 可填相对 path，省略时列出根目录。'
+                 '每次最多 200 条。只读，无写入或 Shell 权限。'),
 }
+WORKSPACE_READ_ARG = '--workspace-read'
 MAX_MESSAGE = 1024 * 1024
 # Mirrors ms.openapi.json Role: the service accepts the same names for role dispatch.
 _ROLE = '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$'
@@ -32,7 +38,24 @@ _GRAPH_REF = {'type': ['object', 'null'],
                              'node': {'type': 'string', 'minLength': 1, 'description': '节点 ID'}},
               'required': ['project', 'node'], 'additionalProperties': False,
               'description': '可选。Graph 项目与节点；不用时省略或传 null。'}
+_WORKSPACE_PATH = {'type': 'string', 'maxLength': 512, 'description': '工作区内的相对路径'}
 INPUTS = {
+    'read_file': {
+        'type': 'object',
+        'properties': {
+            'path': {**_WORKSPACE_PATH, 'minLength': 1},
+            'start_line': {'type': 'integer', 'minimum': 1, 'description': '起始行，默认 1'},
+            'end_line': {'type': 'integer', 'minimum': 1, 'description': '结束行（包含），不得小于起始行'},
+        },
+        'required': ['path'],
+        'additionalProperties': False,
+    },
+    'list_dir': {
+        'type': 'object',
+        'properties': {'path': {**_WORKSPACE_PATH, 'description': '目录的相对路径，默认 "."'}},
+        'required': [],
+        'additionalProperties': False,
+    },
     'ask': {
         'type': 'object',
         'description': 'DecisionInput。',
@@ -203,8 +226,9 @@ def _problem(schema, value, path):
     return None
 
 
-def call_tool(name, arguments):
-    if not isinstance(name, str) or name not in COMMANDS:
+def call_tool(name, arguments, *, workspace_read=False):
+    if (not isinstance(name, str) or name not in COMMANDS
+            or (name in WORKSPACE_READ_TOOLS and not workspace_read)):
         raise CliError('FORBIDDEN', '此工具超出主管能力白名单。')
     schema = input_schema(name)
     if not isinstance(arguments, dict):
@@ -226,7 +250,7 @@ def call_tool(name, arguments):
                     body, idempotency_key(key))
 
 
-def reply(message):
+def reply(message, *, workspace_read=False):
     method = message.get('method')
     if 'id' not in message:  # Notifications have no reply.
         return None
@@ -238,13 +262,14 @@ def reply(message):
         result = {}
     elif method == 'tools/list':
         result = {'tools': [{'name': name, 'description': description, 'inputSchema': input_schema(name)}
-                            for name, description in COMMANDS.items()]}
+                            for name, description in COMMANDS.items()
+                            if workspace_read or name not in WORKSPACE_READ_TOOLS]}
     elif method == 'tools/call':
         params = message.get('params')
         if not isinstance(params, dict):
             return {**response, 'error': {'code': -32602, 'message': 'Invalid tool parameters'}}
         try:
-            status, body = call_tool(params.get('name'), params.get('arguments', {}))
+            status, body = call_tool(params.get('name'), params.get('arguments', {}), workspace_read=workspace_read)
         except CliError as exc:
             status, body = 400, {'error': {'code': exc.code, 'message': exc.message}}
         result = {'isError': not 200 <= status < 300,
@@ -254,7 +279,7 @@ def reply(message):
     return {**response, 'result': result}
 
 
-def serve():
+def serve(*, workspace_read=False):
     while line := sys.stdin.buffer.readline(MAX_MESSAGE + 1):
         if len(line) > MAX_MESSAGE:
             return
@@ -262,9 +287,9 @@ def serve():
             message = json.loads(line)
         except (ValueError, RecursionError):
             continue
-        if isinstance(message, dict) and (response := reply(message)) is not None:
+        if isinstance(message, dict) and (response := reply(message, workspace_read=workspace_read)) is not None:
             print(json.dumps(response, ensure_ascii=False), flush=True)
 
 
 if __name__ == '__main__':
-    serve()
+    serve(workspace_read=sys.argv[1:] == [WORKSPACE_READ_ARG])

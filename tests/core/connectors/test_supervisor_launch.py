@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -24,8 +25,11 @@ from core.backend.registry import LOCAL
 from core.connectors._supervisor_launch import (
     REQUIRED_SWITCHES, SUPERVISOR_ALLOWED, SUPERVISOR_CAPABILITIES, SUPERVISOR_SWITCHES, SwitchProbe,
     option_blocks, owner_supervisor_launch_args, supervisor_arguments, unproven_switches)
+from core.connectors._supervisor_tools import WORKSPACE_READ_ARG
 from core.connectors.claude import ClaudeConnector, LeaseGate, Session
+from core.connectors.evidence import EvidenceClaudeConnector
 from core.connectors.service import ClaudeCode
+from core.connectors.supervisor import WORKSPACE_READ_ENV
 from core.identity import ProofAuthority
 from core.identity.bridge import load_key
 from core.testing.safe_temp import test_directory
@@ -262,6 +266,35 @@ class SupervisorLaunchTests(unittest.TestCase):
         settings = json.loads(args[args.index('--settings') + 1])
         self.assertEqual(settings['env']['CLAUDE_CODE_DISABLE_FILE_MENTIONS'], '1')
 
+    def test_human_owner_workspace_reaches_the_mcp_adapter_and_typed_route(self):
+        path = self.root / 'ws' / 'studio' / 'notes.md'
+        path.write_text('合成看板\n', encoding='utf-8')
+        session, fence = self.session({**SUPERVISOR, 'workspace': 'studio'})
+        self.assertEqual(self.settle(session, self.send(session, fence)), 'succeeded')
+        args = self.calls()[0]['args']
+        self.assertEqual(args[args.index('--tools') + 1], '')
+        self.assertEqual(args[args.index('--allowedTools') + 1].split(','), [
+            'mcp__anpai__status', 'mcp__anpai__ask', 'mcp__anpai__task', 'mcp__anpai__task_close',
+            'mcp__anpai__dispatch', 'mcp__anpai__run', 'mcp__anpai__read_file', 'mcp__anpai__list_dir',
+        ])
+        self.assertFalse({'Read', 'Glob', 'Grep', 'Bash'} & set(args))
+        server = json.loads(args[args.index('--mcp-config') + 1])['mcpServers']['anpai']
+        self.assertEqual(server['args'][-1], WORKSPACE_READ_ARG)
+        call = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                'params': {'name': 'read_file', 'arguments': {'input': {'path': 'notes.md'}}}}
+        run = subprocess.run([server['command'], *server['args']], input=json.dumps(call) + '\n',
+                             env=self.backend.environment(session['id']), text=True,
+                             capture_output=True, check=True, timeout=10)
+        result = json.loads(run.stdout)['result']
+        self.assertFalse(result['isError'])
+        self.assertEqual(json.loads(result['content'][0]['text'])['content'], '合成看板\n')
+
+        outsider, _ = self.session({**SUPERVISOR, 'name': 'untrusted', 'trust': 'external',
+                                    'workspace': 'studio'})
+        denied = self.http('POST', '/v1/supervisor/tools', {'tool': 'list_dir', 'input': {}},
+                           403, self.callback(outsider))
+        self.assertEqual(denied['error']['code'], 'FORBIDDEN')
+
     def test_supervisor_settings_disable_implicit_git_context(self):
         settings = json.loads(supervisor_arguments()[supervisor_arguments().index('--settings') + 1])
         self.assertIs(settings['includeGitInstructions'], False)
@@ -463,6 +496,43 @@ class OwnerSupervisorLaunchPrimitiveTests(unittest.TestCase):
         self.assertEqual(argv[argv.index('--allowedTools') + 1].split(','), list(SUPERVISOR_ALLOWED))
         servers = json.loads(argv[argv.index('--mcp-config') + 1])['mcpServers']
         self.assertEqual(list(servers), ['anpai'])
+
+    def test_workspace_tools_and_allowed_mcp_share_the_restricted_launch(self):
+        argv, cleanup = owner_supervisor_launch_args(
+            allowed_mcps=('mail',), claude_config_path=self.claude_config, workspace_read=True
+        )
+        self.addCleanup(cleanup)
+        self.assertEqual(argv[argv.index('--tools') + 1], '')
+        self.assertIn('--disable-slash-commands', argv)
+        self.assertEqual(argv[argv.index('--allowedTools') + 1].split(','), [
+            *SUPERVISOR_ALLOWED, 'mcp__anpai__read_file', 'mcp__anpai__list_dir', 'mcp__mail__*',
+        ])
+        mcp_path = Path(argv[argv.index('--mcp-config') + 1])
+        self.assertEqual(mcp_path.stat().st_mode & 0o777, 0o600)
+        servers = json.loads(mcp_path.read_text(encoding='utf-8'))['mcpServers']
+        self.assertEqual(set(servers), {'anpai', 'mail'})
+        self.assertEqual(servers['anpai']['args'][-1], WORKSPACE_READ_ARG)
+        cleanup()
+        self.assertFalse(mcp_path.exists())
+
+    def test_evidence_accepts_workspace_tools_only_when_enabled(self):
+        connector = EvidenceClaudeConnector(LeaseGate(lambda sid, **_: {'resource_id': sid, 'can_write': True}))
+        session = Session('sup-1', str(self.workdir), 'sup-1', restricted=True, env={WORKSPACE_READ_ENV: '1'})
+        turn = SimpleNamespace(session=session)
+        report = {'tools': [*SUPERVISOR_ALLOWED, 'mcp__anpai__read_file', 'mcp__anpai__list_dir'],
+                  'claude_code_version': '2.1.339'}
+        with self.assertLogs('core.connectors.evidence', 'DEBUG') as verified:
+            connector._check_supervisor_tools(turn, report)
+        self.assertEqual(len(verified.output), 1)
+        self.assertIn('passed: 8 tools', verified.output[0])
+
+        with self.assertLogs('core.connectors.evidence', 'WARNING') as denied:
+            connector._check_supervisor_tools(turn, {**report, 'tools': [*report['tools'], 'Read']})
+        self.assertIn('unexpected: Read', denied.output[0])
+        session.env.clear()
+        with self.assertLogs('core.connectors.evidence', 'WARNING') as denied:
+            connector._check_supervisor_tools(turn, report)
+        self.assertIn('unexpected: mcp__anpai__list_dir, mcp__anpai__read_file', denied.output[0])
 
     def test_reserved_or_invalid_mcp_names_rejected(self):
         for bad in (('anpai',), ('mail', 'anpai'), ('bad name',), ('a/b',), 'mail'):
