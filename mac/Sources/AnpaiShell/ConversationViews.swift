@@ -1354,7 +1354,7 @@ extension ChatBanner {
 
     init(_ model: ConversationModel) {
         let session = model.selectedSession
-        let pageBanner = model.chatBanner
+        let pageBanner = model.visibleChatBanner
         let turn = model.turns.last(where: { $0.sessionID == session?.id })
         banner = pageBanner
         latestTurn = turn?.key
@@ -1747,7 +1747,7 @@ struct ConversationView: View {
                             VStack(alignment: .trailing, spacing: 3) {
                                 HStack(spacing: Space.xs) {
                                     StatusLabel(ChatStatus(.failure, line))
-                                    Button("再试一次") { Task { await model.retryEcho(echo.id) } }.disabled(!model.canSend)
+                                    Button("再试一次") { Task { await model.retrySend(echo.id) } }.disabled(!model.canSend)
                                 }
                                 if let reason = echo.failureDetail, !reason.isEmpty {
                                     Text(verbatim: reason)
@@ -2091,10 +2091,10 @@ struct ConversationView: View {
         .motionPresence(presentation.banner != nil)
     }
 
-    private func startButton(_ title: String) -> some View {
+    private func startButton(_ title: String, forceNew: Bool = false) -> some View {
         let starting = model.busy && model.retryStartAvailable
         return Button {
-            Task { await model.startChat(focus: focusSession) }
+            Task { await model.startChat(focus: focusSession, forceNew: forceNew) }
         } label: {
             HStack(spacing: Space.xs) {
                 if starting { progressMark.transition(Motion.fade) }
@@ -2159,6 +2159,12 @@ struct ConversationView: View {
                 })
                 .animation(Motion.animation(.standard), value: model.timeline.map(\.viewID))
                 .id(ConversationMotion.Block.of(sessionID: model.selectedSessionID, reading: model.timelineReading))
+                if model.isUnresumableEmptyInterruptedSession,
+                   model.startTitle != nil || (model.busy && model.retryStartAvailable) {
+                    startButton("开始新对话", forceNew: true)
+                        .buttonStyle(ChatSecondaryButtonStyle())
+                        .frame(maxWidth: .infinity)
+                }
                 if presentation.input == .ended { endedSession }
             }
             .frame(width: readingWidth, alignment: .leading)
