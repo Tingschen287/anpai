@@ -16,7 +16,7 @@ import uuid
 from core.backend import Backend, ledger, seed
 from core.connectors import ConnectorError, LeaseGate, Session
 from core.connectors._opencode_supervisor import (
-    OpenCodeSupervisorProbe, _config, _server_names, _verify_build, supervisor_mcp_servers)
+    OpenCodeSupervisorProbe, _config, _Refused, _server_names, _verify_build, supervisor_mcp_servers)
 from core.connectors._supervisor_launch import SUPERVISOR_CAPABILITIES, TOOL_SERVER
 from core.connectors.acp import ACPConnector, _Turn
 from core.connectors.wiring import production_connectors
@@ -25,6 +25,7 @@ from core.store import StoreError
 
 EXECUTOR = dict(cli='opencode', model='test-model', effort='low')
 DENY = dict(action='*', resource='*', effect='deny')
+DENY_UNSAFE = dict(action='*_browser_run_code_unsafe', resource='*', effect='deny')
 ALLOW = [dict(action='anpai_' + name, resource='*', effect='allow')
          for name in ('status', 'ask', 'task', 'task_close', 'dispatch', 'run')]
 BUILD = dict(id='build', permissions=[DENY, *ALLOW])
@@ -682,10 +683,33 @@ class NativeSupervisorTests(unittest.TestCase):
 class OwnerPolicyProbeTests(unittest.TestCase):
     command = (sys.executable,)
 
+    def test_unsafe_mcp_action_is_denied_after_all_mcp_grants(self):
+        for names in (('playwright',), ('qiaoshou',), ('playwright', 'qiaoshou')):
+            with self.subTest(names=names):
+                rules = _config(names, allowed_mcps=names)['permissions']
+                grants = [dict(action=f'{name}_*', resource='*', effect='allow') for name in names]
+                self.assertEqual(rules, [DENY, *ALLOW, *grants, DENY_UNSAFE])
+                _verify_build([dict(BUILD, permissions=rules)], allowed_mcps=names)
+
+    def test_rejects_missing_scoped_or_overridden_unsafe_mcp_deny(self):
+        names = ('playwright', 'qiaoshou')
+        allow_playwright = dict(action='playwright_*', resource='*', effect='allow')
+        allow_qiaoshou = dict(action='qiaoshou_*', resource='*', effect='allow')
+        grants = [DENY, *ALLOW, allow_playwright, allow_qiaoshou]
+        for rules in (
+            grants,
+            [*grants, dict(DENY_UNSAFE, resource='fixture')],
+            [*grants, DENY_UNSAFE, allow_playwright],
+            [*grants, DENY_UNSAFE, allow_qiaoshou],
+            [*grants, dict(DENY, action='playwright_*')],
+        ):
+            with self.subTest(rules=rules), self.assertRaises(_Refused):
+                _verify_build([dict(BUILD, permissions=rules)], allowed_mcps=names)
+
     def test_allowed_mcps_enables_only_whitelisted_servers_and_disables_others(self):
         fake_home(self)
         allow_two = dict(action='two_*', resource='*', effect='allow')
-        build_with_two = dict(id='build', permissions=[DENY, *ALLOW, allow_two])
+        build_with_two = dict(id='build', permissions=[DENY, *ALLOW, allow_two, DENY_UNSAFE])
         seen_content = []
 
         def run(argv, **kwargs):
@@ -700,6 +724,7 @@ class OwnerPolicyProbeTests(unittest.TestCase):
             plan, reason = probe.check(self.command, allowed_mcps=('two', 'missing'))
         self.assertIsNone(reason)
         self.assertIsNotNone(plan)
+        self.assertEqual(seen_content[0]['permissions'].pop(), DENY_UNSAFE)
         self.assertEqual(seen_content[0], dict(
             permissions=[DENY, *ALLOW, allow_two],
             mcp=dict(servers={
@@ -715,7 +740,7 @@ class OwnerPolicyProbeTests(unittest.TestCase):
             dict(action='anpai_*', resource='*', effect='allow'),
         ):
             with self.subTest(bad_rule=bad_rule):
-                bad_build = dict(id='build', permissions=[DENY, *ALLOW, allow_two, bad_rule])
+                bad_build = dict(id='build', permissions=[*build_with_two['permissions'], bad_rule])
                 with patch('subprocess.run', side_effect=[response(SOURCES), response([bad_build])]):
                     plan, reason = OpenCodeSupervisorProbe().check(self.command, allowed_mcps=('two', 'missing'))
                 self.assertIsNone(plan)
@@ -768,7 +793,7 @@ class OwnerPolicyProbeTests(unittest.TestCase):
     def test_cache_key_separates_mcp_and_slash_policies(self):
         fake_home(self)
         allow_two = dict(action='two_*', resource='*', effect='allow')
-        build_two = dict(id='build', permissions=[DENY, *ALLOW, allow_two])
+        build_two = dict(id='build', permissions=[DENY, *ALLOW, allow_two, DENY_UNSAFE])
         probe = OpenCodeSupervisorProbe()
         with patch('subprocess.run', side_effect=[
             response(SOURCES), response([BUILD]),

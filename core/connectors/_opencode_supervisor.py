@@ -33,6 +33,7 @@ ISOLATION_ENV = MappingProxyType({
 _CALLBACK = ('ANPAI_BASE_URL', 'ANPAI_SESSION', 'ANPAI_SESSION_AUTH')
 _ACTIONS = tuple('anpai_' + name for name in COMMANDS)
 _DENY = dict(action='*', resource='*', effect='deny')
+DANGEROUS_MCP_DENY_ACTIONS = ('*_browser_run_code_unsafe',)
 
 
 @dataclass(frozen=True)
@@ -193,6 +194,9 @@ def _config(names, allowed_mcps=()):
         *(dict(action=name, resource='*', effect='allow') for name in _ACTIONS),
         *(dict(action=f'{name}_*', resource='*', effect='allow') for name in granted),
     ]
+    if granted:
+        permissions.extend(dict(action=pattern, resource='*', effect='deny')
+                           for pattern in DANGEROUS_MCP_DENY_ACTIONS)
     servers = {name: dict(type='local', command=['false'], disabled=True) for name in disabled}
     return dict(permissions=permissions, mcp=dict(servers=servers))
 
@@ -233,20 +237,29 @@ def _verify_build(agents, allowed_mcps=()):
     if last < 0:
         raise _Refused('OpenCode build 缺少 deny * 规则。')
     allowed = set()
+    missing_denials = set()
     for rule in rules[last + 1:]:
-        if (rule.get('effect') == 'deny' and isinstance(rule.get('action'), str)
+        action = rule.get('action')
+        if (rule.get('effect') == 'deny' and isinstance(action, str)
                 and isinstance(rule.get('resource'), str)):
             # Even a resource-specific denial breaks an unrestricted grant.
-            allowed.difference_update(name for name in _ACTIONS if fnmatchcase(name, rule['action']))
+            allowed.difference_update(name for name in _ACTIONS if fnmatchcase(name, action))
             allowed.difference_update(name for name in permitted_mcps
-                                      if name == rule['action'] or fnmatchcase(name, rule['action']))
+                                      if name == action or fnmatchcase(name, action))
+            if rule == dict(action=action, resource='*', effect='deny'):
+                missing_denials.discard(action)
             continue
-        action = rule.get('action')
-        if action not in permitted or rule != dict(action=action, resource='*', effect='allow'):
+        if (not isinstance(action, str) or action not in permitted
+                or rule != dict(action=action, resource='*', effect='allow')):
             raise _Refused('OpenCode build 存在主管白名单以外的权限。')
         allowed.add(action)
+        if action in permitted_mcps:
+            # Later rules win, so each MCP grant requires a fresh full denial.
+            missing_denials.update(DANGEROUS_MCP_DENY_ACTIONS)
     if not (set(_ACTIONS) <= allowed):
         raise _Refused('OpenCode build 的 deny * 后缺少有效的主管工具授权。')
+    if missing_denials:
+        raise _Refused('OpenCode build 的 MCP 授权后缺少危险工具拒绝规则。')
 
 
 class OpenCodeSupervisorProbe:
