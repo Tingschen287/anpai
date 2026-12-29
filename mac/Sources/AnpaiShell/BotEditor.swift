@@ -379,12 +379,33 @@ struct LocalMCPChoice: Identifiable, Equatable, Sendable {
     var id: String { name }
 
     static func sourceLabel(_ source: String) -> String {
-        switch source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "claude", "claude-code": return "Claude"
+        switch sourceKey(forCLI: source) {
+        case "claude": return "Claude"
         case "opencode": return "OpenCode"
-        case "antigravity", "agy": return "Antigravity"
+        case "antigravity": return "Antigravity"
         case "codex": return "Codex"
         default: return DisplayText.clean(source)
+        }
+    }
+
+    var riskWarning: String? {
+        guard name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "playwright" else { return nil }
+        return "旧 playwright 可能抢桌面焦点且含代码执行风险，网页操作请优先改选 qiaoshou"
+    }
+
+    func missingSourceNotice(forCLI cli: String) -> String? {
+        guard detectedLocally, let source = Self.sourceKey(forCLI: cli),
+              !sources.contains(where: { $0.lowercased() == source }) else { return nil }
+        return "当前 \(Self.sourceLabel(source)) 配置中未检测到此 MCP"
+    }
+
+    private static func sourceKey(forCLI cli: String) -> String? {
+        let normalized = cli.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch normalized {
+        case "claude-code", "claude": return "claude"
+        case "agy", "antigravity": return "antigravity"
+        case "opencode", "codex": return normalized
+        default: return nil
         }
     }
 
@@ -2230,9 +2251,10 @@ struct BotEditor: View {
                                 .accessibilityIdentifier("bot-mcp-empty")
                         }
                     } else {
+                        let primaryCLI = editor.executors.first?.cli ?? ""
                         VStack(alignment: .leading, spacing: 4) {
                             ForEach(editor.mcpChoices) { item in
-                                mcpOptionRow(item)
+                                mcpOptionRow(item, primaryCLI: primaryCLI)
                             }
                         }
                     }
@@ -2251,66 +2273,91 @@ struct BotEditor: View {
         .accessibilityIdentifier("bot-supervisor-tools-section")
     }
 
-    private func mcpOptionRow(_ item: LocalMCPChoice) -> some View {
+    private func mcpOptionRow(_ item: LocalMCPChoice, primaryCLI: String) -> some View {
         let checked = editor.isMCPAllowed(item.name)
+        let riskWarning = item.riskWarning
+        let sourceNotice = item.missingSourceNotice(forCLI: primaryCLI)
         return Button {
             editor.toggleAllowedMCP(item.name)
         } label: {
-            HStack(spacing: Space.xs) {
-                Image(systemName: checked ? "checkmark.square.fill" : "square")
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(checked ? ChatPalette.focus(dark) : ChatPalette.ink(.mute, dark: dark))
-                    .frame(width: 16, height: 16)
-                    .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: Space.xs) {
+                    Image(systemName: checked ? "checkmark.square.fill" : "square")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(checked ? ChatPalette.focus(dark) : ChatPalette.ink(.mute, dark: dark))
+                        .frame(width: 16, height: 16)
+                        .accessibilityHidden(true)
 
-                Text(DisplayText.clean(item.name))
-                    .font(.system(size: Metrics.chatNote, weight: checked ? .semibold : .regular, design: .monospaced))
-                    .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-
-                Spacer(minLength: Space.xs)
-
-                if !item.detectedLocally {
-                    Text("未在本机检出")
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(ShellPalette.blockedText(dark))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(ChatTone.warning.hint(dark: dark) ?? .clear, in: Capsule())
+                    Text(DisplayText.clean(item.name))
+                        .font(.system(size: Metrics.chatNote, weight: checked ? .semibold : .regular, design: .monospaced))
+                        .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
                         .lineLimit(1)
-                }
+                        .truncationMode(.middle)
 
-                ForEach(item.sources, id: \.self) { source in
-                    Text(LocalMCPChoice.sourceLabel(source))
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(ChatPalette.surface(.bubble, dark: dark), in: Capsule())
-                        .overlay {
-                            Capsule()
-                                .strokeBorder(ChatPalette.line(dark), lineWidth: 0.75)
-                                .allowsHitTesting(false).accessibilityHidden(true)
+                    Spacer(minLength: Space.xs)
+
+                    if !item.detectedLocally {
+                        Text("未在本机检出")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(ShellPalette.blockedText(dark))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(ChatTone.warning.hint(dark: dark) ?? .clear, in: Capsule())
+                            .lineLimit(1)
+                    }
+
+                    ForEach(item.sources, id: \.self) { source in
+                        Text(LocalMCPChoice.sourceLabel(source))
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(ChatPalette.surface(.bubble, dark: dark), in: Capsule())
+                            .overlay {
+                                Capsule()
+                                    .strokeBorder(ChatPalette.line(dark), lineWidth: 0.75)
+                                    .allowsHitTesting(false).accessibilityHidden(true)
+                            }
+                            .lineLimit(1)
+                    }
+
+                    if let transport = item.transportLabel {
+                        Text(transport)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                            .lineLimit(1)
+                    }
+                }
+                .frame(minHeight: 30)
+
+                if riskWarning != nil || sourceNotice != nil {
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let riskWarning {
+                            Text(riskWarning)
+                                .font(.system(size: Metrics.chatCaption))
+                                .foregroundStyle(ShellPalette.warningText(dark))
+                                .fixedSize(horizontal: false, vertical: true)
                         }
-                        .lineLimit(1)
-                }
-
-                if let transport = item.transportLabel {
-                    Text(transport)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
-                        .lineLimit(1)
+                        if let sourceNotice {
+                            Text(sourceNotice)
+                                .font(.system(size: Metrics.chatCaption, weight: checked ? .medium : .regular))
+                                .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.leading, 16 + Space.xs)
+                    .padding(.bottom, Space.xs)
                 }
             }
             .padding(.horizontal, Space.xs)
-            .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(ChatRowButtonStyle(selected: checked))
         .focusEffectDisabled()
         .accessibilityLabel(item.name)
         .accessibilityValue(checked ? "已启用" : "未启用")
+        .accessibilityHint([riskWarning, sourceNotice].compactMap { $0 }.joined(separator: "。"))
         .accessibilityAddTraits(checked ? [.isSelected] : [])
         .accessibilityIdentifier("bot-mcp-option-\(item.name)")
     }
