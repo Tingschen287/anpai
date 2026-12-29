@@ -13,15 +13,17 @@ from core.store import StoreError
 from core.store.sqlite import SUPERVISOR_TYPES
 
 from .briefs import workspace
+from .redact import redact
 
 MAX_BYTES = 65_536
 MAX_LINES = 400
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_ENTRIES = 200
 _DENIED = re.compile(
-    r'\.env(?:\..*)?|.*\.(?:pem|key|p12|pfx|sqlite|sqlite3|db|token)|'
+    r'\.env(?:\..*)?|.*\.(?:pem|key|p12|pfx|sqlite.*|db(?:-(?:wal|shm|journal))?|token)|'
     r'(?:id_rsa|id_ed25519|credentials).*|token|\.git', re.IGNORECASE | re.DOTALL,
 )
+_LINE_ENDING = re.compile(r'(\r\n|\r|\n)')
 _WORKSPACE_DENIED = '此会话无权访问已登记的工作区。'
 _PATH_DENIED = '工作区路径不可访问。'
 _PROTECTED = '受保护的敏感或内部文件不允许读取。'
@@ -126,7 +128,7 @@ def invoke(backend, session, operation, body, jail):
                 handles.callback(os.close, fd)
                 _require_file(os.fstat(fd))
             _verify_path(root, target, root_fd, fd)
-            result = _list_dir(fd) if directory else _read_file(fd, body)
+            result = _list_dir(fd) if directory else _read_file(backend, fd, body)
             _verify_path(root, target, root_fd, fd)
             if not directory:
                 _require_file(os.fstat(fd))
@@ -150,7 +152,18 @@ def _require_file(info):
         raise APIError(400, 'INVALID_REQUEST', '文件超过 2 MiB。')
 
 
-def _read_file(fd, body):
+def _redact_text(text, secrets):
+    # Keep the source line numbers when a configured value spans physical lines.
+    multiline = (secret for secret in secrets if '\n' in secret or '\r' in secret)
+    for secret in sorted(multiline, key=len, reverse=True):
+        pieces = _LINE_ENDING.split(secret)
+        replacement = ''.join(part if index % 2 or not part else '[REDACTED]'
+                              for index, part in enumerate(pieces))
+        text = text.replace(secret, replacement)
+    return redact(text, secrets=secrets, exact_only=True)
+
+
+def _read_file(backend, fd, body):
     start = body.get('start_line', 1)
     end = body.get('end_line')
     if end is not None and end < start:
@@ -166,6 +179,8 @@ def _read_file(fd, body):
     except UnicodeError:
         raise APIError(400, 'INVALID_REQUEST', _NOT_TEXT) from None
 
+    # Mask before either cap so a line or byte boundary cannot expose part of a known value.
+    text = _redact_text(text, backend.redaction_values())
     total = text.count('\n') + text.count('\r') - text.count('\r\n')
     total += bool(text and not text.endswith(('\n', '\r')))
     last_requested = total if end is None else min(end, total)

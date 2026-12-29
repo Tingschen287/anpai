@@ -148,6 +148,50 @@ class WorkspaceReadTests(TaskFixture):
         self.assertEqual([entry['name'] for entry in self.tool('list_dir', {})[1]['entries']],
                          ['sub', '看板.md'])
 
+    def test_database_sidecars_and_nested_sensitive_names_are_protected(self):
+        names = ('ledger.sqlite3-wal', 'ledger.sqlite3-shm', 'ledger.sqlite-journal', 'dump.sqlite.sql',
+                 'data.sqlite.bak', 'data.DB-wal', 'data.db-shm', 'data.db-journal',
+                 'sub/ledger.sqlite3-wal', 'sub/.git/config', 'foo/.ENV', 'dir/server.KEY')
+        for name in names:
+            file = self.root / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.touch()
+            for tool in ('read_file', 'list_dir'):
+                with self.subTest(path=name, tool=tool):
+                    self.assertIn('受保护', self.refuse(tool, {'path': name}, 403))
+
+        expected = {'.': ['dir', 'foo', 'sub', '看板.md'], 'sub': ['note.txt'], 'foo': [], 'dir': []}
+        for path, visible in expected.items():
+            with self.subTest(path=path):
+                self.assertEqual([entry['name'] for entry in self.tool('list_dir', {'path': path})[1]['entries']],
+                                 visible)
+
+    def test_redacts_configured_and_issued_values_without_masking_source_keywords(self):
+        configured, window, issued = ('synthetic-config-fixture', 'synthetic-window-fixture',
+                                      'synthetic-session-fixture')
+        self.backend.intake.files.secrets = (configured,)
+        self.backend.set_window_redaction_value(window)
+        code = 'token = derive_value()\n'
+        path = self.root / 'notes.txt'
+        path.write_text(f'{code}{configured}\n{window}\n{issued}\n', encoding='utf-8')
+        with patch.object(self.backend.identities, 'redaction_values', return_value=(issued,)):
+            content = self.tool('read_file', {'path': path.name})[1]['content']
+        self.assertTrue(content == code + '[REDACTED]\n' * 3, 'exact credential masking failed')
+
+        prefix = 'x' * (65_536 - 3)
+        path.write_text(prefix + configured, encoding='utf-8')
+        result = self.tool('read_file', {'path': path.name})[1]
+        self.assertTrue(result['truncated'])
+        self.assertTrue(result['content'] == prefix + '[RE', 'credential fragment escaped the byte cap')
+
+    def test_redacts_multiline_value_before_selecting_source_lines(self):
+        fixture = 'fixture-header\r\nfixture-body'
+        self.backend.intake.files.secrets = (fixture,)
+        (self.root / 'notes.txt').write_bytes(f'first\n{fixture}\nlast\n'.encode())
+        result = self.tool('read_file', {'path': 'notes.txt', 'start_line': 3, 'end_line': 4})[1]
+        self.assertEqual((result['start_line'], result['end_line'], result['total_lines']), (3, 4, 4))
+        self.assertTrue(result['content'] == '[REDACTED]\nlast\n', 'credential fragment escaped the line range')
+
     def test_binary_and_non_utf8_files_are_rejected(self):
         for content in (b'a\x00b', b'a\xffb', b'a' * 8191 + '界'.encode() + b'\0'):
             (self.root / 'binary').write_bytes(content)
@@ -201,8 +245,8 @@ class WorkspaceReadTests(TaskFixture):
 
         read_file = workspace_read._read_file
 
-        def revoke(fd, body):
-            result = read_file(fd, body)
+        def revoke(backend, fd, body):
+            result = read_file(backend, fd, body)
             self.update(self.owner, trust='external')
             return result
 
