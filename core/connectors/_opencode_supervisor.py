@@ -17,7 +17,8 @@ from types import MappingProxyType
 
 from ._environment import child_environment
 from ._supervisor_launch import SUPERVISOR_CAPABILITIES, TOOL_SERVER
-from ._supervisor_tools import COMMANDS
+from ._supervisor_tools import COMMANDS, WORKSPACE_READ_ARG
+from .supervisor import WORKSPACE_READ_TOOLS
 from .mcp_catalog import is_valid_mcp_name
 
 
@@ -32,6 +33,7 @@ ISOLATION_ENV = MappingProxyType({
 })
 _CALLBACK = ('ANPAI_BASE_URL', 'ANPAI_SESSION', 'ANPAI_SESSION_AUTH')
 _ACTIONS = tuple('anpai_' + name for name in COMMANDS)
+_WORKSPACE_ACTIONS = frozenset('anpai_' + name for name in WORKSPACE_READ_TOOLS)
 _DENY = dict(action='*', resource='*', effect='deny')
 
 
@@ -41,7 +43,7 @@ class _Launch:
     env: Mapping[str, str] = field(repr=False)
 
 
-def supervisor_mcp_servers(callback_env):
+def supervisor_mcp_servers(callback_env, *, workspace_read=False):
     """The three callback values belong only in the private ACP new/load frame."""
     env = []
     for name in _CALLBACK:
@@ -49,7 +51,10 @@ def supervisor_mcp_servers(callback_env):
         if not isinstance(value, str) or not value.strip() or '\0' in value:
             raise ValueError('OpenCode 主管回调凭据不完整。')
         env.append(dict(name=name, value=value))
-    return [dict(name='anpai', command=sys.executable, args=['-I', '-B', str(TOOL_SERVER)], env=env)]
+    args = ['-I', '-B', str(TOOL_SERVER)]
+    if workspace_read:
+        args.append(WORKSPACE_READ_ARG)
+    return [dict(name='anpai', command=sys.executable, args=args, env=env)]
 
 
 class _Refused(ValueError):
@@ -125,6 +130,10 @@ class _IsolatedEnv(Mapping):
     def __len__(self):
         return len(self._values)
 
+    @property
+    def workspace_read(self):
+        return self._key[-1]
+
     def verify(self, command, env):
         binary, config, runtime = self._key[:3]
         if (command != (str(binary[0]),) or _identity(binary[0]) != binary
@@ -183,14 +192,18 @@ def _server_names(sources, root, allow_slash_commands=False):
     return names
 
 
-def _config(names, allowed_mcps=()):
+def _actions(workspace_read):
+    return tuple(name for name in _ACTIONS if workspace_read or name not in _WORKSPACE_ACTIONS)
+
+
+def _config(names, allowed_mcps=(), *, workspace_read=False):
     allowed = set(_validate_allowed_mcps(allowed_mcps))
     name_set = set(names)
     granted = sorted(name_set & allowed)
     disabled = sorted(name_set - allowed)
     permissions = [
         _DENY,
-        *(dict(action=name, resource='*', effect='allow') for name in _ACTIONS),
+        *(dict(action=name, resource='*', effect='allow') for name in _actions(workspace_read)),
         *(dict(action=f'{name}_*', resource='*', effect='allow') for name in granted),
     ]
     servers = {name: dict(type='local', command=['false'], disabled=True) for name in disabled}
@@ -204,7 +217,8 @@ def restricted_launch(env, servers, command, runtime):
             raise ValueError
         env.verify(command, runtime)
         server, = servers
-        private = supervisor_mcp_servers({item['name']: item['value'] for item in server['env']})
+        private = supervisor_mcp_servers({item['name']: item['value'] for item in server['env']},
+                                         workspace_read=env.workspace_read)
         if private != [server]:
             raise ValueError
     except (KeyError, ValueError, TypeError, OSError, RuntimeError):
@@ -212,10 +226,11 @@ def restricted_launch(env, servers, command, runtime):
     return dict(env), tuple(private)
 
 
-def _verify_build(agents, allowed_mcps=()):
+def _verify_build(agents, allowed_mcps=(), *, workspace_read=False):
     allowed_names = _validate_allowed_mcps(allowed_mcps)
     permitted_mcps = {f'{name}_*' for name in allowed_names}
-    permitted = set(_ACTIONS) | permitted_mcps
+    actions = set(_actions(workspace_read))
+    permitted = actions | permitted_mcps
     if any(not isinstance(agent, dict) or not isinstance(agent.get('id'), str) for agent in agents):
         raise _Refused('OpenCode debug agents 的代理列表无效。')
     builds = [agent for agent in agents if agent['id'] == 'build']
@@ -237,7 +252,7 @@ def _verify_build(agents, allowed_mcps=()):
         if (rule.get('effect') == 'deny' and isinstance(rule.get('action'), str)
                 and isinstance(rule.get('resource'), str)):
             # Even a resource-specific denial breaks an unrestricted grant.
-            allowed.difference_update(name for name in _ACTIONS if fnmatchcase(name, rule['action']))
+            allowed.difference_update(name for name in actions if fnmatchcase(name, rule['action']))
             allowed.difference_update(name for name in permitted_mcps
                                       if name == rule['action'] or fnmatchcase(name, rule['action']))
             continue
@@ -245,7 +260,7 @@ def _verify_build(agents, allowed_mcps=()):
         if action not in permitted or rule != dict(action=action, resource='*', effect='allow'):
             raise _Refused('OpenCode build 存在主管白名单以外的权限。')
         allowed.add(action)
-    if not (set(_ACTIONS) <= allowed):
+    if not actions <= allowed:
         raise _Refused('OpenCode build 的 deny * 后缺少有效的主管工具授权。')
 
 
@@ -258,7 +273,8 @@ class OpenCodeSupervisorProbe:
         self.lock = threading.Lock()
         self.cached = None
 
-    def check(self, command, *, fresh=False, allowed_mcps=(), allow_slash_commands=False):
+    def check(self, command, *, fresh=False, allowed_mcps=(), allow_slash_commands=False,
+              workspace_read=False):
         if not command or len(command) != 1:
             return None, 'OpenCode 主管必须使用不带额外参数的 CLI。'
         with self.lock:
@@ -266,13 +282,16 @@ class OpenCodeSupervisorProbe:
                 normalized_mcps = _validate_allowed_mcps(allowed_mcps)
                 if not isinstance(allow_slash_commands, bool):
                     raise _Refused('OpenCode 主管斜杠指令开关必须为布尔值。')
+                if not isinstance(workspace_read, bool):
+                    raise _Refused('OpenCode 主管工作区只读开关必须为布尔值。')
                 env = child_environment('opencode')
                 found = shutil.which(command[0], path=env.get('PATH', os.defpath))
                 if not found or not TOOL_SERVER.is_file():
                     return None, '找不到可执行的 OpenCode CLI 或主管工具适配器。'
                 path = Path(found).resolve(strict=True)
                 config = _user_config(env)
-                key = (_identity(path), config, tuple(sorted(env.items())), normalized_mcps, allow_slash_commands)
+                key = (_identity(path), config, tuple(sorted(env.items())), normalized_mcps, allow_slash_commands,
+                       workspace_read)
             except _Refused as exc:
                 return None, str(exc)
             except (OSError, RuntimeError, TypeError, ValueError):
@@ -284,6 +303,7 @@ class OpenCodeSupervisorProbe:
                     str(path), env, key, fresh,
                     allowed_mcps=normalized_mcps,
                     allow_slash_commands=allow_slash_commands,
+                    workspace_read=workspace_read,
                 ), None
             except _Refused as exc:
                 result = None, str(exc)
@@ -295,7 +315,8 @@ class OpenCodeSupervisorProbe:
                 self.cached = None
             return result
 
-    def _prove(self, executable, env, key, fresh, allowed_mcps=(), allow_slash_commands=False):
+    def _prove(self, executable, env, key, fresh, allowed_mcps=(), allow_slash_commands=False, *,
+               workspace_read=False):
         with ExitStack() as pending:
             directory = tempfile.TemporaryDirectory(prefix='anpai-opencode-xdg-')
             pending.callback(directory.cleanup)
@@ -312,12 +333,13 @@ class OpenCodeSupervisorProbe:
             names = _server_names(sources, root, allow_slash_commands=allow_slash_commands)
             granted = tuple(sorted(names & set(allowed_mcps)))
             overrides['OPENCODE_CONFIG_CONTENT'] = json.dumps(
-                _config(names, allowed_mcps=allowed_mcps), separators=(',', ':')
+                _config(names, allowed_mcps=allowed_mcps, workspace_read=workspace_read), separators=(',', ':')
             )
             isolated = _IsolatedEnv(overrides, directory, directory_id, key)
             command = (executable,)
             isolated.verify(command, child_environment('opencode'))
-            _verify_build(self._debug(executable, 'agents', {**env, **isolated}), allowed_mcps=granted)
+            _verify_build(self._debug(executable, 'agents', {**env, **isolated}), allowed_mcps=granted,
+                          workspace_read=workspace_read)
             isolated.verify(command, child_environment('opencode'))
             if fresh:
                 pending.pop_all()  # The caller now owns the directory until ACP drains.

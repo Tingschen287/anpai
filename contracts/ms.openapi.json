@@ -222,7 +222,7 @@
       "post": {
         "operationId": "post_supervisor_tool",
         "summary": "Invoke one typed supervisor tool.",
-        "description": "Only a permitted supervisor session. No shell commands or generic executable arguments.",
+        "description": "Only a permitted supervisor session. Workspace tools require a human session, owner trust in both Bot versions, and the same registered workspace. File access is read-only.",
         "parameters": [
           {
             "name": "X-Anpai-Session",
@@ -236,14 +236,18 @@
             "in": "header",
             "required": false,
             "schema": {"type":"string","minLength":1},
-            "description": "Required for ask, task, task_close and dispatch. Omit for status."
+            "description": "Required for ask, task, task_close and dispatch. Omit for status. Optional for read_file and list_dir."
           }
         ],
         "requestBody": {"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/SupervisorToolInput"}}}},
         "responses": {
           "200": {
-            "description": "Result of status: service health, the calling supervisor's bot_id and session_id, dispatch roles, and a Run summary for that supervisor's tasks.",
-            "content": {"application/json":{"schema":{"$ref":"#/components/schemas/SupervisorStatus"}}}
+            "description": "Result of status, read_file, or list_dir.",
+            "content": {"application/json":{"schema":{"oneOf":[
+              {"$ref":"#/components/schemas/SupervisorStatus"},
+              {"$ref":"openapi.json#/components/schemas/WorkspaceReadResult"},
+              {"$ref":"openapi.json#/components/schemas/WorkspaceListResult"}
+            ]}}}
           },
           "201": {
             "description": "Result of ask, task, task_close, or dispatch.",
@@ -835,7 +839,7 @@
               "effective": {"const":true},
               "capabilities": {
                 "type": "array",
-                "items": {"type":"string","enum":["conversation","decision","task","dispatch","ledger_read_once"]},
+                "items": {"type":"string","enum":["conversation","decision","task","dispatch","ledger_read_once","workspace_read"]},
                 "minItems": 1,
                 "uniqueItems": true
               }
@@ -849,7 +853,7 @@
               "effective": {"const":false},
               "capabilities": {
                 "type": "array",
-                "items": {"type":"string","enum":["conversation","decision","task","dispatch","ledger_read_once"]},
+                "items": {"type":"string","enum":["conversation","decision","task","dispatch","ledger_read_once","workspace_read"]},
                 "maxItems": 0
               },
               "reason": {"type":"string","minLength":1}
@@ -892,6 +896,18 @@
               "input": {"$ref":"#/components/schemas/TaskCloseInput"}
             },
             "required": ["tool","task_id","input"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {"tool":{"const":"read_file"},"input":{"$ref":"openapi.json#/components/schemas/WorkspaceReadInput"}},
+            "required": ["tool","input"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {"tool":{"const":"list_dir"},"input":{"$ref":"openapi.json#/components/schemas/WorkspaceListInput"}},
+            "required": ["tool","input"],
             "additionalProperties": false
           }
         ]

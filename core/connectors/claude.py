@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Protocol
 from ._environment import child_environment
 from ._timing import CodexTiming, claude_result
 from ._supervisor_launch import owner_supervisor_launch_args, supervisor_arguments
+from .supervisor import WORKSPACE_READ_ENV
 from .policy import account_home, claude_executable
 from . import policy as external_policy
 
@@ -405,15 +406,17 @@ class ClaudeConnector(IdleTimeout):
                 elif session.restricted:
                     # The service proved these switches against this CLI's --help and keeps the
                     # per-request allowlist; this is a CLI policy, not an operating-system sandbox.
+                    workspace_read = session.env.get(WORKSPACE_READ_ENV) == '1'
                     if session.allowed_mcps or session.allow_slash_commands:
                         sup_argv, launch_cleanup = owner_supervisor_launch_args(
                             allowed_mcps=session.allowed_mcps,
                             allow_slash_commands=session.allow_slash_commands,
+                            workspace_read=workspace_read,
                         )
                         argv += sup_argv
                         turn.launch_cleanup = launch_cleanup
                     else:
-                        argv += supervisor_arguments()
+                        argv += supervisor_arguments(workspace_read=workspace_read)
                 elif self.allowed_tools:
                     argv += ["--allowedTools", ",".join(self.allowed_tools)]
                 if session.native_id:

@@ -222,7 +222,10 @@ class MSContractTests(unittest.TestCase):
         tool.validate({"tool": "dispatch", "task_id": "task", "input": {"task_revision": 1, "role": "code"}})
         tool.validate({"tool": "task_close", "task_id": "task", "input": {"task_revision": 1, "state": "done"}})
         tool.validate({"tool": "task_close", "task_id": "task", "input": {"task_revision": 1, "state": "dropped"}})
+        tool.validate({"tool": "read_file", "input": {"path": "notes.md"}})
+        tool.validate({"tool": "list_dir", "input": {}})
         for request in ({"tool": "wait"}, {"tool": "shell", "input": {}}, {"tool": "status", "input": {}},
+                        {"tool": "read_file", "input": {}}, {"tool": "list_dir", "input": {"recursive": True}},
                         {"tool": "dispatch", "input": {"task_revision": 1, "role": "code"}},
                         {"tool": "task_close", "input": {"task_revision": 1, "state": "done"}},
                         {"tool": "task_close", "task_id": "task",
@@ -255,8 +258,13 @@ class MSContractTests(unittest.TestCase):
         for field in run:
             with self.subTest(missing=field):
                 self.assertFalse(typed.is_valid(full | {"active_runs": [{k: v for k, v in run.items() if k != field}]}))
-        self.assertEqual(API["paths"]["/v1/supervisor/tools"]["post"]["responses"]["200"]["content"][
-            "application/json"]["schema"], {"$ref": "#/components/schemas/SupervisorStatus"})
+        response_schema = API["paths"]["/v1/supervisor/tools"]["post"]["responses"]["200"]["content"][
+            "application/json"]["schema"]
+        self.assertEqual(response_schema["oneOf"], [
+            {"$ref": "#/components/schemas/SupervisorStatus"},
+            {"$ref": "openapi.json#/components/schemas/WorkspaceReadResult"},
+            {"$ref": "openapi.json#/components/schemas/WorkspaceListResult"},
+        ])
         # GET /v1/status keeps both published shapes, closed as before; the typed fields stay out of it.
         public = LEGACY["paths"]["/v1/status"]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
         public = Draft202012Validator(public | {"components": LEGACY["components"]}, format_checker=FormatChecker())
@@ -272,12 +280,16 @@ class MSContractTests(unittest.TestCase):
         from core.connectors._supervisor_tools import COMMANDS, _problem, input_schema
         aligned = {"task": (LEGACY, "TaskInput"), "ask": (LEGACY, "DecisionInput"),
                    "task_close": (API, "TaskCloseInput"),
-                   "run": (LEGACY, "RunInput"), "dispatch": (API, "DispatchInput")}
-        self.assertEqual(list(COMMANDS), ["status", "ask", "task", "task_close", "dispatch", "run"])
+                   "run": (LEGACY, "RunInput"), "dispatch": (API, "DispatchInput"),
+                   "read_file": (LEGACY, "WorkspaceReadInput"), "list_dir": (LEGACY, "WorkspaceListInput")}
+        self.assertEqual(list(COMMANDS), ["status", "ask", "task", "task_close", "dispatch", "run",
+                                          "read_file", "list_dir"])
         self.assertEqual(input_schema("status")["properties"], {})
         good = {"task": {"title": "t", "owner_bot": "a" * 32, "change": True},
                 "ask": {"context": "q", "options": ["a", "b"], "recommend": "a"},
                 "task_close": {"task_revision": 1, "state": "done"},
+                "read_file": {"path": "notes.md", "start_line": 1, "end_line": 2},
+                "list_dir": {},
                 "dispatch": {"task_revision": 1, "role": "code"},
                 "run": {"task_id": "t", "executor": "e", "model": "m", "effort": "low", "session_id": "s",
                         "bot_version": 1, "task_revision": 1}}
@@ -291,6 +303,9 @@ class MSContractTests(unittest.TestCase):
                               {"task_revision": 1, "state": "running"},
                               {"task_revision": 1, "state": "done", "evidence": []},
                               {"task_revision": True, "state": "done"}],
+               "read_file": [{}, {"path": ""}, {"path": "a" * 513}, {"path": "a", "start_line": 0},
+                             {"path": "a", "end_line": False}],
+               "list_dir": [{"path": 1}, {"path": "a" * 513}, {"recursive": True}],
                "dispatch": [{"role": "code"}, {"task_revision": "1", "role": "code"}, {"task_revision": 0, "role": "code"},
                             {"task_revision": 1, "role": "bad role"}, {"task_revision": 1, "role": "code", "executor": "e"}],
                "run": [{"task_id": "t", "executor": "e", "model": "m", "effort": "low", "session_id": "s", "bot_version": "1",

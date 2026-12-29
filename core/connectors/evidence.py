@@ -2,8 +2,9 @@
 import logging
 import re
 
-from ._supervisor_launch import SUPERVISOR_ALLOWED
+from ._supervisor_launch import supervisor_allowed
 from .claude import ClaudeConnector
+from .supervisor import WORKSPACE_READ_ENV
 
 
 _LOG = logging.getLogger(__name__)
@@ -44,7 +45,7 @@ class EvidenceClaudeConnector(ClaudeConnector):
             _LOG.warning('supervisor tool check unverified: system/init did not report tools (cli %s)', version)
             return
         reported = {_safe(_TOOL_NAME, tool) for tool in tools}
-        allowed = set(SUPERVISOR_ALLOWED)
+        allowed = set(supervisor_allowed(turn.session.env.get(WORKSPACE_READ_ENV) == '1'))
         unexpected, missing = sorted(reported - allowed), sorted(allowed - reported)
         if unexpected or missing:
             detail = []

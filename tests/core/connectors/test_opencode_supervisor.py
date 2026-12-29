@@ -16,7 +16,7 @@ import uuid
 from core.backend import Backend, ledger, seed
 from core.connectors import ConnectorError, LeaseGate, Session
 from core.connectors._opencode_supervisor import (
-    OpenCodeSupervisorProbe, _config, _server_names, _verify_build, supervisor_mcp_servers)
+    OpenCodeSupervisorProbe, _config, _server_names, _verify_build, restricted_launch, supervisor_mcp_servers)
 from core.connectors._supervisor_launch import SUPERVISOR_CAPABILITIES, TOOL_SERVER
 from core.connectors.acp import ACPConnector, _Turn
 from core.connectors.wiring import production_connectors
@@ -681,6 +681,31 @@ class NativeSupervisorTests(unittest.TestCase):
 
 class OwnerPolicyProbeTests(unittest.TestCase):
     command = (sys.executable,)
+
+    def test_workspace_launch_proof_and_private_adapter_agree_on_the_two_tools(self):
+        from core.connectors._environment import child_environment
+
+        fake_home(self)
+        read_rules = [dict(action=name, resource='*', effect='allow')
+                      for name in ('anpai_read_file', 'anpai_list_dir')]
+        owner_build = dict(id='build', permissions=[DENY, *ALLOW, *read_rules])
+        probe = OpenCodeSupervisorProbe()
+        with patch('subprocess.run', side_effect=[response(SOURCES), response([owner_build])]):
+            plan, reason = probe.check(self.command, fresh=True, workspace_read=True)
+        self.assertIsNone(reason)
+        self.addCleanup(plan.env.cleanup)
+        self.assertEqual(json.loads(plan.env['OPENCODE_CONFIG_CONTENT'])['permissions'],
+                         [DENY, *ALLOW, *read_rules])
+        servers = supervisor_mcp_servers(callback(), workspace_read=True)
+        self.assertEqual(servers[0]['args'][-1], '--workspace-read')
+        self.assertEqual(restricted_launch(plan.env, servers, plan.command, child_environment('opencode'))[1],
+                         tuple(servers))
+        with self.assertRaises(ValueError):
+            restricted_launch(plan.env, supervisor_mcp_servers(callback()), plan.command,
+                              child_environment('opencode'))
+        with patch('subprocess.run', side_effect=[response(SOURCES), response([owner_build])]):
+            denied, _ = probe.check(self.command)
+        self.assertIsNone(denied)
 
     def test_allowed_mcps_enables_only_whitelisted_servers_and_disables_others(self):
         fake_home(self)

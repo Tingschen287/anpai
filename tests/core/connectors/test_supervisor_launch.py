@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -261,6 +262,37 @@ class SupervisorLaunchTests(unittest.TestCase):
         self.assertFalse({'Read', 'Glob', 'Grep'} & set(args))
         settings = json.loads(args[args.index('--settings') + 1])
         self.assertEqual(settings['env']['CLAUDE_CODE_DISABLE_FILE_MENTIONS'], '1')
+
+    def test_human_owner_workspace_reaches_the_mcp_adapter_and_typed_route(self):
+        from core.connectors._supervisor_tools import WORKSPACE_READ_ARG
+
+        path = self.root / 'ws' / 'studio' / 'notes.md'
+        path.write_text('合成看板\n', encoding='utf-8')
+        session, fence = self.session({**SUPERVISOR, 'workspace': 'studio'})
+        self.assertEqual(self.settle(session, self.send(session, fence)), 'succeeded')
+        args = self.calls()[0]['args']
+        self.assertEqual(args[args.index('--tools') + 1], '')
+        self.assertEqual(args[args.index('--allowedTools') + 1].split(','), [
+            'mcp__anpai__status', 'mcp__anpai__ask', 'mcp__anpai__task', 'mcp__anpai__task_close',
+            'mcp__anpai__dispatch', 'mcp__anpai__run', 'mcp__anpai__read_file', 'mcp__anpai__list_dir',
+        ])
+        self.assertFalse({'Read', 'Glob', 'Grep', 'Bash'} & set(args))
+        server = json.loads(args[args.index('--mcp-config') + 1])['mcpServers']['anpai']
+        self.assertEqual(server['args'][-1], WORKSPACE_READ_ARG)
+        call = {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                'params': {'name': 'read_file', 'arguments': {'input': {'path': 'notes.md'}}}}
+        run = subprocess.run([server['command'], *server['args']], input=json.dumps(call) + '\n',
+                             env=self.backend.environment(session['id']), text=True,
+                             capture_output=True, check=True, timeout=10)
+        result = json.loads(run.stdout)['result']
+        self.assertFalse(result['isError'])
+        self.assertEqual(json.loads(result['content'][0]['text'])['content'], '合成看板\n')
+
+        outsider, _ = self.session({**SUPERVISOR, 'name': 'untrusted', 'trust': 'external',
+                                    'workspace': 'studio'})
+        denied = self.http('POST', '/v1/supervisor/tools', {'tool': 'list_dir', 'input': {}},
+                           403, self.callback(outsider))
+        self.assertEqual(denied['error']['code'], 'FORBIDDEN')
 
     def test_supervisor_settings_disable_implicit_git_context(self):
         settings = json.loads(supervisor_arguments()[supervisor_arguments().index('--settings') + 1])
