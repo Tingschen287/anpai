@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from core.connectors.mcp_catalog import MAX_FILE_BYTES, discover_local_mcps, is_valid_mcp_name
 
@@ -140,6 +141,54 @@ class McpCatalogTests(unittest.TestCase):
         }), encoding='utf-8')
         self.assertEqual(discover_local_mcps(home=self.home), [
             {'name': 'alpha', 'sources': ['opencode'], 'transport': 'http'},
+        ])
+
+    def test_antigravity_config_discovers_and_upgrades_transports_without_decoding_values(self):
+        config = self.home / '.gemini/config/mcp_config.json'
+        config.parent.mkdir(parents=True)
+        command = 'fixture-command'
+        env_value = 'fixture-env-value'
+        url = 'https://example.invalid/fixture'
+        header = 'fixture-header-value'
+        contents = json.dumps({'mcpServers': {
+            'qiaoshou': {'command': command, 'env': {'EXAMPLE': env_value}},
+            'remote': {'url': url, 'headers': {'Authorization': header}},
+        }})
+        config.write_text(contents, encoding='utf-8')
+        expected = [
+            {'name': 'qiaoshou', 'sources': ['antigravity'], 'transport': 'stdio'},
+            {'name': 'remote', 'sources': ['antigravity'], 'transport': 'http'},
+        ]
+        with patch('core.connectors.mcp_catalog.json.loads', wraps=json.loads) as decode:
+            self.assertEqual(discover_local_mcps(home=self.home), expected)
+            for item in expected:
+                (self.home / '.gemini/antigravity-cli/mcp' / item['name']).mkdir(parents=True)
+            items = discover_local_mcps(home=self.home)
+            self.assertEqual(items, expected)
+        for value in (command, env_value, url, header):
+            self.assertNotIn(value, json.dumps(items))
+            for call in decode.call_args_list:
+                self.assertNotIn(value.encode(), call.args[0])
+        self.assertEqual(config.read_text(encoding='utf-8'), contents)
+
+    def test_antigravity_rejects_symlinked_config_and_keeps_directory_results(self):
+        (self.home / '.gemini/antigravity-cli/mcp/qiaoshou').mkdir(parents=True)
+        config = self.home / '.gemini/config/mcp_config.json'
+        config.parent.mkdir(parents=True)
+        target = self.home / 'linked-config.json'
+        target.write_text('{"mcpServers":{"qiaoshou":{"command":"fixture"}}}', encoding='utf-8')
+        config.symlink_to(target)
+        self.assertEqual(discover_local_mcps(home=self.home), [
+            {'name': 'qiaoshou', 'sources': ['antigravity'], 'transport': 'unknown'},
+        ])
+
+    def test_antigravity_keeps_directory_results_on_invalid_config(self):
+        (self.home / '.gemini/antigravity-cli/mcp/qiaoshou').mkdir(parents=True)
+        config = self.home / '.gemini/config/mcp_config.json'
+        config.parent.mkdir(parents=True)
+        config.write_text('{"mcpServers":{"qiaoshou":{"command":"fixture"}}', encoding='utf-8')
+        self.assertEqual(discover_local_mcps(home=self.home), [
+            {'name': 'qiaoshou', 'sources': ['antigravity'], 'transport': 'unknown'},
         ])
 
     def test_skips_symlinks_and_oversized_files_safely(self):

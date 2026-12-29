@@ -542,4 +542,42 @@ struct BotEditorUXTests {
         )
         #expect(uxAccessibilityMap(extHost)["bot-supervisor-tools-section"] == nil)
     }
+
+    @Test(arguments: ["playwright", " \tPlayWright\n"])
+    func legacyPlaywrightWarnsAndPointsToQiaoshou(_ name: String) throws {
+        let choice = LocalMCPChoice(name: name, sources: ["claude"], transport: "stdio", detectedLocally: true)
+        let warning = try #require(choice.riskWarning)
+        #expect(warning.contains("抢桌面焦点"))
+        #expect(warning.contains("代码执行风险"))
+        #expect(warning.contains("优先改选 qiaoshou"))
+    }
+
+    @Test(arguments: ["qiaoshou", "mail"])
+    func otherMCPsHaveNoRiskWarning(_ name: String) {
+        let choice = LocalMCPChoice(name: name, sources: ["claude"], transport: "stdio", detectedLocally: true)
+        #expect(choice.riskWarning == nil)
+    }
+
+    @Test(arguments: [
+        ("claude-code", "CLAUDE", "Claude"),
+        (" \tClaude\n", "CLAUDE", "Claude"),
+        ("opencode", "OpenCode", "OpenCode"),
+        ("codex", "CODEX", "Codex"),
+        ("antigravity", "Antigravity", "Antigravity"),
+        ("agy", "Antigravity", "Antigravity"),
+    ])
+    func sourceNoticeMatchesTheSelectedCLI(_ cli: String, _ source: String, _ label: String) {
+        let configured = LocalMCPChoice(name: "qiaoshou", sources: [source], transport: "stdio", detectedLocally: true)
+        let missing = LocalMCPChoice(name: "qiaoshou", sources: ["other"], transport: "stdio", detectedLocally: true)
+        #expect(configured.missingSourceNotice(forCLI: cli) == nil)
+        #expect(missing.missingSourceNotice(forCLI: cli) == "当前 \(label) 配置中未检测到此 MCP")
+    }
+
+    @Test func sourceNoticeSkipsUnknownCLIsAndUndetectedMCPs() {
+        let undetected = LocalMCPChoice(name: "qiaoshou", sources: [], transport: "", detectedLocally: false)
+        let configured = LocalMCPChoice(name: "qiaoshou", sources: ["codex"], transport: "stdio", detectedLocally: true)
+        #expect(undetected.missingSourceNotice(forCLI: "claude-code") == nil)
+        #expect(configured.missingSourceNotice(forCLI: "unknown-cli") == nil)
+        #expect(configured.missingSourceNotice(forCLI: "") == nil)
+    }
 }
