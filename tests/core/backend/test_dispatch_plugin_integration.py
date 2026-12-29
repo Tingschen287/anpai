@@ -210,6 +210,95 @@ class Integration(TaskFixture):
         self.assertIn('Mac', result['error']['message'])
         self.assertFalse(rows(self.store, 'SELECT id FROM runs'))
 
+    def test_candidate_cap_preserves_roster_order_and_real_stdio(self):
+        from core.backend._dispatch_advisory import Trial
+        from core.backend.dispatching import _role_policy
+
+        self.enable()
+        task = self.task(self.lead, headers=self.headers)
+        revision, settings, bots = _role_policy(self.backend, task, 'lookup')
+        original = list(bots)
+        for i in range(130):
+            name = f'extra-{i:03}'
+            bots[name] = bots[self.first['id']]
+            settings.executors[name] = {**settings.executors[self.first['id']], 'model': f'fixture-{i}'}
+        ask = self.host.advise_dispatch
+        sent = []
+
+        async def observe(plugin, params, **kwargs):
+            sent.append([candidate['bot_id'] for candidate in params['candidates']])
+            return await ask(plugin, params, **kwargs)
+
+        for pinned in (None, 'extra-129'):
+            with self.subTest(pinned=pinned), \
+                    patch('core.backend.dispatching._role_policy', return_value=(revision, settings, bots)), \
+                    patch.object(self.host, 'advise_dispatch', observe):
+                item = Trial(self.backend, self.config, 'lookup', pinned)
+                item.ask(task['id'], [])
+                expected = list(bots) if pinned is None else [pinned, *original, *list(bots)[len(original):-1]]
+                self.assertEqual(sent[-1], expected[:128])
+                self.assertTrue(item.audit['candidates_truncated'])
+                self.assertIsNone(item.audit['fallback_reason'], item.audit)
+                self.assertEqual(item.audit['plugin_choice'], pinned or self.second['id'])
+
+    def test_configured_mac_thresholds_and_missing_defaults(self):
+        self.enable()
+        from core.backend._dispatch_advisory import Trial
+        from core.backend.dispatching import DispatchBlocked
+
+        healthy = dict(cpu_pct=20, mem_pct=20, age_s=0.1, slots_used=0, slots_max=3, net_ok=True, samples=1)
+        task = self.task(self.lead, headers=self.headers)
+        config_path = self.policy / 'dispatch-config.json'
+        cases = [
+            ({'mac_cpu_pct': 20}, {}, 409),
+            ({'mac_cpu_pct': 90}, {'cpu_pct': 85}, 201),
+            ({'mac_mem_pct': 20}, {}, 409),
+            ({'stale_after_s': 0.5}, {'age_s': 1}, 409),
+            (None, {'cpu_pct': 80}, 409),
+            (None, {'mem_pct': 80}, 409),
+            (None, {'age_s': 31}, 409),
+            (None, {'age_s': 30, 'cpu_pct': 79, 'mem_pct': 79}, 201),
+        ]
+        for routing, mac_fields, expected in cases:
+            with self.subTest(routing=routing, mac=mac_fields):
+                if routing is None:
+                    config_path.unlink(missing_ok=True)
+                else:
+                    config_path.write_text(json.dumps({'routing': routing}))
+                metrics = dict(metrics_available=True, laptop=healthy, mac={**healthy, **mac_fields})
+                with patch('core.backend._dispatch_advisory.read_host_metrics', return_value=metrics):
+                    item = Trial(self.backend, self.config, 'lookup', None)
+                    item.ask(task['id'], [])
+                self.assertTrue(item.ranked, item.audit)
+                if expected == 409:
+                    with self.assertRaises(DispatchBlocked) as blocked:
+                        item.check(self.second['id'], 'kimi-b', final=True)
+                    self.assertEqual(blocked.exception.reason, 'MAC_UNAVAILABLE')
+                else:
+                    item.check(self.second['id'], 'kimi-b', final=True)
+
+    def test_mac_thresholds_from_committed_policy(self):
+        from core.backend._dispatch_advisory import _source
+
+        repo = self.directory / 'threshold-repo'
+        target = repo / 'skills/dispatch'
+        routing = base_routing()
+        routing['roles']['lookup'] = {'primary': ['exec-b', 'exec-a']}
+        write_policy_dir(target, routing=routing, config={'routing': {'mac_cpu_pct': 20}})
+        git(repo, 'init', '-b', 'main')
+        commit_policy(repo)
+        (target / 'dispatch-config.json').write_text('{"routing":{"mac_cpu_pct":99}}')
+        _, _, thresholds = _source({'policy_repo': str(repo)}, time.monotonic() + 5, thresholds=True)
+        self.assertEqual(thresholds, dict(mac_cpu_pct=20, mac_mem_pct=80, stale_after_s=30))
+
+    def test_unreadable_or_invalid_mac_config_falls_back(self):
+        from core.backend._dispatch_advisory import mac_thresholds
+
+        for raw in (None, b'bad JSON', b'null', b'{"routing":[]}',
+                    b'{"routing":{"mac_cpu_pct":true,"mac_mem_pct":101,"stale_after_s":0}}'):
+            with self.subTest(raw=raw):
+                self.assertEqual(mac_thresholds(raw), dict(mac_cpu_pct=80, mac_mem_pct=80, stale_after_s=30))
+
     def test_unregistered_without_eligible_alternative(self):
         self.enable()
         self.call('put_dispatch_rules', {'roles': {'lookup': {'primary': []}}, 'rules': []},

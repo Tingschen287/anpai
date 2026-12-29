@@ -349,6 +349,25 @@ class ManifestAndBoundaryTests(PluginTestCase):
 
 
 class RuleAndSelectionTests(PluginTestCase):
+    def test_current_routing_model_tiers(self):
+        expected = {
+            "gemini-4-neon-high": "frontier",
+            "gemini-4-hydrogen-xhigh": "frontier",
+            "gemini-helium-high": "balanced",
+            "gemini-3.8-flash": "economy",
+            "MiniMax-M4": "balanced",
+            "jwipc/k3.2-flash": "balanced",
+            "jwipc/deepseek-v4.1-flash": "balanced",
+            "jwipc/deepseek-v4.1-flash-1214": "balanced",
+            "jwipc/DeepSeek-Flash": "balanced",
+            "jwipc/glm-5.3": "balanced",
+            "jwipc/muse-ember-1.1": "balanced",
+            "opencode-go/deepseek-v4.1-flash": "balanced",
+            "opencode/deepseek-v4.1-flash-free": "economy",
+            "opencode/muse-ember-1.1-free": "economy",
+        }
+        self.assertEqual({model: pa.CAPABILITY_TIERS.get(model) for model in expected}, expected)
+
     def test_base_primary_overflow_and_strategies(self):
         adapter = self.snapshot_adapter()
         params = make_params()

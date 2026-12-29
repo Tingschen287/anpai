@@ -3,7 +3,9 @@ import asyncio
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
+import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -22,9 +24,34 @@ _MODEL_PART = r'[a-zA-Z0-9][a-zA-Z0-9_.:+@-]{0,63}'
 _MODEL = re.compile(rf'{_MODEL_PART}(?:/{_MODEL_PART})?')
 _ID = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.:+@-]{0,127}')
 _EFFORT = re.compile(rf'{_ID.pattern}|低|中|高|更高|最高')
+_CANDIDATE_LIMIT = 128
+_MAC_DEFAULTS = dict(mac_cpu_pct=80, mac_mem_pct=80, stale_after_s=30)
 
 
-def _source(config, deadline):
+def mac_thresholds(raw=None):
+    """Read optional admission thresholds from dispatch-config.json bytes."""
+    try:
+        routing = json.loads(raw).get('routing', {})
+    except (AttributeError, TypeError, ValueError, RecursionError):
+        return _MAC_DEFAULTS.copy()
+    thresholds = _MAC_DEFAULTS.copy()
+    if isinstance(routing, dict):
+        for key in thresholds:
+            value = routing.get(key)
+            limit = math.inf if key == 'stale_after_s' else 100
+            if type(value) in (int, float) and 0 < value <= limit and value != math.inf:
+                thresholds[key] = value
+    return thresholds
+
+
+def mac_unavailable(metrics, thresholds):
+    mac = (metrics or {}).get('mac')
+    return (not mac or not mac['net_ok'] or mac['age_s'] > thresholds['stale_after_s']
+            or mac['cpu_pct'] >= thresholds['mac_cpu_pct'] or mac['mem_pct'] >= thresholds['mac_mem_pct']
+            or mac['slots_used'] >= mac['slots_max'])
+
+
+def _source(config, deadline, *, thresholds=False):
     """Bind a plugin version to independent kernel reads of the same policy."""
     directory = config.get('policy_dir') or config.get('policy_path')
     repo = config.get('policy_repo')
@@ -46,9 +73,15 @@ def _source(config, deadline):
         if not re.fullmatch('[0-9a-f]{40,64}', version):
             raise ValueError
         routing, owner = (git('cat-file', 'blob', f'{version}:{subdir}/{f}') for f in _FILES[:2])
-        return version, load_hard_rules(owner, routing)
+        raw = None
+        if thresholds:
+            try:
+                raw = git('cat-file', 'blob', f'{version}:{subdir}/dispatch-config.json')
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return version, load_hard_rules(owner, routing), mac_thresholds(raw)
     if not directory:
-        return None, None
+        return None, None, mac_thresholds()
     root = Path(directory)
     if not root.is_absolute():
         raise ValueError
@@ -60,10 +93,15 @@ def _source(config, deadline):
             data = (root / name).read_bytes()
         except FileNotFoundError:
             digest.update(b'<absent>\0')
+        except OSError:
+            if name != 'dispatch-config.json':
+                raise
+            digest.update(b'<unreadable>\0')
         else:
             digest.update(hashlib.sha256(data).digest())
             blobs[name] = data
-    return digest.hexdigest(), load_hard_rules(blobs['owner-rules.json'], blobs.get('routing.json'))
+    return (digest.hexdigest(), load_hard_rules(blobs['owner-rules.json'], blobs.get('routing.json')),
+            mac_thresholds(blobs.get('dispatch-config.json') if thresholds else None))
 
 
 class Trial:
@@ -119,12 +157,19 @@ class Trial:
                 or self.pinned and self.pinned not in self.versions):
             self.discard('invalid_candidate')
             return
+        if len(candidates) > _CANDIDATE_LIMIT:
+            # Preserve roster order (bot rowid), keeping a pinned bot in the request.
+            if self.pinned:
+                candidates.sort(key=lambda candidate: candidate['bot_id'] != self.pinned)
+            candidates = candidates[:_CANDIDATE_LIMIT]
+            self.audit['candidates_truncated'] = True
+        candidate_ids = {candidate['bot_id'] for candidate in candidates}
         project = (task.get('graph_ref') or {}).get('project')
         if not project or not self.safe(project):
             project = None
         rounds = rows(self.backend.store, "SELECT COUNT(DISTINCT run_watermark) AS n FROM reviews "
                       "WHERE task_id=? AND verdict='rework'", task_id)[0]['n']
-        self.version, _ = _source(self.config, deadline)
+        self.version, _, _ = _source(self.config, deadline)
         self.access_revision = self.backend.store.get_plugin_access('dispatch')['revision']
         self.metrics = read_host_metrics(self.config.get('metrics_db'), timeout=max(0, deadline - time.monotonic()))
         params = dict(request_id=self.audit['request_id'], role=self.role, project_key=project,
@@ -158,7 +203,7 @@ class Trial:
         self.audit['policy_version'] = version
         ranked = {r['bot_id']: r for r in result['ranked']}
         if len(ranked) != len(result['ranked']) or any(
-                k not in settings.executors or k in attempted or self.pinned and k != self.pinned
+                k not in candidate_ids or k in attempted or self.pinned and k != self.pinned
                 or any(r[f] != settings.executors[k][f] for f in ('model', 'effort'))
                 for k, r in ranked.items()):
             self.discard('invalid_candidate')
@@ -176,7 +221,7 @@ class Trial:
     def verify(self, revision, bots):
         from .dispatching import DispatchBlocked
         try:
-            version, self.snapshot = _source(self.config, time.monotonic() + .2)
+            version, self.snapshot, _ = _source(self.config, time.monotonic() + .2)
         except Exception:
             raise DispatchBlocked('selection', 'HARD_RULES_UNAVAILABLE', '无法核实当前硬禁令。',
                                   '请检查派工策略来源。') from None
@@ -195,7 +240,9 @@ class Trial:
         try:
             rules = self.snapshot
             if final:
-                version, rules = _source(self.config, time.monotonic() + .2)
+                needs_mac_gate = self.active and not self.pause and bool(self.ranked or self.gap)
+                version, rules, thresholds = _source(self.config, time.monotonic() + .2,
+                                                     thresholds=needs_mac_gate)
             if rules:
                 decision = evaluate_hard_bans(rules, role=self.role, executor_name=name, model=model,
                                               at=datetime.now(timezone.utc), match_registered_model=True,
@@ -213,13 +260,11 @@ class Trial:
             return
         if self.pause:
             raise DispatchBlocked('selection', 'POLICY_PAUSE', '派工策略建议暂停。', '请核对策略与本机状态。')
-        host = self.ranked.get(name, {}).get('recommended_host')
-        if host or self.gap or self.ranked:
-            mac = self.metrics['mac']
-            if (not mac or not mac['net_ok'] or mac['age_s'] > 30 or mac['cpu_pct'] >= 80
-                    or mac['mem_pct'] >= 80 or mac['slots_used'] >= mac['slots_max']):
-                raise DispatchBlocked('admission', 'MAC_UNAVAILABLE', 'Mac 指标缺失、负载过高或槽位已满。',
-                                      '请确认 Mac 空闲后再派工。')
+        # Phase one always records actual_host='mac'. The plugin checks its target
+        # host, so a laptop recommendation still needs the kernel's Mac gate.
+        if (self.gap or self.ranked) and mac_unavailable(self.metrics, thresholds):
+            raise DispatchBlocked('admission', 'MAC_UNAVAILABLE', 'Mac 指标缺失、负载过高或槽位已满。',
+                                  '请确认 Mac 空闲后再派工。')
 
     def selected(self, run):
         name = run['executor']
