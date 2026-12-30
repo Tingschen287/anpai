@@ -321,6 +321,9 @@ private actor ConversationTransport: APITransport {
     var turnState = "succeeded"
     var replayTurnFailure = false
     var historyTurnID: String?
+    var customHistory: [[String: Any]]?
+    var customTurnStates: [String: String] = [:]
+    var customBodies: [String: (path: String, text: String)] = [:]
     var historyWithBackgroundRun = false
     var holdHistory = false
     var historyResponse: CheckedContinuation<Void, Never>?
@@ -360,6 +363,12 @@ private actor ConversationTransport: APITransport {
     func finishHistory() { historyResponse?.resume(); historyResponse = nil }
     func failHistory() { historyReadFails = true }
     func appendHistory() { newHistory = true }
+    func configureHistory(_ rows: [[String: Any]], turnStates: [String: String],
+                          bodies: [String: (path: String, text: String)]) {
+        customHistory = rows
+        customTurnStates = turnStates
+        customBodies = bodies
+    }
     var ownLease = false
     var leaseTime: Date?
     var expires = Date.distantPast
@@ -597,6 +606,10 @@ private actor ConversationTransport: APITransport {
                     signal(.heldHistory)
                 }
             }
+            if let customHistory {
+                object = ["items": customHistory, "next_after": NSNull()]
+                break
+            }
             if historyWithBackgroundRun {
                 var dispatch = msg("dispatch-t1", from: "supervisor", to: "bot", body: "a")
                 dispatch["kind"] = "dispatch"
@@ -647,7 +660,20 @@ private actor ConversationTransport: APITransport {
             if rejectResume { throw APIClientError.remote(status: 409, code: "CONFLICT") }
             if dropResume { dropResume = false; throw URLError(.networkConnectionLost) }
             object = session("s2", state: "starting")
-        default: throw URLError(.badServerResponse)
+        default:
+            if !post, path.hasPrefix("/v1/content/"),
+               let body = customBodies[String(path.dropFirst("/v1/content/".count))] {
+                let sha = String(path.dropFirst("/v1/content/".count))
+                object = ["body_ref": ["path": body.path, "sha256": sha], "text": body.text, "media_type": "text/plain"]
+                break
+            }
+            if !post, path.hasPrefix("/v1/sessions/s1/turns/"),
+               let state = customTurnStates[String(path.dropFirst("/v1/sessions/s1/turns/".count))] {
+                let id = String(path.dropFirst("/v1/sessions/s1/turns/".count))
+                object = ["id": id, "session_id": "s1", "state": state, "started_at": "2026-11-09T00:00:00Z"]
+                break
+            }
+            throw URLError(.badServerResponse)
         }
         return (try JSONSerialization.data(withJSONObject: object), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
     }
@@ -4717,6 +4743,47 @@ private actor DecisionCardService: APITransport {
             var badSession = baseSession
             badSession.origin = origin
             expectRejected(baseNotice, session: badSession)
+        }
+    }
+
+    @Test func historyReloadClassifiesOwnerNoticeForMarkdown() async throws {
+        func reload(trust: String, hop: Int) async throws -> (ConversationModel, URL) {
+            let (model, transport, _, token) = try setup()
+            let notice: [String: Any] = [
+                "mid": "n1", "thread": "s1", "from": "local", "to": "bot", "kind": "notice",
+                "body_ref": ref("c"), "trust": trust, "hop": hop,
+            ]
+            let reply: [String: Any] = [
+                "mid": "r1", "thread": "s1", "from": "bot", "to": "local", "kind": "handoff",
+                "body_ref": ref("d"), "trust": "owner", "hop": 0,
+            ]
+            await transport.configureHistory(
+                [
+                    ["seq": 1, "session_id": "s1", "created_at": "2026-12-30T00:00:00Z",
+                     "turn_id": "t-decision", "message": notice],
+                    ["seq": 2, "session_id": "s1", "created_at": "2026-12-30T00:00:01Z",
+                     "turn_id": "t-decision", "message": reply],
+                ],
+                turnStates: ["t-decision": "succeeded"],
+                bodies: [
+                    String(repeating: "c", count: 64): ("content/c", "待收答复\nDecision-ID: d1"),
+                    String(repeating: "d", count: 64): ("content/d", "**已签答**\n- 执行 `pytest` 通过"),
+                ]
+            )
+            #expect(await model.loadHistory("s1"))
+            return (model, token)
+        }
+
+        let (model, token) = try await reload(trust: "owner", hop: 0)
+        #expect(model.currentTurns.first { $0.id == "t-decision" }?.kind == .conversation)
+        #expect(model.history.first { $0.id == "r1" }?.richText != nil)
+        try? FileManager.default.removeItem(at: token)
+
+        for (trust, hop) in [("external", 0), ("owner", 1)] {
+            let (unconfirmed, token) = try await reload(trust: trust, hop: hop)
+            #expect(unconfirmed.currentTurns.first { $0.id == "t-decision" }?.kind == .unknown)
+            #expect(unconfirmed.history.first { $0.id == "r1" }?.richText == nil)
+            try? FileManager.default.removeItem(at: token)
         }
     }
 
