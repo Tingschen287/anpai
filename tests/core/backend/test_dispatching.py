@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from core.api import APIError
-from core.backend import Backend, dispatching, ledger, sessions as session_backend
+from core.backend import Backend, briefs, dispatching, ledger, sessions as session_backend
 from core.backend.events import rows
 from core.connectors.service import ClaudeCode
 from core.store import StoreError
@@ -45,6 +45,33 @@ class DispatchingTests(TaskFixture):
         self.worker = Worker()
         self.backend = Backend(self.store, self.directory, {'fake': self.worker})
         self.addCleanup(self.backend.close)
+
+    def test_registered_changed_brief_identifies_version_owner(self):
+        root = self.directory.parent / 'workspace'
+        path = 'test/shared.md'
+        (root / path).write_text('changed content', encoding='utf-8')
+        definition = {'name': ' Worker-A ', 'brief': path}
+        with patch.object(self.backend.dispatch_ledger, 'verify_brief', return_value=False):
+            with self.assertRaises(APIError) as caught:
+                briefs.registered(self.backend, {'id': 'worker', 'name': 'Other'}, definition, 1, 'fake')
+        error = caught.exception
+        self.assertEqual((error.status, error.code), (409, 'CONFLICT'))
+        self.assertIn('岗位说明摘要已变更（Worker-A：test/shared.md）', error.message)
+        self.assertNotIn(str(root), error.message)
+        self.assertNotIn('changed content', error.message)
+
+    def test_registered_unreadable_brief_only_shows_safe_details(self):
+        hint = '请在 Bot 设置中登记工作区内的 UTF-8 文件。'
+        for path, name, label in (
+            ('test/missing.md', 'Worker-B', '（Worker-B：test/missing.md）'),
+            ('../secret', 'Worker-B', '（Worker-B）'),
+            ('/etc/passwd', 'Worker-B', '（Worker-B）'),
+            ('bad\x00path', '', ''),
+            ('test/missing.md', '/private/example', '（test/missing.md）'),
+        ):
+            with self.subTest(path=path), self.assertRaises(APIError) as caught:
+                briefs.registered(self.backend, {'name': name}, {'brief': path}, 1, 'fake')
+            self.assertEqual(caught.exception.message, f'岗位说明不可读{label}。{hint}')
 
     def wait_for_runs(self, count):
         deadline = time.monotonic() + 5

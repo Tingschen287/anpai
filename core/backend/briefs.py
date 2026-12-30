@@ -30,7 +30,7 @@ def workspace(backend, cli=None):
     return Path(root).resolve()
 
 
-def _read(backend, brief, cli, *, missing_ok=False):
+def _read(backend, brief, cli, *, missing_ok=False, label=""):
     try:
         if not valid_path(brief):
             raise ValueError
@@ -62,7 +62,7 @@ def _read(backend, brief, cli, *, missing_ok=False):
             return None
     except (OSError, ValueError, RuntimeError):
         pass
-    raise APIError(409, 'CONFLICT', '岗位说明不可读。请在 Bot 设置中登记工作区内的 UTF-8 文件。')
+    raise APIError(409, 'CONFLICT', f'岗位说明不可读{label}。请在 Bot 设置中登记工作区内的 UTF-8 文件。')
 
 
 def pin_if_readable(backend, bot):
@@ -78,9 +78,18 @@ def pin_if_readable(backend, bot):
 
 
 def registered(backend, bot, definition, version, cli):
-    text, digest = _read(backend, definition.get('brief'), cli)
+    name = (definition.get('name') or bot.get('name') or '').strip()
+    if not name.isprintable() or '/' in name or '\\' in name:
+        name = ''
+    brief = definition.get('brief')
+    brief_path = brief.strip() if isinstance(brief, str) else ''
+    if not valid_path(brief_path) or not valid_path(brief):
+        brief_path = ''
+    details = '：'.join(part for part in (name, brief_path) if part)
+    label = f'（{details}）' if details else ''
+    text, digest = _read(backend, brief, cli, label=label)
     if not backend.dispatch_ledger.verify_brief(bot['id'], version, digest):
-        raise APIError(409, 'CONFLICT', '岗位说明摘要已变更。请保存新 Bot 版本后重试。')
+        raise APIError(409, 'CONFLICT', f'岗位说明摘要已变更{label}。请保存该员工的新 Bot 版本后重试。')
     filtered = redact(text, secrets=backend.intake.files.secrets)
     return f'岗位说明 · Bot v{version} · SHA-256 {digest}\n{filtered}\n\n'
 
