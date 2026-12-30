@@ -609,3 +609,134 @@ import Testing
         #expect(confirmed([hoppedInput, supervisorReply], turns: [handoffTurn]).isEmpty)
     }
 }
+
+extension ChatRichTextTests {
+    @Test func systemNoticeSummaryParsesDecisionAnswersAndHidesMachineIDs() {
+        let receipt = """
+            待收答复
+            Decision-ID: dec-abc123456
+            request_id: req-999999
+            问题：是否合并分支 #49B 到主干？
+            附：已完成对比度验证。
+            签答：同意合并
+            """
+        let parsed = SystemNoticeSummary.parse(receipt)
+        #expect(parsed.kind == .decisionAnswer(expired: false))
+        #expect(parsed.hasDetails)
+        #expect(parsed.headline == "已签答「是否合并分支 #49B 到主干？」：同意合并")
+        #expect(!parsed.headline.contains("Decision-ID"))
+        #expect(!parsed.headline.contains("dec-abc123456"))
+        #expect(!parsed.headline.contains("request_id"))
+        #expect(parsed.rawDetail.contains("Decision-ID: dec-abc123456"))
+
+        let expired = SystemNoticeSummary.parse("待收答复（已过期）\nDecision-ID: d-old\n问题：旧问题\n签答：跳过")
+        #expect(expired.kind == .decisionAnswer(expired: true))
+        #expect(expired.headline == "已过期答复「旧问题」：跳过")
+        #expect(!expired.headline.contains("d-old"))
+
+        let background = SystemNoticeSummary.parse("待收后台结果\nRun-ID: r-1\n结局：succeeded\nDecision-ID: d-2\n问题：巡检任务\n决定状态：answered")
+        #expect(background.kind == .backgroundResult)
+        #expect(background.hasDetails)
+        #expect(background.headline.contains("succeeded"))
+        #expect(!background.headline.contains("Run-ID"))
+        #expect(!background.headline.contains("Decision-ID"))
+    }
+
+    @Test func systemNoticeSummaryHandlesGenericAndMalformedInputsSafely() {
+        let single = SystemNoticeSummary.parse("会话已自动恢复")
+        #expect(single.kind == .generic)
+        #expect(single.headline == "会话已自动恢复")
+        #expect(!single.hasDetails)
+
+        let multi = SystemNoticeSummary.parse("request_id: abc\n任务已重新排队\n第二行详情")
+        #expect(multi.kind == .generic)
+        #expect(multi.headline == "任务已重新排队")
+        #expect(multi.hasDetails)
+        #expect(!multi.headline.contains("request_id"))
+
+        let empty = SystemNoticeSummary.parse("   \n\t  ")
+        #expect(empty.kind == .generic)
+        #expect(empty.headline == "系统通知")
+        #expect(!empty.hasDetails)
+        #expect(empty.rawDetail.isEmpty)
+
+        let malformed = SystemNoticeSummary.parse("待收答复\nDecision-ID: only-id")
+        #expect(malformed.kind == .decisionAnswer(expired: false))
+        #expect(malformed.headline == "已签答")
+        #expect(malformed.hasDetails)
+    }
+
+    @Test func richReplyBlockTopSpacingPreservesTypographicHierarchy() throws {
+        let p1 = ChatRichText.Block.paragraph([.text("段一")])
+        let p2 = ChatRichText.Block.paragraph([.text("段二")])
+        let h = ChatRichText.Block.heading(2, [.text("标题")])
+        let li1 = ChatRichText.Block.item("•", [.text("项一")])
+        let li2 = ChatRichText.Block.item("•", [.text("项二")])
+        let q1 = ChatRichText.Block.quote(1, [.text("引一")])
+        let q2 = ChatRichText.Block.quote(1, [.text("引二")])
+        let code = ChatRichText.Block.fencedCode(language: "swift", text: "let x = 1\n")
+        let table = ChatRichText.Block.table([.leading], [[[.text("头")]], [[.text("值")]]])
+        let divider = ChatRichText.Block.divider
+
+        // First block has zero top spacing.
+        for block in [p1, h, li1, q1, code, table, divider] {
+            #expect(ChatRichText.blockTopSpacing(previous: nil, current: block) == 0)
+        }
+        // Paragraph gap > list item gap.
+        let paragraphGap = ChatRichText.blockTopSpacing(previous: p1, current: p2)
+        let listItemGap = ChatRichText.blockTopSpacing(previous: li1, current: li2)
+        #expect(paragraphGap == 12)
+        #expect(listItemGap == 5)
+        #expect(paragraphGap > listItemGap)
+        // Heading top margin > heading bottom proximity margin.
+        let headingTop = ChatRichText.blockTopSpacing(previous: p1, current: h)
+        let headingBottomParagraph = ChatRichText.blockTopSpacing(previous: h, current: p1)
+        let headingBottomList = ChatRichText.blockTopSpacing(previous: h, current: li1)
+        #expect(headingTop >= 14)
+        #expect(headingTop > headingBottomParagraph)
+        #expect(headingTop > headingBottomList)
+        #expect(headingBottomParagraph == 6)
+        // Entering/leaving lists & containers.
+        #expect(ChatRichText.blockTopSpacing(previous: p1, current: li1) == 10)
+        #expect(ChatRichText.blockTopSpacing(previous: li1, current: p1) == 10)
+        #expect(ChatRichText.blockTopSpacing(previous: p1, current: q1) == 12)
+        #expect(ChatRichText.blockTopSpacing(previous: q1, current: q2) == 4)
+        #expect(ChatRichText.blockTopSpacing(previous: p1, current: code) == 12)
+        #expect(ChatRichText.blockTopSpacing(previous: p1, current: table) == 12)
+        #expect(ChatRichText.blockTopSpacing(previous: p1, current: divider) == 12)
+        // Blank spacer recognition.
+        #expect(ChatRichText.isBlankSpacer(.paragraph([.text("")])))
+        #expect(ChatRichText.isBlankSpacer(.paragraph([.text("  \t")])))
+        #expect(!ChatRichText.isBlankSpacer(p1))
+    }
+
+    @Test func replyBubbleAdaptiveWidthHugsShortTextAndExpandsStructuredReplies() throws {
+        let shortDoc = try #require(ChatRichText.parse("好的，已收到。"))
+        #expect(!shortDoc.prefersFullReadingWidth)
+
+        for structured in ["- 列表项", "> 引用", "## 标题", "```swift\nlet a = 1\n```", "| A | B |\n|---|---|\n| 1 | 2 |", "---"] {
+            let doc = try #require(ChatRichText.parse(structured))
+            #expect(doc.prefersFullReadingWidth, "expected full width for: \(structured)")
+        }
+
+        let maxW: CGFloat = 768
+        let padX: CGFloat = Metrics.chatReplyPaddingX
+        let shortW = ReplyBubbleLayout.width(maxWidth: maxW, natural: 48, padX: padX, expands: false)
+        #expect(shortW == 48 + padX * 2)
+        #expect(shortW < maxW)
+
+        let longW = ReplyBubbleLayout.width(maxWidth: maxW, natural: 2000, padX: padX, expands: false)
+        #expect(longW == maxW)
+
+        let expandedW = ReplyBubbleLayout.width(maxWidth: maxW, natural: 48, padX: padX, expands: true)
+        #expect(expandedW == maxW)
+    }
+
+    @Test func inlineCodeUsesSubtleFillAndSmallerMonoFont() {
+        for dark in [false, true] {
+            let run = ChatRichText.attributed([.code("file.swift")], dark: dark)
+            #expect(run.font == .system(size: Metrics.chatBody - 1, design: .monospaced))
+            #expect(run.backgroundColor == ChatPalette.inlineCodeFill(dark: dark))
+        }
+    }
+}

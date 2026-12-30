@@ -532,8 +532,8 @@ extension ChatRichText {
             case .code(let value), .boldCode(let value):
                 var run = AttributedString(DisplayText.literal(value))
                 if case .boldCode = span { run.inlinePresentationIntent = .stronglyEmphasized }
-                run.font = .system(size: 13, design: .monospaced)
-                run.backgroundColor = ChatPalette.surface(.hover, dark: dark)
+                run.font = .system(size: Metrics.chatBody - 1, design: .monospaced)
+                run.backgroundColor = ChatPalette.inlineCodeFill(dark: dark)
                 text += run
             case .link(let label, let url, let host):
                 let target = label == url.absoluteString ? label : "\(label) (\(host))"
@@ -545,6 +545,63 @@ extension ChatRichText {
         }
         return text
     }
+
+    static func isBlankSpacer(_ block: Block) -> Bool {
+        if case .paragraph(let spans) = block {
+            return spans.allSatisfy {
+                if case .text(let value) = $0 { return value.allSatisfy { $0 == " " || $0 == "\t" } }
+                return false
+            }
+        }
+        return false
+    }
+
+    /// True when the reply holds structural blocks that read best at full bubble width.
+    var prefersFullReadingWidth: Bool {
+        blocks.contains { block in
+            switch block {
+            case .fencedCode, .table, .divider, .heading, .item, .indentedItem, .quote:
+                true
+            case .paragraph:
+                false
+            }
+        }
+    }
+
+    /// Vertical spacing above `current` based on its sibling block `previous` (0 for the first block).
+    static func blockTopSpacing(previous: Block?, current: Block) -> CGFloat {
+        guard let previous else { return 0 }
+        func isList(_ block: Block) -> Bool {
+            switch block {
+            case .item, .indentedItem: true
+            default: false
+            }
+        }
+        func isContainer(_ block: Block) -> Bool {
+            switch block {
+            case .quote, .fencedCode, .table, .divider: true
+            default: false
+            }
+        }
+        if case .heading = previous {
+            if case .heading = current { return 12 }
+            return 6
+        }
+        if case .heading = current {
+            return 16
+        }
+        if isList(previous) && isList(current) {
+            return 5
+        }
+        if isContainer(previous) || isContainer(current) {
+            if case .quote = previous, case .quote = current { return 4 }
+            return 12
+        }
+        if isList(previous) || isList(current) {
+            return 10
+        }
+        return 12
+    }
 }
 
 private struct RichReply: View {
@@ -552,14 +609,77 @@ private struct RichReply: View {
     let source: String
     let width: CGFloat
     let dark: Bool
+    var expandToWidth: Bool = true
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(document.blocks.indices, id: \.self) { index in
-                block(document.blocks[index])
+    private struct RenderItem {
+        enum Kind {
+            case single(ChatRichText.Block)
+            case quoteGroup([(depth: Int, spans: [ChatRichText.Span])])
+        }
+        let kind: Kind
+        let topSpacing: CGFloat
+    }
+
+    private var renderItems: [RenderItem] {
+        var items: [RenderItem] = []
+        var previous: ChatRichText.Block?
+        var i = 0
+        let blocks = document.blocks
+        while i < blocks.count {
+            let current = blocks[i]
+            if ChatRichText.isBlankSpacer(current) {
+                i += 1
+                continue
+            }
+            let top = ChatRichText.blockTopSpacing(previous: previous, current: current)
+            if case .quote(let depth, let spans) = current {
+                var lines: [(depth: Int, spans: [ChatRichText.Span])] = [(depth, spans)]
+                var lastQuote: ChatRichText.Block = current
+                var j = i + 1
+                while j < blocks.count {
+                    if case .quote(let nextDepth, let nextSpans) = blocks[j] {
+                        lines.append((nextDepth, nextSpans))
+                        lastQuote = blocks[j]
+                        j += 1
+                    } else {
+                        break
+                    }
+                }
+                items.append(RenderItem(kind: .quoteGroup(lines), topSpacing: top))
+                previous = lastQuote
+                i = j
+            } else {
+                items.append(RenderItem(kind: .single(current), topSpacing: top))
+                previous = current
+                i += 1
             }
         }
-        .frame(width: width, alignment: .leading)
+        return items
+    }
+
+    var body: some View {
+        let items = renderItems
+        let stack = VStack(alignment: .leading, spacing: 0) {
+            ForEach(items.indices, id: \.self) { index in
+                let item = items[index]
+                Group {
+                    switch item.kind {
+                    case .single(let blockItem):
+                        block(blockItem)
+                    case .quoteGroup(let lines):
+                        quoteGroup(lines)
+                    }
+                }
+                .padding(.top, item.topSpacing)
+            }
+        }
+        Group {
+            if expandToWidth {
+                stack.frame(width: width, alignment: .leading)
+            } else {
+                stack
+            }
+        }
         .textSelection(.enabled)
         .environment(\.openURL, OpenURLAction { url in
             ChatRichText.destination(url.absoluteString) == url ? .systemAction : .discarded
@@ -576,51 +696,95 @@ private struct RichReply: View {
         Text(ChatRichText.attributed(spans, dark: dark))
     }
 
+    private func quoteGroup(_ lines: [(depth: Int, spans: [ChatRichText.Span])]) -> some View {
+        let baseDepth = lines.map(\.depth).min() ?? 1
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return VStack(alignment: .leading, spacing: 4) {
+            ForEach(lines.indices, id: \.self) { index in
+                let line = lines[index]
+                inline(line.spans)
+                    .lineSpacing(5.5)
+                    .padding(.leading, CGFloat(max(0, line.depth - baseDepth)) * 12)
+            }
+        }
+        .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+        .padding(.vertical, 8)
+        .padding(.leading, 15)
+        .padding(.trailing, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(ChatPalette.quoteFill(dark: dark), in: shape)
+        .overlay(alignment: .leading) {
+            Capsule()
+                .fill(ChatPalette.ink(.mute, dark: dark).opacity(0.45))
+                .frame(width: 3)
+                .padding(.vertical, 6)
+                .padding(.leading, 6)
+                .allowsHitTesting(false)
+        }
+        .padding(.leading, CGFloat(max(0, baseDepth - 1)) * 12)
+    }
+
     @ViewBuilder private func block(_ block: ChatRichText.Block) -> some View {
         switch block {
         case .paragraph(let spans):
-            inline(spans).frame(minHeight: Metrics.chatBody)
+            inline(spans)
+                .lineSpacing(5.5)
+                .frame(minHeight: Metrics.chatBody)
         case .heading(let level, let spans):
-            inline(spans).font(.system(size: max(16, 23 - CGFloat(level) * 2), weight: .semibold))
+            inline(spans)
+                .font(.system(size: max(15.5, 22 - CGFloat(level) * 1.8), weight: .semibold))
+                .lineSpacing(3)
                 .accessibilityAddTraits(.isHeader)
         case .item(let marker, let spans):
             itemRow(marker: marker, spans: spans, level: 0)
         case .indentedItem(let level, let marker, let spans):
             itemRow(marker: marker, spans: spans, level: level)
         case .quote(let depth, let spans):
-            inline(spans).foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
-                .padding(.leading, 12)
-                .overlay(alignment: .leading) {
-                    Capsule().fill(ChatPalette.ink(.mute, dark: dark).opacity(0.5)).frame(width: 3)
-                }
-                .padding(.leading, CGFloat(depth - 1) * 12)
+            quoteGroup([(depth: depth, spans: spans)])
         case .fencedCode(let language, let value):
             RichCodeBlock(value: value, language: language, width: width, dark: dark, copy: copy)
         case .table(let alignments, let rows):
+            let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
             ScrollView(.horizontal) {
-                Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 0) {
+                Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
                     ForEach(rows.indices, id: \.self) { row in
+                        let isHeader = row == 0
                         GridRow {
                             ForEach(rows[row].indices, id: \.self) { col in
                                 let alignment = col < alignments.count ? alignments[col] : .leading
+                                let cellAlignment: Alignment = alignment == .trailing ? .trailing : alignment == .center ? .center : .leading
                                 inline(rows[row][col])
-                                    .font(.system(size: row == 0 ? 13 : 14.5,
-                                                  weight: row == 0 || col == 0 ? .semibold : .regular))
-                                    .foregroundStyle(ChatPalette.ink(row == 0 ? .secondary : .primary, dark: dark))
+                                    .font(.system(size: isHeader ? 12.5 : 14,
+                                                  weight: isHeader || col == 0 ? .semibold : .regular))
+                                    .foregroundStyle(ChatPalette.ink(isHeader ? .secondary : .primary, dark: dark))
                                     .multilineTextAlignment(alignment == .trailing ? .trailing : alignment == .center ? .center : .leading)
                                     .gridColumnAlignment(alignment == .trailing ? .trailing : alignment == .center ? .center : .leading)
-                                    .fixedSize().padding(.vertical, 8)
+                                    .fixedSize()
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, isHeader ? 8 : 9)
+                                    .frame(maxWidth: .infinity, alignment: cellAlignment)
+                                    .background(isHeader ? ChatPalette.tableHeaderFill(dark: dark) : .clear)
                             }
                         }
-                        Divider().gridCellUnsizedAxes(.horizontal)
+                        if row < rows.count - 1 {
+                            Divider()
+                                .overlay(ChatPalette.line(dark))
+                                .gridCellUnsizedAxes(.horizontal)
+                        }
                     }
                 }
-                .padding(.bottom, 6)
+                .frame(minWidth: width, alignment: .leading)
             }
             .frame(width: width, alignment: .leading)
+            .background(ChatPalette.surface(.paper, dark: dark))
+            .clipShape(shape)
+            .overlay {
+                shape.strokeBorder(ChatPalette.replyBubbleEdge(dark: dark), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
         case .divider:
-            Rectangle().fill(ChatPalette.ink(.mute, dark: dark).opacity(0.25))
-                .frame(height: 1).frame(maxWidth: .infinity).padding(.vertical, 4)
+            Rectangle().fill(ChatPalette.ink(.mute, dark: dark).opacity(0.22))
+                .frame(height: 1).frame(maxWidth: .infinity).padding(.vertical, 2)
         }
     }
 
@@ -629,6 +793,7 @@ private struct RichReply: View {
             Text(verbatim: marker).foregroundStyle(ChatPalette.ink(.mute, dark: dark))
                 .frame(minWidth: 16, alignment: .trailing)
             inline(spans)
+                .lineSpacing(5.5)
         }
         .padding(.leading, CGFloat(level) * 16)
     }
@@ -1550,6 +1715,352 @@ struct BotNoticeRow: View {
     }
 }
 
+/// Parses system notice messages (such as `待收答复` and `待收后台结果`) into a compact
+/// single-line summary while preserving the cleaned raw body for disclosure.
+struct SystemNoticeSummary: Equatable, Sendable {
+    enum Kind: Equatable, Sendable {
+        case decisionAnswer(expired: Bool)
+        case backgroundResult
+        case generic
+    }
+
+    let kind: Kind
+    let headline: String
+    let rawDetail: String
+    let hasDetails: Bool
+
+    static func parse(_ source: String) -> SystemNoticeSummary {
+        let cleaned = DisplayText.clean(source).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else {
+            return SystemNoticeSummary(kind: .generic, headline: "系统通知", rawDetail: "", hasDetails: false)
+        }
+        let lines = cleaned.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+        let firstLine = lines.first(where: { !$0.isEmpty }) ?? cleaned
+
+        if firstLine.hasPrefix("待收答复") {
+            let expired = firstLine.contains("已过期")
+            var questionLines: [String] = []
+            var answerLines: [String] = []
+            enum Section { case none, question, answer }
+            var section: Section = .none
+            for line in lines.dropFirst() {
+                if isMachineNoiseLine(line) {
+                    section = .none
+                    continue
+                }
+                if let rest = stripPrefix(["问题：", "问题:"], from: line) {
+                    section = .question
+                    if !rest.isEmpty { questionLines.append(rest) }
+                    continue
+                }
+                if let rest = stripPrefix(["签答：", "签答:"], from: line) {
+                    section = .answer
+                    if !rest.isEmpty { answerLines.append(rest) }
+                    continue
+                }
+                switch section {
+                case .question:
+                    if !line.isEmpty { questionLines.append(line) }
+                case .answer:
+                    if !line.isEmpty { answerLines.append(line) }
+                case .none:
+                    break
+                }
+            }
+            let questionSummary = questionLines.first.map { truncate($0, limit: 28) } ?? ""
+            let answerSummary = answerLines.joined(separator: " ").trimmingCharacters(in: .whitespaces)
+            let prefix = expired ? "已过期答复" : "已签答"
+            let headline: String
+            if !questionSummary.isEmpty && !answerSummary.isEmpty {
+                headline = "\(prefix)「\(questionSummary)」：\(answerSummary)"
+            } else if !answerSummary.isEmpty {
+                headline = "\(prefix)：\(answerSummary)"
+            } else if !questionSummary.isEmpty {
+                headline = "\(prefix)「\(questionSummary)」"
+            } else {
+                headline = prefix
+            }
+            return SystemNoticeSummary(kind: .decisionAnswer(expired: expired),
+                                       headline: headline,
+                                       rawDetail: cleaned,
+                                       hasDetails: true)
+        }
+
+        if firstLine.hasPrefix("待收后台结果") {
+            let outcome = value(forPrefixes: ["结局：", "结局:"], in: lines)
+            let question = value(forPrefixes: ["问题：", "问题:"], in: lines).map { truncate($0, limit: 24) }
+            let parts = ["后台结果", outcome, question.map { "「\($0)」" }].compactMap { $0 }.filter { !$0.isEmpty }
+            let headline = parts.count > 1 ? "\(parts[0]) · \(parts.dropFirst().joined(separator: " · "))" : parts[0]
+            return SystemNoticeSummary(kind: .backgroundResult,
+                                       headline: headline,
+                                       rawDetail: cleaned,
+                                       hasDetails: true)
+        }
+
+        let nonEmpty = lines.filter { !$0.isEmpty }
+        let readable = nonEmpty.first(where: { !isMachineNoiseLine($0) }) ?? firstLine
+        let headline = truncate(readable, limit: 60)
+        let hasDetails = nonEmpty.count > 1 || readable != cleaned
+        return SystemNoticeSummary(kind: .generic,
+                                   headline: headline,
+                                   rawDetail: cleaned,
+                                   hasDetails: hasDetails)
+    }
+
+    private static func stripPrefix(_ prefixes: [String], from line: String) -> String? {
+        for prefix in prefixes where line.hasPrefix(prefix) {
+            return String(line.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+        }
+        return nil
+    }
+
+    private static func value(forPrefixes prefixes: [String], in lines: [String]) -> String? {
+        for line in lines {
+            if let rest = stripPrefix(prefixes, from: line), !rest.isEmpty { return rest }
+        }
+        return nil
+    }
+
+    private static func isMachineNoiseLine(_ line: String) -> Bool {
+        let lower = line.lowercased()
+        return lower.hasPrefix("decision-id:") || lower.hasPrefix("request_id:") || lower.hasPrefix("run-id:")
+    }
+
+    private static func truncate(_ text: String, limit: Int) -> String {
+        let single = text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+        return single.count > limit ? String(single.prefix(limit)) + "…" : single
+    }
+}
+
+/// Compact single-line pill for system notices and signed decision receipts.
+private struct SystemNoticePill: View {
+    let text: String
+    let noticeID: String
+    let maxWidth: CGFloat
+    let dark: Bool
+    @State private var expanded = false
+
+    var body: some View {
+        let summary = SystemNoticeSummary.parse(text)
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: Space.xs) {
+                icon(for: summary.kind)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .accessibilityHidden(true)
+                Text(verbatim: summary.headline)
+                    .font(.system(size: Metrics.chatCaption))
+                    .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if summary.hasDetails {
+                    if expanded { Spacer(minLength: Space.xs) }
+                    Button {
+                        if expanded {
+                            withAnimation(Motion.exit(.standard)) { expanded = false }
+                        } else {
+                            withAnimation(Motion.animation(.standard)) { expanded = true }
+                        }
+                    } label: {
+                        HStack(spacing: 2) {
+                            Text(expanded ? "收起" : "详情")
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9.5, weight: .medium))
+                                .motionDisclosureRotation(expanded)
+                                .accessibilityHidden(true)
+                        }
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                    }
+                    .buttonStyle(TextButtonStyle())
+                    .fixedSize()
+                    .accessibilityValue(expanded ? "已展开" : "已收起")
+                    .accessibilityIdentifier("system-notice-toggle-\(noticeID)")
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+
+            if expanded && !summary.rawDetail.isEmpty {
+                Divider().overlay(ChatPalette.systemNoticeEdge(dark: dark))
+                Text(verbatim: summary.rawDetail)
+                    .font(.system(size: Metrics.chatCaption, design: .monospaced))
+                    .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                    .lineSpacing(3)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .transition(Motion.fade)
+            }
+        }
+        .background(ChatPalette.systemNoticeFill(dark: dark), in: shape)
+        .overlay {
+            shape.strokeBorder(ChatPalette.systemNoticeEdge(dark: dark), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+        .contextMenu {
+            Button("复制原文") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("system-notice-\(noticeID)")
+    }
+
+    @ViewBuilder private func icon(for kind: SystemNoticeSummary.Kind) -> some View {
+        switch kind {
+        case .decisionAnswer(expired: false):
+            Image(systemName: "checkmark.circle")
+                .foregroundStyle(ChatTone.success.text(dark: dark))
+        case .decisionAnswer(expired: true):
+            Image(systemName: "clock")
+                .foregroundStyle(ChatTone.warning.text(dark: dark))
+        case .backgroundResult:
+            Image(systemName: "bell")
+                .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+        case .generic:
+            Image(systemName: "info.circle")
+                .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+        }
+    }
+}
+
+/// Measures a supervisor reply bubble so short single-paragraph text hugs its content
+/// while multi-block replies (lists, quotes, code, tables) span the full reading width.
+struct ReplyBubbleLayout: Layout {
+    let maxWidth: CGFloat
+    let padX: CGFloat
+    let padY: CGFloat
+    let expands: Bool
+
+    static func width(maxWidth: CGFloat, natural: CGFloat, padX: CGFloat, expands: Bool) -> CGFloat {
+        let available = max(120, maxWidth - padX * 2)
+        if expands { return maxWidth }
+        let inner = min(available, max(0, ceil(natural)))
+        return min(maxWidth, inner + padX * 2)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let body = subviews.first else { return .zero }
+        let natural = expands ? 0 : body.sizeThatFits(.unspecified).width
+        let bubbleWidth = Self.width(maxWidth: maxWidth, natural: natural, padX: padX, expands: expands)
+        let innerWidth = max(0, bubbleWidth - padX * 2)
+        let bodyHeight = body.sizeThatFits(ProposedViewSize(width: innerWidth, height: nil)).height
+        return CGSize(width: bubbleWidth, height: bodyHeight + padY * 2)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let innerWidth = max(0, bounds.width - padX * 2)
+        subviews.first?.place(
+            at: CGPoint(x: bounds.minX + padX, y: bounds.minY + padY),
+            proposal: ProposedViewSize(width: innerWidth, height: nil)
+        )
+    }
+}
+
+/// Left-aligned adaptive bubble for supervisor replies, mirroring the user's outgoing bubble
+/// with a subtle hover-only copy button when settled.
+private struct ReplyBubble<Content: View>: View {
+    let source: String
+    let streaming: Bool
+    let failedBody: Bool
+    let expands: Bool
+    let dark: Bool
+    let maxWidth: CGFloat
+    @ViewBuilder let content: Content
+    @State private var hovered = false
+    @State private var copied: UUID?
+
+    private var shape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(
+            topLeadingRadius: 18,
+            bottomLeadingRadius: 6,
+            bottomTrailingRadius: 18,
+            topTrailingRadius: 18
+        )
+    }
+
+    var body: some View {
+        let isCopied = copied != nil
+        let canCopy = !streaming && !failedBody && !source.isEmpty
+        let showCopy = canCopy && (hovered || isCopied)
+        let copyShape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let bubbleShape = shape
+
+        ReplyBubbleLayout(
+            maxWidth: maxWidth,
+            padX: Metrics.chatReplyPaddingX,
+            padY: Metrics.chatReplyPaddingY,
+            expands: expands
+        ) {
+            content
+        }
+        .background(ChatPalette.surface(.replyBubble, dark: dark), in: bubbleShape)
+        .overlay {
+            bubbleShape.strokeBorder(ChatPalette.replyBubbleEdge(dark: dark), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+            .overlay(alignment: .topTrailing) {
+                if canCopy {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(source, forType: .string)
+                        copied = UUID()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                                .font(.system(size: 11, weight: .medium))
+                                .contentTransition(Motion.content(.symbol))
+                                .animation(Motion.animation(.micro), value: isCopied)
+                            if isCopied {
+                                Text("已复制")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .contentTransition(Motion.content(.text))
+                                    .transition(Motion.fade)
+                            }
+                        }
+                        .foregroundStyle(isCopied ? ChatTone.success.text(dark: dark) : ChatPalette.ink(.secondary, dark: dark))
+                        .padding(.horizontal, isCopied ? 6 : 5)
+                        .padding(.vertical, 4)
+                        .background(ChatPalette.surface(.card, dark: dark).opacity(0.94), in: copyShape)
+                        .overlay {
+                            copyShape.strokeBorder(ChatPalette.edge(dark), lineWidth: 0.5)
+                                .allowsHitTesting(false)
+                        }
+                        .animation(Motion.animation(.micro), value: isCopied)
+                        .motionPresence(isCopied, tier: .quick)
+                    }
+                    .buttonStyle(TextButtonStyle())
+                    .help(isCopied ? "已复制" : "复制原文")
+                    .accessibilityLabel(isCopied ? "已复制" : "复制原文")
+                    .padding(6)
+                    .opacity(showCopy ? 1 : 0)
+                    .allowsHitTesting(showCopy)
+                    .animation(Motion.animation(.micro), value: showCopy)
+                    .task(id: copied) {
+                        guard copied != nil else { return }
+                        do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
+                        copied = nil
+                    }
+                }
+            }
+            .contextMenu {
+                if canCopy {
+                    Button("复制原文") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(source, forType: .string)
+                    }
+                }
+            }
+            .onHover { hovered = $0 }
+    }
+}
+
 struct ConversationView: View {
     private struct EditingBot: Identifiable {
         let id = UUID()
@@ -1674,15 +2185,16 @@ struct ConversationView: View {
                 .transition(Motion.appear)
         } else if streaming {
             Self.textWithCaret(row, dark: dark)
-                .frame(width: width, alignment: .leading)
+                .lineSpacing(5.5)
                 .frame(minHeight: Metrics.chatBody, alignment: .topLeading)
                 .textSelection(.enabled)
         } else if let document = row.richText {
-            RichReply(document: document, source: row.text, width: width, dark: dark)
+            RichReply(document: document, source: row.text, width: width, dark: dark,
+                      expandToWidth: document.prefersFullReadingWidth)
                 .transition(Motion.fade)
         } else if !row.outgoing {
             PlainExternalText(value: row.text)
-                .frame(width: width, alignment: .leading)
+                .lineSpacing(5.5)
                 .frame(minHeight: Metrics.chatBody, alignment: .topLeading)
                 .transition(Motion.fade)
         } else {
@@ -1724,6 +2236,9 @@ struct ConversationView: View {
             }
             if let notice = row.botNotice {
                 botNoticeRow(row, notice: notice)
+            } else if row.isSystemNotice {
+                SystemNoticePill(text: row.text, noticeID: row.id, maxWidth: width, dark: dark)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 Group {
                     if row.outgoing {
@@ -1749,8 +2264,14 @@ struct ConversationView: View {
                                     }
                             }
                         }
-                    } else {
-                        messageBody(row, width: width, streaming: streaming).lineSpacing(5).fixedSize(horizontal: false, vertical: true)
+                    } else if !row.text.isEmpty || row.failedBody != nil || streaming {
+                        let innerWidth = max(120, width - Metrics.chatReplyPaddingX * 2)
+                        let expands = !streaming && row.failedBody == nil && (row.richText?.prefersFullReadingWidth == true)
+                        ReplyBubble(source: row.text, streaming: streaming, failedBody: row.failedBody != nil,
+                                    expands: expands, dark: dark, maxWidth: width) {
+                            messageBody(row, width: innerWidth, streaming: streaming)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }.frame(maxWidth: .infinity, alignment: row.outgoing ? .trailing : .leading)
             }
@@ -1875,7 +2396,7 @@ struct ConversationView: View {
             case .turn(let turn):
                 let turnElapsed = elapsed(turn)
                 let currentPhase = presentation.phase(for: turn, elapsed: turn.tools.isEmpty ? turnElapsed : nil)
-                VStack(alignment: .leading, spacing: Space.xs) {
+                VStack(alignment: .leading, spacing: Space.xxs) {
                     toolSteps(turn, formattedDuration: turn.tools.isEmpty ? nil : turnElapsed)
                     if let phase = currentPhase {
                         phaseLine(phase, reason: turn.displayedFailureReason)
@@ -2898,9 +3419,11 @@ private struct StreamingTurnView<Content: View>: View {
                         ConversationView.textWithCaret(caretExit.message, dark: dark)
                             .textRenderer(ReplyCaretOnly())
                             .font(.system(size: Metrics.chatBody))
-                            .lineSpacing(5)
+                            .lineSpacing(5.5)
                             .fixedSize(horizontal: false, vertical: true)
-                            .frame(width: width, alignment: .leading)
+                            .frame(maxWidth: max(120, width - Metrics.chatReplyPaddingX * 2), alignment: .leading)
+                            .padding(.horizontal, Metrics.chatReplyPaddingX)
+                            .padding(.vertical, Metrics.chatReplyPaddingY)
                             .opacity(fadingCaret ? 0 : 1)
                             .accessibilityHidden(true)
                             .allowsHitTesting(false)

@@ -60,6 +60,9 @@ public enum Metrics {
     public static let chatOptionRadius: CGFloat = 12
     public static let chatCardRadius: CGFloat = 20
     public static let chatComposerRadius: CGFloat = 24
+    public static let chatReplyBubbleRadius: CGFloat = 16
+    public static let chatReplyPaddingX: CGFloat = 16
+    public static let chatReplyPaddingY: CGFloat = 12
     /// The chat page's type sizes (not spacing): the title, body text, the list, the note beside a
     /// conclusion and tool summaries, captions and times. Body text is a step heavier than the list,
     /// so it outweighs the summaries beside it.

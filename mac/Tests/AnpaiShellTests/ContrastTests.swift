@@ -514,4 +514,28 @@ struct ContrastTests {
         #expect(abs(AccentTheme.contrast(0xFFFFFF, 0x000000) - 21) < 0.001)
         #expect(abs(AccentTheme.contrast(0x000000, 0xFFFFFF) - 21) < 0.001)
     }
+
+    @Test func chatBubbleAndRichAuxiliaryFillsMeetAA() throws {
+        for dark in [false, true] {
+            let reply = try hex(ChatPalette.surface(.replyBubble, dark: dark))
+            let user = try hex(ChatPalette.surface(.bubble, dark: dark))
+            let paper = try hex(ChatPalette.surface(.paper, dark: dark))
+            #expect(reply != user, "replyBubble and user bubble should differ, dark=\(dark)")
+            #expect(reply != paper, "replyBubble should lift softly from paper, dark=\(dark)")
+            #expect(user != paper, "user bubble should lift from paper, dark=\(dark)")
+
+            let auxFills: [(String, Color)] = [
+                ("systemNoticeFill", ChatPalette.systemNoticeFill(dark: dark)),
+                ("inlineCodeFill", ChatPalette.inlineCodeFill(dark: dark)),
+                ("quoteFill", ChatPalette.quoteFill(dark: dark)),
+                ("tableHeaderFill", ChatPalette.tableHeaderFill(dark: dark)),
+            ]
+            for (name, fill) in auxFills {
+                for ink in ChatPalette.Ink.allCases {
+                    let ratio = try contrast(ChatPalette.ink(ink, dark: dark), fill)
+                    #expect(ratio >= 4.5, "\(ink) on \(name), dark=\(dark): \(ratio)")
+                }
+            }
+        }
+    }
 }
