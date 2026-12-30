@@ -761,6 +761,7 @@ final class ConversationModel {
             guard let key = selectedDraftKey else { return }
             var state = drafts[key] ?? DraftState()
             guard state.text != newValue else { return }
+            pictureIssue = nil
             let hadSlashQuery = SlashCommandQuery.parse(draft: state.text) != nil
             state.text = newValue; state.version += 1; drafts[key] = state
             if SlashCommandQuery.parse(draft: newValue) != nil {
