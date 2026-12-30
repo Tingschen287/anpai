@@ -1375,7 +1375,7 @@ extension ChatBanner {
             Self.turnPhase(state: $0.state, elapsed: nil, isCurrent: true, obscured: obscured)
         }
         announcement = phaseFromTurn?.text ?? fallbackPhase?.text
-        if let issue = model.pictureIssue ?? model.pictureBlock ?? model.restartIssueNotice {
+        if let issue = model.pictureBlock ?? model.pictureIssue ?? model.restartIssueNotice {
             sendReason = issue
         } else if obscuresLivePhase || fallbackPhase != nil || activeTurn != nil
                     || (model.retrySendAvailable && model.currentEchoes.contains { [.sending, .sendUnconfirmed].contains($0.phase) }) {

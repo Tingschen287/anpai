@@ -103,12 +103,22 @@ struct PictureSource: Sendable {
 
     static func file(_ url: URL) -> Self {
         Self {
-            guard url.isFileURL, url.host?.isEmpty != false,
-                  try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
+            guard url.isFileURL, url.host?.isEmpty != false else { throw PictureError("请选择本机图片") }
+            // macOS file reference URLs (file:///.file/id=...) have no path extension;
+            // resolve them to the underlying file path before checking type and content.
+            let resolved: URL
+            if (url as NSURL).isFileReferenceURL() {
+                guard let path = (url as NSURL).filePathURL else { throw PictureError("请选择本机图片") }
+                resolved = path.standardizedFileURL
+            } else {
+                resolved = url
+            }
+            guard resolved.isFileURL, resolved.host?.isEmpty != false,
+                  (try? resolved.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true
             else { throw PictureError("请选择本机图片") }
-            let type = UTType(filenameExtension: url.pathExtension)
+            let type = UTType(filenameExtension: resolved.pathExtension)
             guard type == .png || type == .jpeg else { throw PictureError("只支持 PNG 和 JPEG 静态图片") }
-            let handle = try FileHandle(forReadingFrom: url)
+            let handle = try FileHandle(forReadingFrom: resolved)
             defer { try? handle.close() }
             let picture = try ChatPicture.decode(handle.read(upToCount: ChatPicture.limit + 1) ?? Data())
             guard picture.media == type?.preferredMIMEType else { throw PictureError("图片内容与文件格式不符") }
@@ -116,40 +126,48 @@ struct PictureSource: Sendable {
         }
     }
 
+    @MainActor private static func inlinePicture(_ item: NSPasteboardItem, type: NSPasteboard.PasteboardType) -> Self {
+        let data = item.data(forType: type) ?? Data()
+        let bitmap = type == .tiff
+        if !bitmap, data.count > ChatPicture.limit {
+            return Self { throw PictureError("单张图片不能超过 4 MB") }
+        }
+        let expected = UTType(type.rawValue)?.preferredMIMEType
+        return Self {
+            let picture = try ChatPicture.decode(data, bitmap: bitmap)
+            if !bitmap, let expected, expected != picture.media { throw PictureError("图片内容与格式不符") }
+            return picture
+        }
+    }
+
     // Only snapshot pasteboard items during paste or an accepted drop. Never inspect a text path.
     @MainActor static func items(_ items: [NSPasteboardItem]) -> (pictures: [Self], text: String) {
         var pictures = [Self](), text = [String]()
+        let types: [NSPasteboard.PasteboardType] = [.png, .init(UTType.jpeg.identifier), .tiff]
         for item in items {
-            if item.types.contains(.fileURL) {
-                if let file = item.string(forType: .fileURL), let url = URL(string: file) {
-                    pictures.append(.file(url))
-                } else {
-                    pictures.append(Self { throw PictureError("请选择本机图片") })
-                }
+            let hasFile = item.types.contains(.fileURL)
+            if !hasFile, let string = item.string(forType: .string) { text.append(string) }
+            let type = item.availableType(from: types) ?? item.types.first { UTType($0.rawValue)?.conforms(to: .image) == true }
+            guard hasFile || type != nil else { continue }
+            // Count the fifth source without retaining any more pasteboard payloads.
+            guard pictures.count < 4 else {
+                if pictures.count == 4 { pictures.append(Self { throw PictureError("一次最多发 4 张图片") }) }
                 continue
             }
-            if let string = item.string(forType: .string) { text.append(string) }
-            let types: [NSPasteboard.PasteboardType] = [.png, .init(UTType.jpeg.identifier), .tiff]
-            if let type = item.availableType(from: types) ?? item.types.first(where: { UTType($0.rawValue)?.conforms(to: .image) == true }) {
-                // Do not retain unbounded pasteboard payloads for an already oversized batch.
-                guard pictures.count < 4 else {
-                    if pictures.count == 4 { pictures.append(Self { throw PictureError("一次最多发 4 张图片") }) }
-                    continue
-                }
-                let data = item.data(forType: type) ?? Data()
-                let bitmap = type == .tiff
-                if !bitmap {
-                    guard data.count <= ChatPicture.limit else {
-                        pictures.append(Self { throw PictureError("单张图片不能超过 4 MB") })
-                        continue
-                    }
-                }
-                let expected = UTType(type.rawValue)?.preferredMIMEType
+            let inline = type.map { inlinePicture(item, type: $0) }
+            if hasFile {
+                let url = item.string(forType: .fileURL).flatMap { URL(string: $0) }
                 pictures.append(Self {
-                    let picture = try ChatPicture.decode(data, bitmap: bitmap)
-                    if !bitmap, let expected, expected != picture.media { throw PictureError("图片内容与格式不符") }
-                    return picture
+                    do {
+                        guard let url else { throw PictureError("请选择本机图片") }
+                        return try await file(url).load()
+                    } catch {
+                        guard let inline else { throw error }
+                        return try await inline.load()
+                    }
                 })
+            } else if let inline {
+                pictures.append(inline)
             }
         }
         return (pictures, text.joined(separator: "\n"))

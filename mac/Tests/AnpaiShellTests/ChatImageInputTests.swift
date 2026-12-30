@@ -562,6 +562,88 @@ extension ChatImageInputTests {
         #expect(throws: PictureError.self) { try ChatPicture.validateDimensions(width: 4000, height: 4001) }
     }
 
+    @Test func fileReferenceURLResolvesLocalImage() async throws {
+        let png = try synthetic(.png)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("anpai-reference-\(UUID().uuidString).png")
+        try png.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let reference = try #require((url as NSURL).fileReferenceURL())
+        let picture = try await PictureSource.file(reference).load()
+        #expect(picture.media == "image/png" && picture.bytes == png)
+    }
+
+    @Test func fileWinsUntilItsContentFailsValidation() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).png")
+        let png = try synthetic(.png)
+        let jpeg = try synthetic(.jpeg)
+        try png.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let item = NSPasteboardItem()
+        item.setString(url.absoluteString, forType: .fileURL)
+        item.setData(jpeg, forType: .init(UTType.jpeg.identifier))
+        let source = try #require(PictureSource.items([item]).pictures.first)
+        let original = try await source.load()
+        #expect(original.bytes == png)
+        try jpeg.write(to: url)
+        let fallback = try await source.load()
+        #expect(fallback.bytes == jpeg)
+    }
+
+    @Test func invalidFileURLFallsBackToInlinePicture() async throws {
+        let cases: [(UTType, NSPasteboard.PasteboardType)] = [(.png, .png), (.tiff, .tiff)]
+        for (type, pasteboardType) in cases {
+            for bad in ["file:///nonexistent/anpai-missing-\(UUID().uuidString).png",
+                        "https://invalid.example/a.png"] {
+                let item = NSPasteboardItem()
+                item.setString(bad, forType: .fileURL)
+                item.setData(try synthetic(type), forType: pasteboardType)
+                let batch = PictureSource.items([item])
+                #expect(batch.pictures.count == 1)
+                let picture = try await batch.pictures[0].load()
+                #expect(picture.media == "image/png")
+            }
+        }
+    }
+
+    @Test func invalidFileURLWithoutInlinePictureIsRejected() async throws {
+        for bad in ["file:///nonexistent/anpai-missing-\(UUID().uuidString).png",
+                    "https://invalid.example/a.png"] {
+            let item = NSPasteboardItem()
+            item.setString(bad, forType: .fileURL)
+            let batch = PictureSource.items([item])
+            #expect(batch.pictures.count == 1)
+            do {
+                _ = try await batch.pictures[0].load()
+                Issue.record("a file URL without an inline picture must be rejected")
+            } catch let error as PictureError {
+                #expect(error.reason == "请选择本机图片")
+            }
+        }
+    }
+
+    @Test func pictureBlockTakesPriorityOverStalePictureIssue() async throws {
+        let f = try PictureFixture()
+        defer { f.close() }
+        let m = try f.model()
+        await m.addPictures(f.sources())?.value
+        await f.wire.set(.textOnly)
+        await m.refreshPictures()
+        #expect(m.pictureBlock == "只收文字")
+        let bad = PictureSource { throw PictureError("请选择本机图片") }
+        await m.addPictures([bad])?.value
+        #expect(m.pictureIssue == "请选择本机图片")
+        #expect(m.sendBlockedReason == "只收文字")
+        #expect(ChatSessionPresentation(m).sendReason == "只收文字")
+
+        await m.addPictures([f.sources()[0]])?.value
+        #expect(m.pictureIssue == nil)
+        await m.addPictures([bad])?.value
+        #expect(m.pictureIssue == "请选择本机图片")
+        for picture in m.draftPictures { m.removePicture(picture.id) }
+        #expect(m.pictureIssue == nil && m.draftPictures.isEmpty)
+    }
+
     @Test func fileDropChunkingAndMixedFailure() async throws {
         let f = try PictureFixture()
         defer { f.close() }
