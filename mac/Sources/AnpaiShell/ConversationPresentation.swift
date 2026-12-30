@@ -155,11 +155,23 @@ struct TimelineFollow: Equatable {
         case scrollToBottom
     }
 
+    struct ScrollSnapshot: Equatable, Sendable {
+        var contentHeight: CGFloat
+        var visibleMaxY: CGFloat
+
+        var distanceFromBottom: CGFloat {
+            let distance = contentHeight - visibleMaxY
+            return distance.isFinite ? max(0, distance) : .infinity
+        }
+    }
+
     /// How far the last row may sit below the visible bottom edge and still count as being at the bottom.
     static let slack: CGFloat = 24
     private(set) var isAtBottom = true
     /// Content arrived while the reader is further up: 「↓ 新消息」 is showing.
     private(set) var hasNewBelow = false
+    /// A programmatic scroll to the bottom is still in flight and has not yet landed within `slack`.
+    private(set) var awaitingBottom = false
 
     var latestAction: LatestAction? {
         if hasNewBelow { return .newMessages }
@@ -169,6 +181,7 @@ struct TimelineFollow: Equatable {
     /// The reader moved. Within `slack` of the bottom counts as being there.
     mutating func moved(distance: CGFloat) {
         guard distance.isFinite else { return }
+        awaitingBottom = false
         isAtBottom = distance <= Self.slack
         if isAtBottom { hasNewBelow = false }
     }
@@ -184,7 +197,38 @@ struct TimelineFollow: Equatable {
     }
 
     /// Following new content or opening another conversation starts at the bottom.
-    mutating func landed() { isAtBottom = true; hasNewBelow = false }
+    mutating func landed() {
+        isAtBottom = true
+        hasNewBelow = false
+        awaitingBottom = true
+    }
+
+    /// Reconciles a scroll geometry change against user intent and content growth.
+    /// Returns `true` when the view should scroll to `"conversation-bottom"`.
+    mutating func geometryChanged(from old: ScrollSnapshot, to new: ScrollSnapshot, userScrolling: Bool) -> Bool {
+        guard new.contentHeight.isFinite, new.visibleMaxY.isFinite else { return false }
+        if userScrolling {
+            awaitingBottom = false
+            moved(distance: new.distanceFromBottom)
+            return false
+        }
+        if new.distanceFromBottom <= Self.slack {
+            awaitingBottom = false
+            isAtBottom = true
+            hasNewBelow = false
+            return false
+        }
+        guard isAtBottom else { return false }
+        if awaitingBottom { return true }
+        guard old.contentHeight.isFinite, old.visibleMaxY.isFinite else { return false }
+        if new.contentHeight > old.contentHeight + 0.5 { return true }
+        if new.visibleMaxY < old.visibleMaxY - 0.5 {
+            awaitingBottom = false
+            moved(distance: new.distanceFromBottom)
+            return false
+        }
+        return false
+    }
 }
 
 struct ToolActivity: Identifiable, Equatable {
@@ -927,9 +971,9 @@ extension ConversationModel {
             }
     }
 
-    /// Only a unique local question (or an owner worker handoff into a human supervisor session)
-    /// and its durable handoff reply can authorize formatting. Resumed conversations share a
-    /// timeline, but each pair must belong to one human session.
+    /// Only a unique local question or owner notice (or an owner worker handoff into a human
+    /// supervisor session) and its durable handoff reply can authorize formatting. Resumed
+    /// conversations share a timeline, but each pair must belong to one human session.
     static func confirmedReplies(_ records: [AnpaiAPI.SessionMessage], sessions: [AnpaiAPI.Session],
                                  statuses: [AnpaiAPI.SessionTurn], turns: [Turn], excluded: Set<String>) -> Set<String> {
         let pairs = Dictionary(grouping: records, by: \.turn_id)
@@ -948,7 +992,8 @@ extension ConversationModel {
             guard input.seq < reply.seq, !excluded.contains(input.message.mid), !excluded.contains(reply.message.mid),
                   turn.inputMID == nil || turn.inputMID == input.message.mid else { continue }
             let isDirectHumanTurn =
-                input.isDirectOwnerMessage(in: session, kind: "question", from: "local", to: session.bot_id)
+                (input.isDirectOwnerMessage(in: session, kind: "question", from: "local", to: session.bot_id)
+                    || input.isDirectOwnerMessage(in: session, kind: "notice", from: "local", to: session.bot_id))
                 && reply.isDirectOwnerMessage(in: session, kind: "handoff", from: session.bot_id, to: "local")
             let isWorkerHandoffTurn =
                 session.origin == "human" && !session.id.isEmpty

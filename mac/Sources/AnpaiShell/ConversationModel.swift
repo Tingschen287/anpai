@@ -1938,6 +1938,8 @@ final class ConversationModel {
                     switch record.message.kind {
                     case "dispatch": kind = .background
                     case "question" where record.message.to == bot: kind = .conversation
+                    case "notice" where record.message.from == "local" && record.message.to == bot && record.message.trust == "owner" && record.message.hop == 0:
+                        kind = .conversation
                     case "handoff" where record.message.to == bot && record.message.from != bot && record.message.trust == "owner":
                         kind = .conversation
                     default: kind = .unknown

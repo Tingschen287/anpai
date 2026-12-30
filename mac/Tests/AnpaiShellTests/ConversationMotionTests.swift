@@ -283,7 +283,7 @@ import Testing
         #expect(views.contains("LazyVStack(alignment: .leading, spacing: Space.l)"))
         #expect(views.contains("StreamingTurnView("))
         #expect(views.contains("StreamFollowObserver("))
-        #expect(views.contains(".onScrollGeometryChange(for: Bool.self)"))
+        #expect(views.contains(".onScrollGeometryChange(for: TimelineFollow.ScrollSnapshot.self)"))
         #expect(views.contains(".measuresScroll()"))
         #expect(!views.contains("TimelineBottomKey"))
         #expect(views.contains("LoadingSlot(owner: model.selectedSessionID, waited: model.timelineReading == .reading)"))
@@ -548,7 +548,7 @@ import Testing
         // M24: new messages capsule rise (disabled under Reduce Motion) + instant-remove appear
         #expect(views.contains(".offset(y: (showsLatest || Motion.reduced) ? 0 : Motion.rise)"))
         #expect(views.contains(".motionPresence(showsLatest, tier: .quick)"))
-        #expect(views.contains("guard phase == .interacting, latestScroll != nil"))
+        #expect(views.contains("if phase == .interacting {") && views.contains("latestScroll = nil") && views.contains("cancelTrailingScroll()"))
         // M26, M27, M28: emphasis micro, draft pictures insert(.quick) + remove button style, stop guard
         #expect(views.contains(".animation(Motion.animation(.micro), value: emphasized)"))
         #expect(views.contains("DraftPictureRemoveButtonStyle()"))
