@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "note": "Only single images with a text prompt were tested, one isolated new session per format. No resume, multi-image or Codex empty-stdin recognition evidence. Verify every evidence digest before use. Grok 2.0.13 / grok-4.7 JPEG recognition passed with an unknown turn state on the first corrected JPEG. A repeat with the same image returned end_turn, exit 0 and succeeded. The original diagnostic was redacted, so the cause remains undetermined.",
+  "note": "Only single images with a text prompt were tested, one isolated new session per format. No resume, multi-image or Codex empty-stdin recognition evidence. Verify every evidence digest before use. Grok 2.0.13 / grok-4.7 JPEG recognition passed with an unknown turn state on the first corrected JPEG. A repeat with the same image returned end_turn, exit 0 and succeeded. The original diagnostic was redacted, so the cause remains undetermined. opencode 2.7.0 / jwipc/k3.2-flash has completed isolated image recognition verification for new and resume (1-4 PNG/JPEG images).",
   "combinations": [
     {
       "cli": "codex",
@@ -75,6 +75,44 @@
           "ref": "image-evidence/claude-code-2.1.348-claude-sonnet-5-5-new.json",
           "sha256": "715c239c59f67b8a92412d1866afbf9c9be801eaa9e7cb3f26f8998f0de344f3",
           "verified_at": "2026-12-16T05:48:22.667188+00:00"
+        }
+      ]
+    },
+    {
+      "cli": "opencode",
+      "version": "2.7.0",
+      "model": "jwipc/k3.2-flash",
+      "launch": "new",
+      "max_images": 4,
+      "formats": [
+        "image/png",
+        "image/jpeg"
+      ],
+      "evidence": [
+        {
+          "kind": "isolated_recognition",
+          "ref": "image-evidence/opencode-2.7.0-jwipc-k3.2-flash-new.json",
+          "sha256": "3f64d28323f07aea3ffc9f988e58b282908149a1a450b570c8c126836e84ffd6",
+          "verified_at": "2026-12-30T10:31:33.012157+00:00"
+        }
+      ]
+    },
+    {
+      "cli": "opencode",
+      "version": "2.7.0",
+      "model": "jwipc/k3.2-flash",
+      "launch": "resume",
+      "max_images": 4,
+      "formats": [
+        "image/png",
+        "image/jpeg"
+      ],
+      "evidence": [
+        {
+          "kind": "isolated_recognition",
+          "ref": "image-evidence/opencode-2.7.0-jwipc-k3.2-flash-resume.json",
+          "sha256": "ce71df4b60e5b83bf7517a42cfae509ea1a28b69983ad27b2ee67b1a633a73ac",
+          "verified_at": "2026-12-30T10:30:55.371858+00:00"
         }
       ]
     }
