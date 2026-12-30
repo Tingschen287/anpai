@@ -11,8 +11,11 @@ from unittest.mock import patch
 from core.api import APIError
 from core.backend import Backend, ledger, seed
 from core.backend.events import rows
-from core.backend.images import process_image
+from core.backend.images import binding, process_image
+from core.connectors.claude import ConnectorError
+from core.connectors.image_input import ImageInput
 from core.connectors.wiring import production_connectors
+from tests.core.connectors.test_acp_opencode import FAKE as OPENCODE_FAKE
 from tests.core.backend import test_images, test_connector_wiring
 
 
@@ -98,6 +101,51 @@ class ImageWiringTests(unittest.TestCase):
                         self.assertEqual(report['flags'].count('--image'), 2 if cli in ('codex', 'grok') else 0)
                         self.assertEqual(self.turn(self.s, tid)['delivery']['state'], 'unconfirmed')
                         self.assertFalse((self.copies / tid).exists())
+
+    def test_opencode_image_handshake_and_redaction(self):
+        executable = self.bin / 'opencode'
+        executable.write_text(f'#!{sys.executable}\nimport sys\n'
+                              'if sys.argv[1:] == ["--version"]:\n'
+                              '    print("opencode v2.6.7")\n    sys.exit()\n' + OPENCODE_FAKE)
+        executable.chmod(0o700)
+        with patch.dict(CLIS, opencode='2.6.7'):
+            self.session('opencode')
+        (self.cwd / 'behavior').write_text('echo-images')
+        pictures = [dict(type='image', mimeType=p['media_type'], data=base64.b64encode(p['data']).decode())
+                    for p in NORMAL]
+        checked = []
+        check = ImageInput.check
+
+        def observe(batch):
+            check(batch)
+            if batch.session.native_id and batch.session.turn is not None and batch.session.turn.images is batch:
+                scope = binding(self.backend, batch.turn.session, before_turn=batch.turn.id)
+                checked.append((scope['launch'], batch))
+
+        for launch, method in [('new', 'session/new'), ('resume', 'session/load')]:
+            with self.subTest(launch=launch), patch.object(ImageInput, 'check', observe):
+                checked.clear()
+                tid = self.submit(text='图文')
+                self.assertEqual(self.store.get_turn(tid)['state'], 'succeeded')
+                calls = (self.cwd / 'calls.jsonl').read_text().splitlines()
+                self.assertEqual(json.loads(calls[-5])[0], method)
+                self.assertEqual(self.received(), [dict(type='text', text='图文'), *pictures])
+                self.assertEqual({mode for mode, _ in checked}, {launch})
+                self.assertEqual(checked[-1][1].encodings, {p['data'].rstrip('=') for p in pictures})
+                history = repr(rows(self.store, 'SELECT payload FROM turn_events WHERE turn_id=?', tid))
+                self.assertIn('图片内容已隐藏', history)
+                for picture in pictures:
+                    self.assertNotIn(picture['data'][:32], history)
+
+    def test_reject_mismatched_image_protocol(self):
+        for scope, protocol in [('opencode', 'claude-code'), ('codex', 'acp'), ('claude-code', 'acp'),
+                                ('opencode', 'opencode')]:
+            with self.subTest(scope=scope, protocol=protocol):
+                batch = ImageInput.__new__(ImageInput)
+                batch.scope = {'cli': scope}
+                batch.records = []
+                with self.assertRaises(ConnectorError):
+                    batch.blocks(protocol, '图文')
 
     def test_claude_plain_text_shape(self):
         self.session('claude-code')

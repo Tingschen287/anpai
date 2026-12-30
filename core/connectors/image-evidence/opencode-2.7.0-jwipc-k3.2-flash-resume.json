@@ -1,0 +1,237 @@
+{
+  "cli": "opencode",
+  "version": "2.7.0",
+  "model": "jwipc/k3.2-flash",
+  "launch": "resume",
+  "method": "Anpai Backend, production OpenCode ACP connector and real CLI HOME. Isolated ledger and empty workspace per case. ACP confirmed the requested model, effort, mode and image capability before prompt dispatch. sha256 covers normalized bytes.",
+  "cases": [
+    {
+      "cli": "opencode",
+      "model": "jwipc/k3.2-flash",
+      "launch": "resume",
+      "image_count": 1,
+      "formats": [
+        "image/png"
+      ],
+      "images": [
+        {
+          "format": "image/png",
+          "original_sha256": "abf435514de817d78a396696d0e4474c2eb3d1c22a17be56af5e10c527a1b44b",
+          "sha256": "abf435514de817d78a396696d0e4474c2eb3d1c22a17be56af5e10c527a1b44b",
+          "expected": [
+            "8426",
+            "三角形"
+          ]
+        }
+      ],
+      "prompt": "图里的数字和形状是什么？只回答数字和形状",
+      "expected": [
+        "8426",
+        "三角形"
+      ],
+      "verified_at": "2026-12-30T10:30:15.464481+00:00",
+      "mode": "bound",
+      "answer": "8426 三角形",
+      "argv": [
+        [
+          "<home>/.opencode/bin/opencode",
+          "acp"
+        ]
+      ],
+      "version": "2.7.0",
+      "state": "succeeded",
+      "delivery": {
+        "state": "unconfirmed",
+        "reason": "图片送达未确认"
+      },
+      "image_capability": true,
+      "model_binding": [
+        "jwipc/k3.2-flash"
+      ],
+      "passed": true
+    },
+    {
+      "cli": "opencode",
+      "model": "jwipc/k3.2-flash",
+      "launch": "resume",
+      "image_count": 1,
+      "formats": [
+        "image/jpeg"
+      ],
+      "images": [
+        {
+          "format": "image/jpeg",
+          "original_sha256": "33eb9b218c6998074a28deed178f758ca115a005fe711854823ad393939a0aa7",
+          "sha256": "e093a59aa1e859fa3a3ed1e368e98f3acc7792127e403164929e3beb47b57bd8",
+          "expected": [
+            "3957",
+            "圆形"
+          ]
+        }
+      ],
+      "prompt": "图里的数字和形状是什么？只回答数字和形状",
+      "expected": [
+        "3957",
+        "圆形"
+      ],
+      "verified_at": "2026-12-30T10:30:24.684073+00:00",
+      "mode": "bound",
+      "answer": "3957 圆形",
+      "argv": [
+        [
+          "<home>/.opencode/bin/opencode",
+          "acp"
+        ]
+      ],
+      "version": "2.7.0",
+      "state": "succeeded",
+      "delivery": {
+        "state": "unconfirmed",
+        "reason": "图片送达未确认"
+      },
+      "image_capability": true,
+      "model_binding": [
+        "jwipc/k3.2-flash"
+      ],
+      "passed": true
+    },
+    {
+      "cli": "opencode",
+      "model": "jwipc/k3.2-flash",
+      "launch": "resume",
+      "image_count": 2,
+      "formats": [
+        "image/png",
+        "image/jpeg"
+      ],
+      "images": [
+        {
+          "format": "image/png",
+          "original_sha256": "6cd424203b6b93a96015de369720f212489b0d032c0287c9c36f169a41f443ab",
+          "sha256": "6cd424203b6b93a96015de369720f212489b0d032c0287c9c36f169a41f443ab",
+          "expected": [
+            "4618",
+            "正方形"
+          ]
+        },
+        {
+          "format": "image/jpeg",
+          "original_sha256": "cd9b4984a9816afe46b4621a58a243b0f9a62b6ab9a7bae491dad77debaa3288",
+          "sha256": "6a621960a765f495c31f52dd5f3d81d41d55362f53dd005d6d294096752ec123",
+          "expected": [
+            "9203",
+            "圆形"
+          ]
+        }
+      ],
+      "prompt": "按顺序回答两张图里的数字和形状，只回答数字和形状",
+      "expected": [
+        "4618",
+        "正方形",
+        "9203",
+        "圆形"
+      ],
+      "verified_at": "2026-12-30T10:30:42.347319+00:00",
+      "mode": "bound",
+      "answer": "4618 正方形\n9203 圆形",
+      "argv": [
+        [
+          "<home>/.opencode/bin/opencode",
+          "acp"
+        ]
+      ],
+      "version": "2.7.0",
+      "state": "succeeded",
+      "delivery": {
+        "state": "unconfirmed",
+        "reason": "图片送达未确认"
+      },
+      "image_capability": true,
+      "model_binding": [
+        "jwipc/k3.2-flash"
+      ],
+      "passed": true
+    },
+    {
+      "cli": "opencode",
+      "model": "jwipc/k3.2-flash",
+      "launch": "resume",
+      "image_count": 4,
+      "formats": [
+        "image/png",
+        "image/jpeg",
+        "image/png",
+        "image/jpeg"
+      ],
+      "images": [
+        {
+          "format": "image/png",
+          "original_sha256": "09b723a2489351de7186b26df85f69d51dd20182db58ec01ce142d4d49eefa2d",
+          "sha256": "09b723a2489351de7186b26df85f69d51dd20182db58ec01ce142d4d49eefa2d",
+          "expected": [
+            "2571",
+            "圆形"
+          ]
+        },
+        {
+          "format": "image/jpeg",
+          "original_sha256": "8397b2d021b6c74b74e8838186c58dfdf46ea13a3427b04fa32761774ef08d8d",
+          "sha256": "8fb1e6a776a1accb1df61684b8a6934643c5be753e99e8b0bb095daf6425a023",
+          "expected": [
+            "4839",
+            "正方形"
+          ]
+        },
+        {
+          "format": "image/png",
+          "original_sha256": "aa0f929a466e9c3abaed1ac24aba636ffd77e5009edae4257e2004badbc41960",
+          "sha256": "aa0f929a466e9c3abaed1ac24aba636ffd77e5009edae4257e2004badbc41960",
+          "expected": [
+            "7194",
+            "三角形"
+          ]
+        },
+        {
+          "format": "image/jpeg",
+          "original_sha256": "fbd027f7606843d805695d6d8dfe2e8924c2febdb937575bd2fce72d43d63fad",
+          "sha256": "4e394b37ccdaec330c9c6f969c4d8e673435a375bd6fbbd7766658ba0df3abe7",
+          "expected": [
+            "6048",
+            "圆形"
+          ]
+        }
+      ],
+      "prompt": "按顺序回答四张图里的数字和形状，只回答数字和形状",
+      "expected": [
+        "2571",
+        "圆形",
+        "4839",
+        "正方形",
+        "7194",
+        "三角形",
+        "6048",
+        "圆形"
+      ],
+      "verified_at": "2026-12-30T10:30:55.371858+00:00",
+      "mode": "bound",
+      "answer": "2571 圆形\n4839 正方形\n7194 三角形\n6048 圆形",
+      "argv": [
+        [
+          "<home>/.opencode/bin/opencode",
+          "acp"
+        ]
+      ],
+      "version": "2.7.0",
+      "state": "succeeded",
+      "delivery": {
+        "state": "unconfirmed",
+        "reason": "图片送达未确认"
+      },
+      "image_capability": true,
+      "model_binding": [
+        "jwipc/k3.2-flash"
+      ],
+      "passed": true
+    }
+  ]
+}

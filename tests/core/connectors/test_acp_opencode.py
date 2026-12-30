@@ -112,6 +112,11 @@ for line in sys.stdin:
                 update("current_mode_update", currentModeId="plan")
     elif method == "session/prompt":
         assert params["sessionId"] == native and config["mode"] == "build"
+        if behavior == "echo-images":
+            Path("received").write_text(json.dumps(params["prompt"]))
+            for block in params["prompt"]:
+                if block["type"] == "image":
+                    update("agent_message_chunk", content=dict(type="text", text=block["data"]))
         Path("delivered").touch()
         prompt = ident
         update("agent_message_chunk", content=dict(type="text", text="ready"))
