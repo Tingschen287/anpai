@@ -117,6 +117,8 @@ public enum ChatPalette {
         case card
         /// The message I sent.
         case bubble
+        /// The supervisor's reply bubble on the left.
+        case replyBubble
         /// A control that cannot be used.
         case disabled
     }
@@ -152,6 +154,12 @@ public enum ChatPalette {
     static func rowHover(_ dark: Bool) -> Color { Color(hex: dark ? 0x27272A : 0xEFEFF1) }
     static func rowPress(_ dark: Bool) -> Color { Color(hex: dark ? 0x3A3A3E : 0xDDDDE1) }
     static func controlHover(_ dark: Bool) -> Color { Color(hex: dark ? 0xFFFFFF : 0x303034) }
+    public static func replyBubbleEdge(dark: Bool) -> Color { Color(hex: dark ? 0x303238 : 0xE5E7EB) }
+    public static func systemNoticeFill(dark: Bool) -> Color { Color(hex: dark ? 0x1D1E22 : 0xF8F9FB) }
+    public static func systemNoticeEdge(dark: Bool) -> Color { Color(hex: dark ? 0x2E3036 : 0xE5E7EB) }
+    public static func inlineCodeFill(dark: Bool) -> Color { Color(hex: dark ? 0x2F3138 : 0xEAECEF) }
+    public static func quoteFill(dark: Bool) -> Color { Color(hex: dark ? 0x1A1B1F : 0xF0F2F5) }
+    public static func tableHeaderFill(dark: Bool) -> Color { Color(hex: dark ? 0x2A2C32 : 0xECEEF2) }
 
     /// A primary control's fill and the words on it.
     public static func control(_ dark: Bool) -> Color { Color(hex: dark ? 0xE4E4E7 : 0x18181B) }
@@ -179,8 +187,10 @@ public enum ChatPalette {
         case (.selected, true): 0x303034
         case (.card, false): 0xFFFFFF
         case (.card, true): 0x202022
-        case (.bubble, false): 0xF1F1F3
-        case (.bubble, true): 0x2A2A2D
+        case (.bubble, false): 0xE8EEF7
+        case (.bubble, true): 0x2E3138
+        case (.replyBubble, false): 0xF5F6F8
+        case (.replyBubble, true): 0x212226
         case (.disabled, false): 0xDEDEE2
         case (.disabled, true): 0x39393E
         }
@@ -188,7 +198,7 @@ public enum ChatPalette {
 
     static func hex(_ ink: Ink, dark: Bool) -> UInt32 {
         switch (ink, dark) {
-        case (.primary, false): 0x19191C
+        case (.primary, false): 0x1F2329
         case (.primary, true): 0xF0F0F1
         case (.secondary, false): 0x505056
         case (.secondary, true): 0xCACACF
