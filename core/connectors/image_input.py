@@ -132,7 +132,8 @@ class ImageInput:
             self._refuse(_UNAVAILABLE)
 
     def blocks(self, cli, text):
-        if cli not in ('claude-code', 'acp') or self.scope['cli'] != cli:
+        if not ((cli == 'acp' and self.scope['cli'] in ('acp', 'opencode'))
+                or (cli == 'claude-code' and self.scope['cli'] == 'claude-code')):
             self._refuse(_CHANGED)
         content = [{'type': 'text', 'text': text}] if text else []
         for row in self.records:

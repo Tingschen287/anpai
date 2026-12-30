@@ -562,6 +562,127 @@ extension ChatImageInputTests {
         #expect(throws: PictureError.self) { try ChatPicture.validateDimensions(width: 4000, height: 4001) }
     }
 
+    @Test func fileReferenceURLResolvesLocalImage() async throws {
+        let png = try synthetic(.png)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("anpai-reference-\(UUID().uuidString).png")
+        try png.write(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let reference = try #require((url as NSURL).fileReferenceURL())
+        let picture = try await PictureSource.file(reference).load()
+        #expect(picture.media == "image/png" && picture.bytes == png)
+    }
+
+    @Test func existingFilesNeverImportFinderIcons() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+        defer { try? fm.removeItem(at: dir) }
+        let png = try synthetic(.png)
+        let icon = try synthetic(.tiff)
+        func source(_ url: URL) throws -> PictureSource {
+            let item = NSPasteboardItem()
+            item.setString(url.absoluteString, forType: .fileURL)
+            item.setData(icon, forType: .tiff)
+            return try #require(PictureSource.items([item]).pictures.first)
+        }
+        let file = dir.appendingPathComponent("photo.png")
+        try png.write(to: file)
+        let original = try await source(file).load()
+        #expect(original.bytes == png)
+        let local = PictureError("请选择本机图片")
+        let link = dir.appendingPathComponent("link.png")
+        try fm.createSymbolicLink(at: link, withDestinationURL: file)
+        for url in [dir, link] {
+            await #expect(throws: local) { try await source(url).load() }
+        }
+        for ext in ["pdf", "txt", "heic"] {
+            let url = dir.appendingPathComponent("document." + ext)
+            try png.write(to: url)
+            await #expect(throws: PictureError("只支持 PNG 和 JPEG 静态图片")) { try await source(url).load() }
+        }
+        try synthetic(.jpeg).write(to: file)
+        await #expect(throws: PictureError("图片内容与文件格式不符")) { try await source(file).load() }
+        var damaged = png
+        damaged[damaged.count - 1] ^= 1
+        try damaged.write(to: file)
+        await #expect(throws: PictureError("图片损坏或不完整")) { try await source(file).load() }
+        try Data(count: ChatPicture.limit + 1).write(to: file)
+        await #expect(throws: PictureError("单张图片不能超过 4 MB")) { try await source(file).load() }
+        let directoryReference = try #require((dir as NSURL).fileReferenceURL())
+        await #expect(throws: local) { try await PictureSource.file(directoryReference).load() }
+        let deleted = try #require((file as NSURL).fileReferenceURL())
+        try fm.removeItem(at: file)
+        await #expect(throws: local) { try await PictureSource.file(deleted).load() }
+        await #expect(throws: local) { try await source(link).load() }
+    }
+
+    @Test func missingFileIgnoresIconRepresentation() async throws {
+        let item = NSPasteboardItem()
+        item.setString("file:///missing/" + UUID().uuidString, forType: .fileURL)
+        item.setData(Data("icns".utf8), forType: .init("com.apple.icns"))
+        let source = try #require(PictureSource.items([item]).pictures.first)
+        await #expect(throws: PictureError("请选择本机图片")) { try await source.load() }
+    }
+
+    @Test func invalidFileURLFallsBackToInlinePicture() async throws {
+        let cases: [(UTType, NSPasteboard.PasteboardType)] = [(.png, .png), (.tiff, .tiff)]
+        for (type, pasteboardType) in cases {
+            for bad in ["file:///nonexistent/anpai-missing-\(UUID().uuidString).png",
+                        "https://invalid.example/a.png"] {
+                let item = NSPasteboardItem()
+                item.setString(bad, forType: .fileURL)
+                item.setData(try synthetic(type), forType: pasteboardType)
+                let batch = PictureSource.items([item])
+                #expect(batch.pictures.count == 1)
+                let picture = try await batch.pictures[0].load()
+                #expect(picture.media == "image/png")
+            }
+        }
+    }
+
+    @Test func invalidFileURLWithoutInlinePictureIsRejected() async throws {
+        for bad in ["file:///nonexistent/anpai-missing-\(UUID().uuidString).png",
+                    "https://invalid.example/a.png"] {
+            let item = NSPasteboardItem()
+            item.setString(bad, forType: .fileURL)
+            let batch = PictureSource.items([item])
+            #expect(batch.pictures.count == 1)
+            do {
+                _ = try await batch.pictures[0].load()
+                Issue.record("a file URL without an inline picture must be rejected")
+            } catch let error as PictureError {
+                #expect(error.reason == "请选择本机图片")
+            }
+        }
+    }
+
+    @Test func pictureBlockTakesPriorityOverStalePictureIssue() async throws {
+        let f = try PictureFixture()
+        defer { f.close() }
+        let m = try f.model()
+        await m.addPictures(f.sources())?.value
+        await f.wire.set(.textOnly)
+        await m.refreshPictures()
+        #expect(m.pictureBlock == "只收文字")
+        let bad = PictureSource { throw PictureError("请选择本机图片") }
+        await m.addPictures([bad])?.value
+        #expect(m.pictureIssue == "请选择本机图片")
+        #expect(m.sendBlockedReason == "只收文字")
+        #expect(ChatSessionPresentation(m).sendReason == "只收文字")
+        m.draft = "继续输入"
+        #expect(m.pictureIssue == nil && m.pictureBlock == "只收文字")
+        await m.addPictures([bad])?.value
+        #expect(m.pictureIssue == "请选择本机图片")
+
+        await m.addPictures([f.sources()[0]])?.value
+        #expect(m.pictureIssue == nil)
+        await m.addPictures([bad])?.value
+        #expect(m.pictureIssue == "请选择本机图片")
+        for picture in m.draftPictures { m.removePicture(picture.id) }
+        #expect(m.pictureIssue == nil && m.draftPictures.isEmpty)
+    }
+
     @Test func fileDropChunkingAndMixedFailure() async throws {
         let f = try PictureFixture()
         defer { f.close() }

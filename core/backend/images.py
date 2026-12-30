@@ -819,7 +819,8 @@ def binding(backend, session, *, before_turn=None):
         active = native.turn
         # ACP may bind the native ID during the handshake. Recheck the evidence
         # for the launch already in progress, not the one for the next prompt.
-        if session['cli'] == 'acp' and active is not None and active.id == before_turn and active.images is not None:
+        if (session['cli'] in ('acp', 'opencode') and active is not None
+                and active.id == before_turn and active.images is not None):
             launch = active.images.launch
     else:
         # Connectors without a live native session retain the ledger fallback.

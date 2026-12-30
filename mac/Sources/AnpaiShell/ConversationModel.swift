@@ -761,6 +761,7 @@ final class ConversationModel {
             guard let key = selectedDraftKey else { return }
             var state = drafts[key] ?? DraftState()
             guard state.text != newValue else { return }
+            pictureIssue = nil
             let hadSlashQuery = SlashCommandQuery.parse(draft: state.text) != nil
             state.text = newValue; state.version += 1; drafts[key] = state
             if SlashCommandQuery.parse(draft: newValue) != nil {
@@ -1187,7 +1188,7 @@ final class ConversationModel {
     /// Why text that is in the box cannot be sent now; the first case that holds. With no conversation,
     /// or an ended one, there is nothing to send to and the start button in the top bar is the way on.
     var sendBlockedReason: String? {
-        if let issue = pictureIssue ?? pictureBlock { return issue }
+        if let issue = pictureBlock ?? pictureIssue { return issue }
         if let issue = restartIssueNotice { return issue }
         guard canType, !canSend, !draftPictures.isEmpty || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let state = selectedSession?.state, state != "ended" else { return nil }

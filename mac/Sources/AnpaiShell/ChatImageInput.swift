@@ -102,16 +102,52 @@ struct PictureSource: Sendable {
     let load: @Sendable () async throws -> ChatPicture
 
     static func file(_ url: URL) -> Self {
+        fileItem(url, inline: nil)
+    }
+
+    private static func fileItem(_ url: URL?, inline: Self?) -> Self {
         Self {
-            guard url.isFileURL, url.host?.isEmpty != false,
-                  try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
-            else { throw PictureError("请选择本机图片") }
-            let type = UTType(filenameExtension: url.pathExtension)
-            guard type == .png || type == .jpeg else { throw PictureError("只支持 PNG 和 JPEG 静态图片") }
-            let handle = try FileHandle(forReadingFrom: url)
-            defer { try? handle.close() }
-            let picture = try ChatPicture.decode(handle.read(upToCount: ChatPicture.limit + 1) ?? Data())
-            guard picture.media == type?.preferredMIMEType else { throw PictureError("图片内容与文件格式不符") }
+            if let url, let picture = try readLocalPicture(url) { return picture }
+            guard let inline else { throw PictureError("请选择本机图片") }
+            return try await inline.load()
+        }
+    }
+
+    // Only an unavailable file returns nil. Finder may supply an icon even for invalid files.
+    private static func readLocalPicture(_ url: URL) throws -> ChatPicture? {
+        guard url.isFileURL, url.host?.isEmpty != false else { return nil }
+        let resolved: URL
+        if (url as NSURL).isFileReferenceURL() {
+            guard let path = (url as NSURL).filePathURL else { return nil }
+            resolved = path.standardizedFileURL
+        } else {
+            resolved = url
+        }
+        guard resolved.isFileURL, resolved.host?.isEmpty != false else { return nil }
+        // Inspect the directory entry itself, including dangling symbolic links.
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: resolved.path) else { return nil }
+        guard attributes[.type] as? FileAttributeType == .typeRegular else {
+            throw PictureError("请选择本机图片")
+        }
+        let type = UTType(filenameExtension: resolved.pathExtension)
+        guard type == .png || type == .jpeg else { throw PictureError("只支持 PNG 和 JPEG 静态图片") }
+        guard let handle = try? FileHandle(forReadingFrom: resolved) else { return nil }
+        defer { try? handle.close() }
+        let picture = try ChatPicture.decode(handle.read(upToCount: ChatPicture.limit + 1) ?? Data())
+        guard picture.media == type?.preferredMIMEType else { throw PictureError("图片内容与文件格式不符") }
+        return picture
+    }
+
+    @MainActor private static func inlinePicture(_ item: NSPasteboardItem, type: NSPasteboard.PasteboardType) -> Self {
+        let data = item.data(forType: type) ?? Data()
+        let bitmap = type == .tiff
+        if !bitmap, data.count > ChatPicture.limit {
+            return Self { throw PictureError("单张图片不能超过 4 MB") }
+        }
+        let expected = UTType(type.rawValue)?.preferredMIMEType
+        return Self {
+            let picture = try ChatPicture.decode(data, bitmap: bitmap)
+            if !bitmap, let expected, expected != picture.media { throw PictureError("图片内容与格式不符") }
             return picture
         }
     }
@@ -119,37 +155,25 @@ struct PictureSource: Sendable {
     // Only snapshot pasteboard items during paste or an accepted drop. Never inspect a text path.
     @MainActor static func items(_ items: [NSPasteboardItem]) -> (pictures: [Self], text: String) {
         var pictures = [Self](), text = [String]()
+        let types: [NSPasteboard.PasteboardType] = [.png, .init(UTType.jpeg.identifier), .tiff]
         for item in items {
-            if item.types.contains(.fileURL) {
-                if let file = item.string(forType: .fileURL), let url = URL(string: file) {
-                    pictures.append(.file(url))
-                } else {
-                    pictures.append(Self { throw PictureError("请选择本机图片") })
-                }
+            let hasFile = item.types.contains(.fileURL)
+            if !hasFile, let string = item.string(forType: .string) { text.append(string) }
+            // Detached items can advertise a type without returning it from availableType.
+            let type = types.first { item.types.contains($0) }
+                ?? (hasFile ? nil : item.types.first { UTType($0.rawValue)?.conforms(to: .image) == true })
+            guard hasFile || type != nil else { continue }
+            // Count the fifth source without retaining any more pasteboard payloads.
+            guard pictures.count < 4 else {
+                if pictures.count == 4 { pictures.append(Self { throw PictureError("一次最多发 4 张图片") }) }
                 continue
             }
-            if let string = item.string(forType: .string) { text.append(string) }
-            let types: [NSPasteboard.PasteboardType] = [.png, .init(UTType.jpeg.identifier), .tiff]
-            if let type = item.availableType(from: types) ?? item.types.first(where: { UTType($0.rawValue)?.conforms(to: .image) == true }) {
-                // Do not retain unbounded pasteboard payloads for an already oversized batch.
-                guard pictures.count < 4 else {
-                    if pictures.count == 4 { pictures.append(Self { throw PictureError("一次最多发 4 张图片") }) }
-                    continue
-                }
-                let data = item.data(forType: type) ?? Data()
-                let bitmap = type == .tiff
-                if !bitmap {
-                    guard data.count <= ChatPicture.limit else {
-                        pictures.append(Self { throw PictureError("单张图片不能超过 4 MB") })
-                        continue
-                    }
-                }
-                let expected = UTType(type.rawValue)?.preferredMIMEType
-                pictures.append(Self {
-                    let picture = try ChatPicture.decode(data, bitmap: bitmap)
-                    if !bitmap, let expected, expected != picture.media { throw PictureError("图片内容与格式不符") }
-                    return picture
-                })
+            let inline = type.map { inlinePicture(item, type: $0) }
+            if hasFile {
+                let url = item.string(forType: .fileURL).flatMap { URL(string: $0) }
+                pictures.append(fileItem(url, inline: inline))
+            } else if let inline {
+                pictures.append(inline)
             }
         }
         return (pictures, text.joined(separator: "\n"))

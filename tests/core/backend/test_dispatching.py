@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from core.api import APIError
-from core.backend import Backend, dispatching, ledger, sessions as session_backend
+from core.backend import Backend, briefs, dispatching, ledger, sessions as session_backend
 from core.backend.events import rows
 from core.connectors.service import ClaudeCode
 from core.store import StoreError
@@ -45,6 +45,77 @@ class DispatchingTests(TaskFixture):
         self.worker = Worker()
         self.backend = Backend(self.store, self.directory, {'fake': self.worker})
         self.addCleanup(self.backend.close)
+
+    def test_registered_changed_brief_identifies_version_owner(self):
+        root = self.directory.parent / 'workspace'
+        path = 'test/shared.md'
+        (root / path).write_text('changed content', encoding='utf-8')
+        definition = {'name': ' Worker-A ', 'brief': path}
+        with patch.object(self.backend.dispatch_ledger, 'verify_brief', return_value=False):
+            with self.assertRaises(APIError) as caught:
+                briefs.registered(self.backend, {'id': 'worker', 'name': 'Other'}, definition, 1, 'fake')
+        error = caught.exception
+        self.assertEqual((error.status, error.code), (409, 'CONFLICT'))
+        self.assertIn('岗位说明摘要已变更（Worker-A：test/shared.md）', error.message)
+        self.assertIn('请保存新 Bot 版本后重试。', error.message)
+        self.assertNotIn(str(root), error.message)
+        self.assertNotIn('changed content', error.message)
+
+    def test_registered_unreadable_brief_only_shows_safe_details(self):
+        hint = '请在 Bot 设置中登记工作区内的 UTF-8 文件。'
+        for path, name, label in (
+            ('test/missing.md', 'Worker-B', '（Worker-B：test/missing.md）'),
+            ('../secret', 'Worker-B', '（Worker-B）'),
+            ('/etc/passwd', 'Worker-B', '（Worker-B）'),
+            ('bad\x00path', '', ''),
+            ('test/missing.md', '/private/example', '（test/missing.md）'),
+        ):
+            with self.subTest(path=path), self.assertRaises(APIError) as caught:
+                briefs.registered(self.backend, {'name': name}, {'brief': path}, 1, 'fake')
+            self.assertEqual(caught.exception.message, f'岗位说明不可读{label}。{hint}')
+
+    def unreadable_message(self, name, path, bot_name=None):
+        bot = {'id': 'worker-id', 'name': bot_name}
+        with self.assertRaises(APIError) as caught:
+            briefs.registered(self.backend, bot, {'name': name, 'brief': path}, 1, 'fake')
+        self.assertEqual((caught.exception.status, caught.exception.code), (409, 'CONFLICT'))
+        return caught.exception.message
+
+    def test_registered_drops_controls_and_uses_first_safe_name(self):
+        for control in ('\x1b[31m', '\r', '\t', '\x07', '\x1f', '\x7f', '\u202e', '\u2066'):
+            with self.subTest(control=repr(control)):
+                message = self.unreadable_message('bad' + control, 'test/' + control + 'bad', 'Fallback')
+                self.assertIn('岗位说明不可读（Fallback）。', message)
+        for name in (123, '   ', r'C:\bad', '/bad'):
+            with self.subTest(name=name):
+                self.assertIn('（Fallback）', self.unreadable_message(name, r'test\bad', ' Fallback '))
+                self.assertIn('（worker-id）', self.unreadable_message(name, 'C:/bad', '   '))
+
+    def test_registered_masks_credentials_in_both_label_parts(self):
+        marker = 'fixture-' + 'value'
+        self.backend.intake.files.secrets = (marker,)
+        for value in (marker, 'sk-' + 'x' * 24, 'ghp_' + 'x' * 36, 'password=' + marker.upper(), 'A' * 43):
+            message = self.unreadable_message(value, 'test/' + value)
+            self.assertNotIn(value, message)
+            self.assertEqual(message.count('[REDACTED]'), 2)
+
+    def test_registered_masks_before_limiting_each_label_part(self):
+        marker = 'fixture-' + 'x' * 30
+        self.backend.intake.files.secrets = (marker,)
+        name, path = '名' * 65, '路' * 145
+        suffix = marker + '长' * 50
+        message = self.unreadable_message(name + suffix, path + suffix)
+        end = '[REDACTED]' + '长' * 4 + '…'
+        self.assertIn(f'（{name}{end}：{path}{end}）', message)
+
+    def test_registered_external_symlink_only_names_workspace_link(self):
+        target = self.directory / 'outside.md'
+        target.write_text('outside content', encoding='utf-8')
+        (self.directory.parent / 'workspace/test/link.md').symlink_to(target)
+        message = self.unreadable_message('Worker', 'test/link.md')
+        self.assertIn('（Worker：test/link.md）', message)
+        self.assertNotIn(str(target.parent), message)
+        self.assertNotIn('outside content', message)
 
     def wait_for_runs(self, count):
         deadline = time.monotonic() + 5

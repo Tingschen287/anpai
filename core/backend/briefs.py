@@ -3,6 +3,7 @@ import hashlib
 import os
 import re
 import stat
+import unicodedata
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -30,7 +31,7 @@ def workspace(backend, cli=None):
     return Path(root).resolve()
 
 
-def _read(backend, brief, cli, *, missing_ok=False):
+def _read(backend, brief, cli, *, missing_ok=False, label=''):
     try:
         if not valid_path(brief):
             raise ValueError
@@ -62,7 +63,7 @@ def _read(backend, brief, cli, *, missing_ok=False):
             return None
     except (OSError, ValueError, RuntimeError):
         pass
-    raise APIError(409, 'CONFLICT', '岗位说明不可读。请在 Bot 设置中登记工作区内的 UTF-8 文件。')
+    raise APIError(409, 'CONFLICT', f'岗位说明不可读{label}。请在 Bot 设置中登记工作区内的 UTF-8 文件。')
 
 
 def pin_if_readable(backend, bot):
@@ -77,11 +78,39 @@ def pin_if_readable(backend, bot):
         backend.dispatch_ledger.verify_brief(bot['id'], bot['version'], content[1])
 
 
+def _safe_text(value):
+    # Check before stripping so leading and trailing controls cannot disappear.
+    if not isinstance(value, str) or not value.isprintable():
+        return ''
+    if any(unicodedata.category(ch) in ('Cc', 'Cf') for ch in value):
+        return ''
+    return value.strip()
+
+
+def _label_part(value, secrets, limit):
+    masked = redact(value, secrets=secrets, historical=True)
+    return masked if len(masked) <= limit else masked[:limit - 1] + '…'
+
+
 def registered(backend, bot, definition, version, cli):
-    text, digest = _read(backend, definition.get('brief'), cli)
+    name = ''
+    for candidate in (definition.get('name'), bot.get('name'), bot.get('id')):
+        value = _safe_text(candidate)
+        if value and '/' not in value and '\\' not in value:
+            name = value
+            break
+    brief = definition.get('brief')
+    brief_path = _safe_text(brief)
+    if not valid_path(brief) or not valid_path(brief_path) or '\\' in brief_path:
+        brief_path = ''
+    secrets = backend.intake.files.secrets
+    parts = (_label_part(name, secrets, 80), _label_part(brief_path, secrets, 160))
+    details = '：'.join(filter(None, parts))
+    label = f'（{details}）' if details else ''
+    text, digest = _read(backend, brief, cli, label=label)
     if not backend.dispatch_ledger.verify_brief(bot['id'], version, digest):
-        raise APIError(409, 'CONFLICT', '岗位说明摘要已变更。请保存新 Bot 版本后重试。')
-    filtered = redact(text, secrets=backend.intake.files.secrets)
+        raise APIError(409, 'CONFLICT', f'岗位说明摘要已变更{label}。请保存新 Bot 版本后重试。')
+    filtered = redact(text, secrets=secrets)
     return f'岗位说明 · Bot v{version} · SHA-256 {digest}\n{filtered}\n\n'
 
 
