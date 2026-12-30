@@ -3729,6 +3729,78 @@ extension ConversationTests {
         #expect({ follow.contentArrived(ownMessage: false) }())
         #expect(!follow.hasNewBelow)
     }
+
+    @Test func timelineContentGrowthKeepsReaderPinnedToBottom() {
+        var follow = TimelineFollow()
+        let before = TimelineFollow.ScrollSnapshot(contentHeight: 1000, visibleMaxY: 1000)
+
+        // New bubble / streaming line wrap / Markdown settle increases content height beyond slack.
+        let afterBubble = TimelineFollow.ScrollSnapshot(contentHeight: 1080, visibleMaxY: 1000)
+        let shouldScrollOnGrowth = follow.geometryChanged(from: before, to: afterBubble, userScrolling: false)
+        #expect(shouldScrollOnGrowth)
+        #expect(follow.isAtBottom && !follow.hasNewBelow && follow.latestAction == nil)
+
+        // Non-finite snapshots are ignored without changing state.
+        let invalid = TimelineFollow.ScrollSnapshot(contentHeight: .nan, visibleMaxY: 1000)
+        let shouldScrollOnInvalid = follow.geometryChanged(from: afterBubble, to: invalid, userScrolling: false)
+        #expect(!shouldScrollOnInvalid)
+        #expect(follow.isAtBottom && !follow.hasNewBelow && follow.latestAction == nil)
+    }
+
+    @Test func ownMessageStaysAttachedUntilLandedUnlessUserScrolls() {
+        var follow = TimelineFollow()
+        let historyTop = TimelineFollow.ScrollSnapshot(contentHeight: 2000, visibleMaxY: 600)
+        follow.moved(distance: historyTop.distanceFromBottom)
+        #expect(!follow.isAtBottom)
+
+        // Sending own message from history enters awaitingBottom and follows growing layout.
+        let followedFirstOwn = follow.contentArrived(ownMessage: true)
+        #expect(followedFirstOwn)
+        #expect(follow.isAtBottom && !follow.hasNewBelow && follow.awaitingBottom)
+
+        let grown = TimelineFollow.ScrollSnapshot(contentHeight: 2120, visibleMaxY: 600)
+        let shouldKeepFollowing = follow.geometryChanged(from: historyTop, to: grown, userScrolling: false)
+        #expect(shouldKeepFollowing)
+        #expect(follow.isAtBottom && follow.awaitingBottom && follow.latestAction == nil)
+
+        // Reaching bottom clears awaitingBottom.
+        let landed = TimelineFollow.ScrollSnapshot(contentHeight: 2120, visibleMaxY: 2110)
+        let shouldScrollAfterLanding = follow.geometryChanged(from: grown, to: landed, userScrolling: false)
+        #expect(!shouldScrollAfterLanding)
+        #expect(follow.isAtBottom && !follow.awaitingBottom && !follow.hasNewBelow)
+
+        // Sending again and then scrolling as the user immediately yields control back.
+        follow.moved(distance: 800)
+        let followedSecondOwn = follow.contentArrived(ownMessage: true)
+        #expect(followedSecondOwn)
+        #expect(follow.awaitingBottom)
+        let userMoved = TimelineFollow.ScrollSnapshot(contentHeight: 2200, visibleMaxY: 1200)
+        let shouldScrollWhileUserScrolling = follow.geometryChanged(from: landed, to: userMoved, userScrolling: true)
+        #expect(!shouldScrollWhileUserScrolling)
+        #expect(!follow.isAtBottom && !follow.awaitingBottom && follow.latestAction == .scrollToBottom)
+    }
+
+    @Test func nonInteractiveViewportMoveUpDetachesAndShowsNewMessages() {
+        var follow = TimelineFollow()
+        let atBottom = TimelineFollow.ScrollSnapshot(contentHeight: 1500, visibleMaxY: 1500)
+        let pageUp = TimelineFollow.ScrollSnapshot(contentHeight: 1500, visibleMaxY: 900)
+
+        // Viewport moved up without content growth (e.g. Page Up / scrollbar drag).
+        let shouldScrollOnPageUp = follow.geometryChanged(from: atBottom, to: pageUp, userScrolling: false)
+        #expect(!shouldScrollOnPageUp)
+        #expect(!follow.isAtBottom && !follow.awaitingBottom && follow.latestAction == .scrollToBottom)
+
+        // Subsequent incoming message shows `.newMessages` instead of pulling back down.
+        let shouldFollowOther = follow.contentArrived(ownMessage: false)
+        #expect(!shouldFollowOther)
+        #expect(follow.hasNewBelow && follow.latestAction == .newMessages)
+
+        // Returning within slack clears `hasNewBelow` and `awaitingBottom`.
+        let returned = TimelineFollow.ScrollSnapshot(contentHeight: 1500, visibleMaxY: 1500 - TimelineFollow.slack)
+        let shouldScrollOnReturn = follow.geometryChanged(from: pageUp, to: returned, userScrolling: false)
+        #expect(!shouldScrollOnReturn)
+        #expect(follow.isAtBottom && !follow.hasNewBelow && !follow.awaitingBottom && follow.latestAction == nil)
+    }
 }
 
 private func chatSource(_ name: String) throws -> String {

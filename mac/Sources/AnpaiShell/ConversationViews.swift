@@ -1575,10 +1575,46 @@ struct ConversationView: View {
     @State private var emphasis = 0
     @State private var editing = false
     @State private var latestScroll: UUID?
+    @State private var scrollPhase: ScrollPhase = .idle
+    @State private var trailingScrollTask: Task<Void, Never>?
     private var dark: Bool { scheme == .dark }
     @State private var follow = TimelineFollow()
     @State private var streamScrollThrottle = ConversationMotion.StreamScrollThrottle()
     @Environment(\.colorScheme) private var scheme
+    private func cancelTrailingScroll() {
+        trailingScrollTask?.cancel()
+        trailingScrollTask = nil
+    }
+    private func scheduleTrailingScroll(_ proxy: ScrollViewProxy, after delay: Duration) {
+        guard trailingScrollTask == nil else { return }
+        trailingScrollTask = Task { @MainActor in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            trailingScrollTask = nil
+            guard !Task.isCancelled, latestScroll == nil, follow.isAtBottom else { return }
+            _ = streamScrollThrottle.shouldScroll(at: .now)
+            proxy.scrollTo("conversation-bottom", anchor: .bottom)
+        }
+    }
+    private func followToBottom(_ proxy: ScrollViewProxy, throttled: Bool) {
+        guard latestScroll == nil, follow.isAtBottom else { return }
+        if !throttled {
+            cancelTrailingScroll()
+            streamScrollThrottle.reset()
+            proxy.scrollTo("conversation-bottom", anchor: .bottom)
+            return
+        }
+        let now = ContinuousClock.now
+        if streamScrollThrottle.shouldScroll(at: now) {
+            cancelTrailingScroll()
+            proxy.scrollTo("conversation-bottom", anchor: .bottom)
+        } else if let remaining = streamScrollThrottle.remaining(at: now) {
+            scheduleTrailingScroll(proxy, after: remaining)
+        }
+    }
     /// New content is in the timeline: follow it only when the reader was at the bottom or has just
     /// sent a message themselves; otherwise 「↓ 新消息」 takes over.
     private func arrived(_ proxy: ScrollViewProxy, ownMessage: Bool) {
@@ -1589,7 +1625,15 @@ struct ConversationView: View {
             return
         }
         if next != follow { follow = next }
-        proxy.scrollTo("conversation-bottom", anchor: .bottom)
+        if ownMessage {
+            latestScroll = nil
+            cancelTrailingScroll()
+            streamScrollThrottle.reset()
+            proxy.scrollTo("conversation-bottom", anchor: .bottom)
+            scheduleTrailingScroll(proxy, after: .milliseconds(16))
+        } else {
+            proxy.scrollTo("conversation-bottom", anchor: .bottom)
+        }
     }
     private func streamedChunkArrived(_ proxy: ScrollViewProxy) {
         guard latestScroll == nil else { return }
@@ -1599,9 +1643,7 @@ struct ConversationView: View {
             return
         }
         if next != follow { follow = next }
-        if streamScrollThrottle.shouldScroll(at: .now) {
-            proxy.scrollTo("conversation-bottom", anchor: .bottom)
-        }
+        followToBottom(proxy, throttled: true)
     }
     private static let caretImage = NSImage(size: NSSize(width: 2, height: 16), flipped: false) { rect in
         NSColor.black.setFill()
@@ -2209,21 +2251,39 @@ struct ConversationView: View {
         .defaultScrollAnchor(.bottom, for: .initialOffset)
         .measuresStream(ConversationMotion.isStreaming(model.currentTurns))
         .measuresScroll()
-        // macOS 15 native scroll geometry: fires only when crossing the bottom-slack threshold (R3).
-        .onScrollGeometryChange(for: Bool.self) { geo in
-            let distance = geo.contentSize.height - geo.visibleRect.maxY
-            return !distance.isFinite || distance <= TimelineFollow.slack
-        } action: { _, atBottom in
+        // Distinguish user scrolling from content growth so new bubbles, streaming wraps,
+        // tool expansions, and settled Markdown do not detach a reader at the bottom.
+        .onScrollGeometryChange(for: TimelineFollow.ScrollSnapshot.self) { geo in
+            guard geo.contentSize.height.isFinite, geo.visibleRect.maxY.isFinite else {
+                return TimelineFollow.ScrollSnapshot(contentHeight: .infinity, visibleMaxY: .infinity)
+            }
+            return TimelineFollow.ScrollSnapshot(
+                contentHeight: (geo.contentSize.height * 2).rounded() / 2,
+                visibleMaxY: (geo.visibleRect.maxY * 2).rounded() / 2
+            )
+        } action: { old, new in
             var next = follow
-            next.moved(distance: atBottom ? 0 : TimelineFollow.slack + 1)
+            let userScrolling = scrollPhase == .interacting || scrollPhase == .decelerating
+            let shouldScroll = next.geometryChanged(from: old, to: new, userScrolling: userScrolling)
             if next != follow { follow = next }
+            if shouldScroll && latestScroll == nil {
+                followToBottom(proxy, throttled: ConversationMotion.isStreaming(model.currentTurns))
+            }
         }
         .onScrollPhaseChange { _, phase, context in
-            guard phase == .interacting, latestScroll != nil else { return }
-            latestScroll = nil
-            var next = follow
-            next.moved(distance: context.geometry.contentSize.height - context.geometry.visibleRect.maxY)
-            if next != follow { follow = next }
+            scrollPhase = phase
+            let distance = context.geometry.contentSize.height - context.geometry.visibleRect.maxY
+            if phase == .interacting {
+                latestScroll = nil
+                cancelTrailingScroll()
+                var next = follow
+                next.moved(distance: distance)
+                if next != follow { follow = next }
+            } else if phase == .idle, distance.isFinite, distance <= TimelineFollow.slack {
+                var next = follow
+                next.moved(distance: distance)
+                if next != follow { follow = next }
+            }
         }
         // 只在本来就在底部、或自己刚发了消息时跟到底；不在底部只出「↓ 新消息」。
         .onChange(of: model.timeline.map(\.viewID)) { old, new in
@@ -2242,11 +2302,15 @@ struct ConversationView: View {
         // 换一个对话：读完直接落在底部，不从顶部滚下来。
         .onChange(of: model.timelineReading) { _, reading in
             guard reading == .none else { return }
+            cancelTrailingScroll()
             var next = follow
             next.landed()
             if next != follow { follow = next }
             streamScrollThrottle.reset()
             proxy.scrollTo("conversation-bottom", anchor: .bottom)
+        }
+        .onDisappear {
+            cancelTrailingScroll()
         }
         .overlay(alignment: .bottom) {
             let latestAction = latestScroll == nil ? follow.latestAction : nil
@@ -2256,6 +2320,10 @@ struct ConversationView: View {
                     Button {
                         let request = UUID()
                         latestScroll = request
+                        cancelTrailingScroll()
+                        var next = follow
+                        next.landed()
+                        if next != follow { follow = next }
                         withAnimation(Motion.scroll) {
                             proxy.scrollTo("conversation-bottom", anchor: .bottom)
                         } completion: {
@@ -2628,6 +2696,9 @@ struct ConversationView: View {
         .onChange(of: model.selectedSessionID) { _, id in
             confirmResume = false
             emphasis = 0
+            cancelTrailingScroll()
+            streamScrollThrottle.reset()
+            scrollPhase = .idle
             follow = TimelineFollow()
             latestScroll = nil
             if focusSession.wrappedValue != id { focusSession.wrappedValue = nil }
