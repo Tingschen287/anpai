@@ -971,9 +971,9 @@ extension ConversationModel {
             }
     }
 
-    /// Only a unique local question (or an owner worker handoff into a human supervisor session)
-    /// and its durable handoff reply can authorize formatting. Resumed conversations share a
-    /// timeline, but each pair must belong to one human session.
+    /// Only a unique local question or owner notice (or an owner worker handoff into a human
+    /// supervisor session) and its durable handoff reply can authorize formatting. Resumed
+    /// conversations share a timeline, but each pair must belong to one human session.
     static func confirmedReplies(_ records: [AnpaiAPI.SessionMessage], sessions: [AnpaiAPI.Session],
                                  statuses: [AnpaiAPI.SessionTurn], turns: [Turn], excluded: Set<String>) -> Set<String> {
         let pairs = Dictionary(grouping: records, by: \.turn_id)
@@ -992,7 +992,8 @@ extension ConversationModel {
             guard input.seq < reply.seq, !excluded.contains(input.message.mid), !excluded.contains(reply.message.mid),
                   turn.inputMID == nil || turn.inputMID == input.message.mid else { continue }
             let isDirectHumanTurn =
-                input.isDirectOwnerMessage(in: session, kind: "question", from: "local", to: session.bot_id)
+                (input.isDirectOwnerMessage(in: session, kind: "question", from: "local", to: session.bot_id)
+                    || input.isDirectOwnerMessage(in: session, kind: "notice", from: "local", to: session.bot_id))
                 && reply.isDirectOwnerMessage(in: session, kind: "handoff", from: session.bot_id, to: "local")
             let isWorkerHandoffTurn =
                 session.origin == "human" && !session.id.isEmpty
