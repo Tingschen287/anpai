@@ -4625,6 +4625,101 @@ private actor DecisionCardService: APITransport {
         #expect(model.turns.first(where: { $0.id == "t2" })?.durationMS == 4_250)
     }
 
+    @Test(arguments: ["succeeded", "failed", "interrupted"])
+    func decisionNoticeReplyConfirmsMarkdown(state: String) throws {
+        // Simulates a local owner decision-answer notice ("待收答复\nDecision-ID: d1") paired with a handoff reply.
+        let targetSession = AnpaiAPI.Session(
+            id: "s1", bot_id: "bot", bot_version: 1, cli: "fake", cli_session_id: "native",
+            state: "idle", origin: "human", workdir: "fixture", started_at: "2026-12-30T00:00:00Z"
+        )
+        let noticeRef = AnpaiAPI.Ref(path: "content/a", sha256: String(repeating: "a", count: 64))
+        let replyRef = AnpaiAPI.Ref(path: "content/b", sha256: String(repeating: "b", count: 64))
+        let notice = AnpaiAPI.SessionMessage(
+            seq: 1, session_id: "s1", created_at: "2026-12-30T00:00:00Z",
+            message: .init(mid: "n1", thread: "s1", to: "bot", kind: "notice",
+                           body_ref: noticeRef, from: "local", trust: "owner", hop: 0),
+            turn_id: "t-decision"
+        )
+        let reply = AnpaiAPI.SessionMessage(
+            seq: 2, session_id: "s1", created_at: "2026-12-30T00:00:01Z",
+            message: .init(mid: "r1", thread: "s1", to: "local", kind: "handoff",
+                           body_ref: replyRef, from: "bot", trust: "owner", hop: 0),
+            turn_id: "t-decision"
+        )
+        let status = AnpaiAPI.SessionTurn(id: "t-decision", session_id: "s1", state: state, started_at: "2026-12-30T00:00:00Z")
+        let turn = ConversationModel.Turn(id: "t-decision", sessionID: "s1", state: state, inputMID: "n1", kind: .conversation)
+
+        let confirmed = ConversationModel.confirmedReplies(
+            [notice, reply], sessions: [targetSession], statuses: [status], turns: [turn], excluded: []
+        )
+        #expect(confirmed == ["r1"])
+
+        var row = ConversationModel.History(
+            id: "r1", text: "**已签答**\n- 执行 `pytest` 通过", outgoing: false, turnID: "t-decision", source: reply
+        )
+        row.applyReceipt(confirmed)
+        #expect(row.confirmedReply)
+        let rich = try #require(row.richText)
+        #expect(rich.blocks == [
+            .paragraph([.bold("已签答")]),
+            .item("•", [.text("执行 "), .code("pytest"), .text(" 通过")]),
+        ])
+    }
+
+    @Test func untrustedOrIndirectDecisionNoticeReplyStaysPlain() {
+        let baseSession = AnpaiAPI.Session(
+            id: "s1", bot_id: "bot", bot_version: 1, cli: "fake", cli_session_id: "native",
+            state: "idle", origin: "human", workdir: "fixture", started_at: "2026-12-30T00:00:00Z"
+        )
+        let noticeRef = AnpaiAPI.Ref(path: "content/a", sha256: String(repeating: "a", count: 64))
+        let replyRef = AnpaiAPI.Ref(path: "content/b", sha256: String(repeating: "b", count: 64))
+        let baseNotice = AnpaiAPI.SessionMessage(
+            seq: 1, session_id: "s1", created_at: "2026-12-30T00:00:00Z",
+            message: .init(mid: "n1", thread: "s1", to: "bot", kind: "notice",
+                           body_ref: noticeRef, from: "local", trust: "owner", hop: 0),
+            turn_id: "t-decision"
+        )
+        let reply = AnpaiAPI.SessionMessage(
+            seq: 2, session_id: "s1", created_at: "2026-12-30T00:00:01Z",
+            message: .init(mid: "r1", thread: "s1", to: "local", kind: "handoff",
+                           body_ref: replyRef, from: "bot", trust: "owner", hop: 0),
+            turn_id: "t-decision"
+        )
+        let status = AnpaiAPI.SessionTurn(id: "t-decision", session_id: "s1", state: "succeeded", started_at: "2026-12-30T00:00:00Z")
+        let turn = ConversationModel.Turn(id: "t-decision", sessionID: "s1", state: "succeeded", inputMID: "n1", kind: .conversation)
+
+        func expectRejected(_ notice: AnpaiAPI.SessionMessage, session: AnpaiAPI.Session = baseSession) {
+            let confirmed = ConversationModel.confirmedReplies(
+                [notice, reply], sessions: [session], statuses: [status], turns: [turn], excluded: []
+            )
+            #expect(confirmed.isEmpty)
+            var row = ConversationModel.History(
+                id: "r1", text: "**不应渲染** `code`", outgoing: false, turnID: "t-decision", source: reply
+            )
+            row.applyReceipt(confirmed)
+            #expect(!row.confirmedReply && row.richText == nil)
+        }
+
+        for trust in ["external", "colleague", "unknown", ""] {
+            var bad = baseNotice
+            bad.message.trust = trust
+            expectRejected(bad)
+        }
+        var hopped = baseNotice
+        hopped.message.hop = 1
+        expectRejected(hopped)
+        for sender in ["other", "bot", ""] {
+            var bad = baseNotice
+            bad.message.from = sender
+            expectRejected(bad)
+        }
+        for origin in ["event", "dispatch", "unknown"] {
+            var badSession = baseSession
+            badSession.origin = origin
+            expectRejected(baseNotice, session: badSession)
+        }
+    }
+
     @Test func coldStartEmptyBotsDoesNotFabricateFakeLeadRow() throws {
         // U-15: Before first snapshot arrives, roster does not show a fake lead-main button.
         let service = DecisionCardService(reply: Data(), readback: Data())
